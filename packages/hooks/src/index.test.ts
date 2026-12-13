@@ -9,16 +9,22 @@ describe('resolveDaemonEndpoint', () => {
   });
 
   it('normalizes missing leading slashes and supports a custom base URL', () => {
-    expect(resolveDaemonEndpoint('api/approvals', 'http://127.0.0.1:4100')).toBe(
-      'http://127.0.0.1:4100/api/approvals',
-    );
+    expect(
+      resolveDaemonEndpoint('api/approvals', 'http://127.0.0.1:4100'),
+    ).toBe('http://127.0.0.1:4100/api/approvals');
   });
 
   it('rejects empty, protocol-relative, or absolute URL pathnames', () => {
     expect(() => resolveDaemonEndpoint('')).toThrow(RangeError);
     expect(() => resolveDaemonEndpoint('   ')).toThrow(RangeError);
-    expect(() => resolveDaemonEndpoint('//evil.example/api')).toThrow(RangeError);
-    expect(() => resolveDaemonEndpoint('https://evil.example/api')).toThrow(RangeError);
-    expect(() => resolveDaemonEndpoint('/api/status', 'ftp://127.0.0.1:4099')).toThrow(RangeError);
+    expect(() => resolveDaemonEndpoint('//evil.example/api')).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonEndpoint('https://evil.example/api')).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      resolveDaemonEndpoint('/api/status', 'ftp://127.0.0.1:4099'),
+    ).toThrow(RangeError);
   });
 });

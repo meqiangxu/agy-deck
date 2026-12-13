@@ -1,7 +1,13 @@
 import { getDaemonBaseUrl } from '@agy-deck/shared';
 
-/** Resolves a daemon API endpoint path against the configured or default base URL. */
-export function resolveDaemonEndpoint(pathname: string, baseUrl?: string): string {
+/**
+ * Resolves a daemon API endpoint path against the configured or default base
+ * URL.
+ */
+export function resolveDaemonEndpoint(
+  pathname: string,
+  baseUrl?: string,
+): string {
   const trimmedPath = pathname.trim();
   if (
     trimmedPath.length === 0 ||
@@ -22,13 +28,19 @@ export function resolveDaemonEndpoint(pathname: string, baseUrl?: string): strin
   }
 
   if (parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') {
-    throw new RangeError(`Unsupported daemon base URL protocol: "${parsedBase.protocol}"`);
+    throw new RangeError(
+      `Unsupported daemon base URL protocol: "${parsedBase.protocol}"`,
+    );
   }
 
-  const normalizedPath = trimmedPath.startsWith('/') ? trimmedPath : `/${trimmedPath}`;
+  const normalizedPath = trimmedPath.startsWith('/')
+    ? trimmedPath
+    : `/${trimmedPath}`;
   const targetUrl = new URL(normalizedPath, parsedBase);
   if (targetUrl.origin !== parsedBase.origin) {
-    throw new RangeError(`Endpoint pathname must stay within base origin: "${pathname}"`);
+    throw new RangeError(
+      `Endpoint pathname must stay within base origin: "${pathname}"`,
+    );
   }
 
   return targetUrl.toString();
