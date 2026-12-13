@@ -1,0 +1,9 @@
+node_modules/
+dist/
+build/
+coverage/
+pnpm-lock.yaml
+*.tsbuildinfo
+.agy_*.md
+.agy_*.patch
+PRD.md
