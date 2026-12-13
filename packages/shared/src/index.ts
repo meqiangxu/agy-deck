@@ -1,35 +1,93 @@
-export const DEFAULT_DAEMON_HOST = '127.0.0.1';
-export const DEFAULT_DAEMON_PORT = 4099;
-
-/** Host and port configuration for the local agy-deck daemon. */
-export interface DaemonEndpointConfig {
-  host: string;
-  port: number;
-}
-
-/** Builds and validates the HTTP base URL for the local daemon. */
-export function getDaemonBaseUrl(
-  host: string = DEFAULT_DAEMON_HOST,
-  port: number = DEFAULT_DAEMON_PORT,
-): string {
-  const trimmedHost = host.trim();
-  if (
-    trimmedHost.length === 0 ||
-    /\s/.test(trimmedHost) ||
-    trimmedHost.includes('://') ||
-    /[/?#@\\]/.test(trimmedHost)
-  ) {
-    throw new RangeError(`Invalid daemon host: "${host}"`);
-  }
-
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new RangeError(`Invalid daemon port: ${String(port)}`);
-  }
-
-  try {
-    const url = new URL(`http://${trimmedHost}:${String(port)}`);
-    return url.origin;
-  } catch {
-    throw new RangeError(`Invalid daemon host: "${host}"`);
-  }
-}
+export {
+  API_ROUTES,
+  DEFAULT_APPROVAL_TIMEOUT_MS,
+  DEFAULT_DAEMON_HOST,
+  DEFAULT_DAEMON_PORT,
+  DEFAULT_DAEMON_WS_PATH,
+  DEFAULT_GIT_PROBE_INTERVAL_MS,
+  DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS,
+  DEFAULT_STATUS_REPORT_TIMEOUT_MS,
+  type DaemonEndpointConfig,
+  getApprovalDecidePath,
+  getDaemonBaseUrl,
+  getDaemonWsUrl,
+  getSessionArchivePath,
+  getSessionDiffPath,
+  getSessionHandoffPath,
+  getSessionReplyPath,
+} from './config.js';
+export {
+  APPROVAL_DECISIONS,
+  APPROVAL_STATUSES,
+  RESOLVED_APPROVAL_STATUSES,
+  SESSION_STATUSES,
+  type ApprovalDecision,
+  type ApprovalRequest,
+  type ApprovalStatus,
+  type ResolvedApprovalStatus,
+  type SessionState,
+  type SessionStatus,
+  approvalDecisionSchema,
+  approvalRequestSchema,
+  approvalStatusSchema,
+  nonEmptyStringSchema,
+  resolvedApprovalStatusSchema,
+  sessionStateSchema,
+  sessionStatusSchema,
+} from './models.js';
+export {
+  type ApiErrorResponse,
+  type ApprovalDecideRequest,
+  type ApprovalDecideResponse,
+  type ApprovalWaitRequest,
+  type ApprovalWaitResponse,
+  type CreateSessionRequest,
+  type CreateSessionResponse,
+  type DebugMockResponse,
+  type GetSessionsResponse,
+  type HookDecisionOutput,
+  type IngestStatusRequest,
+  type IngestStatusResponse,
+  type SessionArchiveResponse,
+  type SessionDiffResponse,
+  type SessionHandoffRequest,
+  type SessionHandoffResponse,
+  type SessionReplyRequest,
+  type SessionReplyResponse,
+  type UntrackedFile,
+  apiErrorResponseSchema,
+  approvalDecideRequestSchema,
+  approvalDecideResponseSchema,
+  approvalWaitRequestSchema,
+  approvalWaitResponseSchema,
+  createSessionRequestSchema,
+  createSessionResponseSchema,
+  debugMockResponseSchema,
+  getSessionsResponseSchema,
+  hookDecisionOutputSchema,
+  ingestStatusRequestSchema,
+  ingestStatusResponseSchema,
+  sessionArchiveResponseSchema,
+  sessionDiffResponseSchema,
+  sessionHandoffRequestSchema,
+  sessionHandoffResponseSchema,
+  sessionReplyRequestSchema,
+  sessionReplyResponseSchema,
+  untrackedFileSchema,
+} from './api.js';
+export {
+  WS_EVENT_TYPES,
+  type ApprovalCreatedEvent,
+  type ApprovalResolvedEvent,
+  type InitStateEvent,
+  type InitStatePayload,
+  type SessionUpsertEvent,
+  type WsEvent,
+  type WsEventType,
+  approvalCreatedEventSchema,
+  approvalResolvedEventSchema,
+  initStateEventSchema,
+  initStatePayloadSchema,
+  sessionUpsertEventSchema,
+  wsEventSchema,
+} from './ws.js';
