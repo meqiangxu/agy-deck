@@ -7,6 +7,18 @@ export const nonEmptyStringSchema = z
     message: 'String must not be empty or whitespace-only',
   });
 
+/** Trims outer whitespace and validates a non-empty session identifier. */
+export const sessionIdSchema = z
+  .string()
+  .trim()
+  .min(1, { message: 'Session ID must not be empty or whitespace-only' });
+
+/** Trims outer whitespace and validates a UUID approval identifier. */
+export const approvalIdSchema = z
+  .string()
+  .trim()
+  .uuid({ message: 'Approval ID must be a valid UUID' });
+
 export const SESSION_STATUSES = [
   'running',
   'blocked',
@@ -40,7 +52,7 @@ export interface SessionState {
 }
 
 export const sessionStateSchema = z.object({
-  id: nonEmptyStringSchema,
+  id: sessionIdSchema,
   title: z.string(),
   cwd: nonEmptyStringSchema,
   repoRoot: nonEmptyStringSchema.optional(),
@@ -51,8 +63,8 @@ export const sessionStateSchema = z.object({
   contextUsagePct: z.number().finite().min(0).max(100),
   tokenCount: z.number().int().nonnegative().optional(),
   dirtyFiles: z.array(nonEmptyStringSchema),
-  conflictWithSessionIds: z.array(nonEmptyStringSchema),
-  parentSessionId: nonEmptyStringSchema.optional(),
+  conflictWithSessionIds: z.array(sessionIdSchema),
+  parentSessionId: sessionIdSchema.optional(),
   updatedAt: z.number().int().nonnegative(),
 }) satisfies z.ZodType<SessionState>;
 
@@ -101,8 +113,8 @@ export interface ApprovalRequest {
 }
 
 export const approvalRequestSchema = z.object({
-  id: z.string().uuid(),
-  sessionId: nonEmptyStringSchema,
+  id: approvalIdSchema,
+  sessionId: sessionIdSchema,
   cwd: nonEmptyStringSchema,
   toolName: nonEmptyStringSchema,
   toolInput: z.record(z.string(), z.unknown()),

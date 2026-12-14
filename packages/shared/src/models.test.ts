@@ -12,10 +12,12 @@ import {
   type SessionState,
   type SessionStatus,
   approvalDecisionSchema,
+  approvalIdSchema,
   approvalRequestSchema,
   approvalStatusSchema,
   nonEmptyStringSchema,
   resolvedApprovalStatusSchema,
+  sessionIdSchema,
   sessionStateSchema,
   sessionStatusSchema,
 } from './models.js';
@@ -65,6 +67,21 @@ describe('nonEmptyStringSchema', () => {
   });
 });
 
+describe('sessionIdSchema and approvalIdSchema', () => {
+  it('trims outer whitespace on sessionIdSchema and preserves inner chars', () => {
+    expect(sessionIdSchema.parse('  sess-1  ')).toBe('sess-1');
+    expect(sessionIdSchema.parse('\tsess 1\n')).toBe('sess 1');
+    expect(sessionIdSchema.safeParse('').success).toBe(false);
+    expect(sessionIdSchema.safeParse('  \t\n ').success).toBe(false);
+  });
+
+  it('trims outer whitespace on approvalIdSchema and validates UUIDs', () => {
+    expect(approvalIdSchema.parse(`  ${validUuid}\t\n`)).toBe(validUuid);
+    expect(approvalIdSchema.safeParse('not-a-uuid').success).toBe(false);
+    expect(approvalIdSchema.safeParse('   ').success).toBe(false);
+  });
+});
+
 describe('enum schemas', () => {
   it('validates session statuses', () => {
     for (const status of SESSION_STATUSES) {
@@ -110,6 +127,20 @@ describe('sessionStateSchema', () => {
     expect(
       sessionStateSchema.parse({ ...minimalSession, contextUsagePct: 100 }),
     ).toBeDefined();
+  });
+
+  it('trims session identifiers while preserving non-ID strings', () => {
+    const parsed = sessionStateSchema.parse({
+      ...fullSession,
+      id: '  conv-1\t',
+      cwd: '  /workspace/demo-repo  ',
+      parentSessionId: '\nconv-0 ',
+      conflictWithSessionIds: ['  conv-2  ', '\tconv-3\n'],
+    });
+    expect(parsed.id).toBe('conv-1');
+    expect(parsed.cwd).toBe('  /workspace/demo-repo  ');
+    expect(parsed.parentSessionId).toBe('conv-0');
+    expect(parsed.conflictWithSessionIds).toEqual(['conv-2', 'conv-3']);
   });
 
   it('rejects whitespace-only identifiers, paths, and dirty files', () => {
@@ -179,6 +210,16 @@ describe('approvalRequestSchema', () => {
       reason: 'Use --frozen-lockfile instead',
     };
     expect(approvalRequestSchema.parse(rejected)).toEqual(rejected);
+  });
+
+  it('trims id and sessionId on approval requests', () => {
+    const parsed = approvalRequestSchema.parse({
+      ...validApproval,
+      id: `  ${validUuid}  `,
+      sessionId: '\tconv-1\n',
+    });
+    expect(parsed.id).toBe(validUuid);
+    expect(parsed.sessionId).toBe('conv-1');
   });
 
   it('rejects invalid UUID, whitespace strings, and non-record toolInput', () => {

@@ -5,6 +5,7 @@ import {
   type ApprovalRequest,
   type SessionState,
   approvalRequestSchema,
+  sessionIdSchema,
   sessionStateSchema,
 } from '@agy-deck/shared';
 
@@ -318,27 +319,35 @@ export class DaemonDatabase {
 
   /** Inserts or updates a session record in SQLite. */
   upsertSession(session: SessionState): void {
+    const normalized = sessionStateSchema.parse(session);
     this.upsertSessionStmt.run({
-      id: session.id,
-      title: session.title,
-      cwd: session.cwd,
-      repo_root: session.repoRoot ?? null,
-      branch: session.branch ?? null,
-      is_worktree: session.isWorktree ? 1 : 0,
-      status: session.status,
-      current_action: session.currentAction,
-      context_usage_pct: session.contextUsagePct,
-      token_count: session.tokenCount ?? null,
-      dirty_files: JSON.stringify(session.dirtyFiles),
-      conflict_with_session_ids: JSON.stringify(session.conflictWithSessionIds),
-      parent_session_id: session.parentSessionId ?? null,
-      updated_at: session.updatedAt,
+      id: normalized.id,
+      title: normalized.title,
+      cwd: normalized.cwd,
+      repo_root: normalized.repoRoot ?? null,
+      branch: normalized.branch ?? null,
+      is_worktree: normalized.isWorktree ? 1 : 0,
+      status: normalized.status,
+      current_action: normalized.currentAction,
+      context_usage_pct: normalized.contextUsagePct,
+      token_count: normalized.tokenCount ?? null,
+      dirty_files: JSON.stringify(normalized.dirtyFiles),
+      conflict_with_session_ids: JSON.stringify(
+        normalized.conflictWithSessionIds,
+      ),
+      parent_session_id: normalized.parentSessionId ?? null,
+      updated_at: normalized.updatedAt,
     });
   }
 
   /** Retrieves a single validated session by ID, if present and valid. */
   getSession(id: string): SessionState | undefined {
-    const row = this.getSessionStmt.get(id) as SessionRow | undefined;
+    const parsedId = sessionIdSchema.safeParse(id);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    const row = this.getSessionStmt.get(parsedId.data) as
+      SessionRow | undefined;
     return row ? mapSessionRow(row) : undefined;
   }
 
@@ -357,15 +366,16 @@ export class DaemonDatabase {
 
   /** Inserts or updates an approval record in SQLite. */
   upsertApproval(approval: ApprovalRequest): void {
+    const normalized = approvalRequestSchema.parse(approval);
     this.upsertApprovalStmt.run({
-      id: approval.id,
-      session_id: approval.sessionId,
-      cwd: approval.cwd,
-      tool_name: approval.toolName,
-      tool_input: JSON.stringify(approval.toolInput),
-      status: approval.status,
-      reason: approval.reason ?? null,
-      created_at: approval.createdAt,
+      id: normalized.id,
+      session_id: normalized.sessionId,
+      cwd: normalized.cwd,
+      tool_name: normalized.toolName,
+      tool_input: JSON.stringify(normalized.toolInput),
+      status: normalized.status,
+      reason: normalized.reason ?? null,
+      created_at: normalized.createdAt,
     });
   }
 
@@ -389,8 +399,9 @@ export class DaemonDatabase {
     payload: Record<string, unknown>,
     createdAt: number,
   ): void {
+    const normalizedSessionId = sessionIdSchema.parse(sessionId);
     this.insertActivityStmt.run({
-      session_id: sessionId,
+      session_id: normalizedSessionId,
       event_type: eventType,
       payload: JSON.stringify(payload),
       created_at: createdAt,
@@ -399,7 +410,14 @@ export class DaemonDatabase {
 
   /** Lists recent activity log entries for a session. */
   listActivity(sessionId: string, limit = 50): ActivityLogEntry[] {
-    const rows = this.listActivityStmt.all(sessionId, limit) as ActivityRow[];
+    const parsedId = sessionIdSchema.safeParse(sessionId);
+    if (!parsedId.success) {
+      return [];
+    }
+    const rows = this.listActivityStmt.all(
+      parsedId.data,
+      limit,
+    ) as ActivityRow[];
     const entries: ActivityLogEntry[] = [];
     for (const row of rows) {
       const parsed = parseJsonSafe(
