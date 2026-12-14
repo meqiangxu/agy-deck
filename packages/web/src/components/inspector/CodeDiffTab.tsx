@@ -1,0 +1,268 @@
+import { type SessionDiffResponse, type SessionState } from '@agy-deck/shared';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  FileCode2,
+  Loader2,
+  RefreshCw,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  getSessionConflictingFiles,
+  normalizeSessionDirtyFileKey,
+} from '../../lib/repo-grouping.js';
+import {
+  SessionEndpointError,
+  fetchSessionDiff,
+} from '../../lib/session-actions-api.js';
+
+/** Signature for fetching a session's diff (injectable for tests / #12). */
+export type SessionDiffFetcher = (
+  sessionId: string,
+  options?: { readonly signal?: AbortSignal },
+) => Promise<SessionDiffResponse>;
+
+/** Props for the Code Diff tab panel. */
+export interface CodeDiffTabProps {
+  readonly session: SessionState;
+  readonly allSessions: readonly SessionState[];
+  readonly diffFetcher?: SessionDiffFetcher;
+}
+
+type DiffLoadState =
+  | { readonly status: 'idle' }
+  | { readonly status: 'loading' }
+  | { readonly status: 'loaded'; readonly data: SessionDiffResponse }
+  | { readonly status: 'unavailable'; readonly message: string }
+  | { readonly status: 'error'; readonly message: string };
+
+/**
+ * Displays dirty files with cross-session conflict markers and a diff preview
+ * container wired to GET /api/sessions/:id/diff with AbortController support.
+ */
+export function CodeDiffTab({
+  session,
+  allSessions,
+  diffFetcher = fetchSessionDiff,
+}: CodeDiffTabProps) {
+  const [diffState, setDiffState] = useState<DiffLoadState>({
+    status: 'idle',
+  });
+  const abortRef = useRef<AbortController | null>(null);
+
+  const sessionDirtyFiles = useMemo(
+    () => session.dirtyFiles.filter((f) => f.trim().length > 0),
+    [session.dirtyFiles],
+  );
+  const dirtyFilesKey = sessionDirtyFiles.join('\0');
+
+  const displayedDirtyFiles = useMemo(() => {
+    if (diffState.status === 'loaded' && diffState.data.dirtyFiles.length > 0) {
+      return diffState.data.dirtyFiles.filter((f) => f.trim().length > 0);
+    }
+    return sessionDirtyFiles;
+  }, [diffState, sessionDirtyFiles]);
+
+  const conflictingKeys = useMemo(
+    () =>
+      getSessionConflictingFiles(
+        { ...session, dirtyFiles: displayedDirtyFiles },
+        allSessions,
+      ),
+    [session, displayedDirtyFiles, allSessions],
+  );
+
+  const loadDiff = useCallback(async () => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setDiffState({ status: 'loading' });
+
+    try {
+      const data = await diffFetcher(session.id, {
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) {
+        return;
+      }
+      setDiffState({ status: 'loaded', data });
+    } catch (error: unknown) {
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (error instanceof SessionEndpointError && error.isUnavailable) {
+        setDiffState({
+          status: 'unavailable',
+          message: 'Diff preview endpoint is not available yet on the daemon.',
+        });
+        return;
+      }
+      const message =
+        error instanceof Error ? error.message : 'Failed to load diff.';
+      setDiffState({ status: 'error', message });
+    }
+  }, [diffFetcher, session.id]);
+
+  useEffect(() => {
+    if (dirtyFilesKey.length === 0) {
+      abortRef.current?.abort();
+      setDiffState({ status: 'idle' });
+      return () => {
+        abortRef.current?.abort();
+      };
+    }
+
+    void loadDiff();
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, [session.id, dirtyFilesKey, loadDiff]);
+
+  const showCleanBanner =
+    displayedDirtyFiles.length === 0 &&
+    (diffState.status === 'idle' ||
+      (diffState.status === 'loaded' &&
+        diffState.data.diff.trim().length === 0 &&
+        diffState.data.untrackedFiles.length === 0));
+
+  return (
+    <div className="flex h-full flex-col gap-4">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          Dirty Files ({displayedDirtyFiles.length})
+        </h3>
+        <button
+          type="button"
+          onClick={() => {
+            void loadDiff();
+          }}
+          disabled={diffState.status === 'loading'}
+          className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${diffState.status === 'loading' ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
+          Refresh
+        </button>
+      </div>
+
+      {showCleanBanner && (
+        <div className="flex items-center gap-2.5 rounded-lg border border-slate-800 bg-slate-900/50 p-4 text-sm text-slate-300">
+          <CheckCircle2
+            className="h-4 w-4 shrink-0 text-emerald-400"
+            aria-hidden="true"
+          />
+          <span>Working tree is clean. No uncommitted changes.</span>
+        </div>
+      )}
+
+      {displayedDirtyFiles.length > 0 && (
+        <ul className="space-y-1.5" data-testid="dirty-files-list">
+          {displayedDirtyFiles.map((file) => {
+            const key = normalizeSessionDirtyFileKey(session, file);
+            const hasConflict = conflictingKeys.has(key);
+            return (
+              <li
+                key={file}
+                className={`flex items-center justify-between gap-2 rounded border px-3 py-1.5 font-mono text-xs ${
+                  hasConflict
+                    ? 'border-rose-500/40 bg-rose-950/30 text-rose-200'
+                    : 'border-slate-800 bg-slate-900/60 text-slate-300'
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2 truncate">
+                  <FileCode2
+                    className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">{file}</span>
+                </span>
+                {hasConflict && (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded bg-rose-500/20 px-1.5 py-0.5 text-[11px] font-sans font-medium text-rose-300">
+                    <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                    Overlap
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {diffState.status === 'loading' && (
+        <div
+          className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300"
+          role="status"
+        >
+          <Loader2
+            className="h-4 w-4 animate-spin text-sky-400"
+            aria-hidden="true"
+          />
+          <span>Loading diff preview...</span>
+        </div>
+      )}
+
+      {diffState.status === 'unavailable' && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 p-4 text-sm text-amber-200">
+          <p className="font-medium">Diff preview unavailable</p>
+          <p className="mt-1 text-xs text-amber-300/80">{diffState.message}</p>
+        </div>
+      )}
+
+      {diffState.status === 'error' && (
+        <div
+          className="rounded-lg border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-200"
+          role="alert"
+        >
+          <p className="font-medium">Failed to load diff</p>
+          <p className="mt-1 text-xs text-rose-300/80">{diffState.message}</p>
+        </div>
+      )}
+
+      {diffState.status === 'loaded' && !showCleanBanner && (
+        <div className="space-y-4" data-testid="diff-preview-panel">
+          {diffState.data.diff.trim().length > 0 ? (
+            <pre className="max-h-96 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-200">
+              {diffState.data.diff}
+            </pre>
+          ) : (
+            <p className="rounded-lg border border-slate-800 bg-slate-900/40 p-3 text-xs text-slate-400">
+              No tracked diff hunks returned.
+            </p>
+          )}
+
+          {diffState.data.untrackedFiles.length > 0 && (
+            <div className="space-y-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Untracked Files ({diffState.data.untrackedFiles.length})
+              </h4>
+              {diffState.data.untrackedFiles.map((untracked) => (
+                <div
+                  key={untracked.path}
+                  className="rounded-lg border border-slate-800 bg-slate-950/80 p-3"
+                >
+                  <p className="font-mono text-xs font-medium text-emerald-300">
+                    + {untracked.path}
+                  </p>
+                  {untracked.binary ? (
+                    <p className="mt-1 text-xs text-slate-400">
+                      Binary file omitted.
+                    </p>
+                  ) : (
+                    untracked.content !== undefined && (
+                      <pre className="mt-2 max-h-48 overflow-auto font-mono text-xs text-slate-300">
+                        {untracked.content}
+                      </pre>
+                    )
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
