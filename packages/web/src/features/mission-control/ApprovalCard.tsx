@@ -6,12 +6,14 @@ export interface ApprovalCardProps {
   approval: ApprovalRequest;
   session?: SessionState;
   isFocused: boolean;
+  showEnterHint?: boolean;
   isSubmitting: boolean;
   error?: string;
   onFocusCard: (id: string) => void;
   onSelectSession: (sessionId: string) => void;
   onApprove: (id: string) => void;
   onReject: (id: string, reason?: string) => void;
+  onRejectingChange?: (id: string, isRejecting: boolean) => void;
 }
 
 /** Renders a pending tool approval card with Approve and inline Reject. */
@@ -19,12 +21,14 @@ export function ApprovalCard({
   approval,
   session,
   isFocused,
+  showEnterHint,
   isSubmitting,
   error,
   onFocusCard,
   onSelectSession,
   onApprove,
   onReject,
+  onRejectingChange,
 }: ApprovalCardProps) {
   const [isRejecting, setIsRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
@@ -32,6 +36,12 @@ export function ApprovalCard({
   const trimmedTitle = session?.title.trim();
   const sessionTitle =
     trimmedTitle && trimmedTitle.length > 0 ? trimmedTitle : approval.sessionId;
+  const shouldShowEnterBadge = (showEnterHint ?? isFocused) && !isRejecting;
+
+  const updateRejecting = (next: boolean) => {
+    setIsRejecting(next);
+    onRejectingChange?.(approval.id, next);
+  };
 
   const handleRejectSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -42,12 +52,13 @@ export function ApprovalCard({
     onReject(approval.id, trimmed.length > 0 ? trimmed : undefined);
   };
 
-  const handleRejectInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      setIsRejecting(false);
+  const handleRejectFormKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
+    if (event.key !== 'Escape' || event.nativeEvent.isComposing) {
+      return;
     }
+    event.preventDefault();
+    event.stopPropagation();
+    updateRejecting(false);
   };
 
   return (
@@ -96,7 +107,7 @@ export function ApprovalCard({
             className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <span>Approve</span>
-            {isFocused ? (
+            {shouldShowEnterBadge ? (
               <kbd className="rounded bg-emerald-700/80 px-1 py-0.5 font-mono text-[10px] text-emerald-100">
                 Enter
               </kbd>
@@ -107,7 +118,7 @@ export function ApprovalCard({
             disabled={isSubmitting}
             onClick={(event) => {
               event.stopPropagation();
-              setIsRejecting((prev) => !prev);
+              updateRejecting(!isRejecting);
             }}
             className="rounded-md border border-red-500/50 bg-red-950/40 px-3 py-1.5 text-xs font-semibold text-red-200 hover:bg-red-900/50 disabled:cursor-not-allowed disabled:opacity-50"
           >
@@ -140,6 +151,7 @@ export function ApprovalCard({
       {isRejecting ? (
         <form
           onSubmit={handleRejectSubmit}
+          onKeyDown={handleRejectFormKeyDown}
           onClick={(event) => {
             event.stopPropagation();
           }}
@@ -154,7 +166,6 @@ export function ApprovalCard({
             onChange={(event) => {
               setRejectReason(event.target.value);
             }}
-            onKeyDown={handleRejectInputKeyDown}
             autoFocus
             className="min-w-[220px] flex-1 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-red-400 focus:outline-none disabled:opacity-50"
           />
@@ -169,7 +180,7 @@ export function ApprovalCard({
             type="button"
             disabled={isSubmitting}
             onClick={() => {
-              setIsRejecting(false);
+              updateRejecting(false);
             }}
             className="rounded-md border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
           >
