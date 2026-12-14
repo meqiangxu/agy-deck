@@ -1,0 +1,404 @@
+import path from 'node:path';
+import {
+  type ApprovalRequest,
+  type DebugMockResponse,
+  type GetSessionsResponse,
+  type IngestStatusRequest,
+  type SessionState,
+  type WsEvent,
+  approvalRequestSchema,
+  sessionStateSchema,
+} from '@agy-deck/shared';
+import { type DaemonDatabase } from './db.js';
+import {
+  type CachedProjectInfo,
+  findMatchingProject,
+  loadProjectsCache,
+} from './projects-cache.js';
+
+const MOCK_APPROVAL_ID = '11111111-1111-4111-8111-111111111111';
+
+/** Options for constructing a DaemonStore instance. */
+export interface DaemonStoreOptions {
+  db: DaemonDatabase;
+  now?: () => number;
+  onEvent?: (event: WsEvent) => void;
+}
+
+/**
+ * In-memory and SQLite-backed state store for sessions, approvals, and
+ * project metadata enrichment.
+ */
+export class DaemonStore {
+  private readonly db: DaemonDatabase;
+  private readonly now: () => number;
+  private readonly onEvent?: (event: WsEvent) => void;
+  private readonly sessions = new Map<string, SessionState>();
+  private readonly approvals = new Map<string, ApprovalRequest>();
+  private projects = new Map<string, CachedProjectInfo>();
+
+  constructor(options: DaemonStoreOptions) {
+    this.db = options.db;
+    this.now = options.now ?? (() => Date.now());
+    this.onEvent = options.onEvent;
+  }
+
+  /**
+   * Restores persisted sessions and approvals from SQLite and enriches
+   * sessions with metadata from Antigravity's projects.json cache.
+   */
+  hydrate(projectsCachePath: string): void {
+    this.projects = loadProjectsCache(projectsCachePath);
+    this.sessions.clear();
+    this.approvals.clear();
+
+    const persistedSessions = this.db.listSessions();
+    const enrichedToPersist: SessionState[] = [];
+
+    for (const session of persistedSessions) {
+      const match = findMatchingProject(session.cwd, this.projects);
+      let enriched = session;
+      let changed = false;
+
+      if (match) {
+        const nextTitle =
+          session.title.trim().length === 0 && match.title
+            ? match.title
+            : session.title;
+        const nextRepoRoot = session.repoRoot ?? match.repoRoot;
+        const nextBranch = session.branch ?? match.branch;
+
+        if (
+          nextTitle !== session.title ||
+          nextRepoRoot !== session.repoRoot ||
+          nextBranch !== session.branch
+        ) {
+          const candidate: SessionState = {
+            ...session,
+            title: nextTitle,
+          };
+          if (nextRepoRoot !== undefined) {
+            candidate.repoRoot = nextRepoRoot;
+          }
+          if (nextBranch !== undefined) {
+            candidate.branch = nextBranch;
+          }
+          enriched = sessionStateSchema.parse(candidate);
+          changed = true;
+        }
+      }
+
+      this.sessions.set(enriched.id, enriched);
+      if (changed) {
+        enrichedToPersist.push(enriched);
+      }
+    }
+
+    if (enrichedToPersist.length > 0) {
+      this.db.runInTransaction(() => {
+        for (const session of enrichedToPersist) {
+          this.db.upsertSession(session);
+        }
+      });
+    }
+
+    for (const approval of this.db.listApprovals()) {
+      this.approvals.set(approval.id, approval);
+    }
+  }
+
+  /** Returns the current sorted snapshot of all sessions and approvals. */
+  getSnapshot(): GetSessionsResponse {
+    const sessions = [...this.sessions.values()].sort(
+      (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
+    );
+    const approvals = [...this.approvals.values()].sort(
+      (a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id),
+    );
+    return { sessions, approvals };
+  }
+
+  /** Returns a single session by ID if tracked. */
+  getSession(id: string): SessionState | undefined {
+    return this.sessions.get(id);
+  }
+
+  /** Returns all project entries loaded from projects.json. */
+  getKnownProjects(): CachedProjectInfo[] {
+    return [...this.projects.values()];
+  }
+
+  /**
+   * Ingests a status heartbeat or partial update for a session, persists it
+   * to SQLite, and broadcasts a SESSION_UPSERT event.
+   */
+  ingestStatus(input: IngestStatusRequest): SessionState {
+    const existing = this.sessions.get(input.id);
+    const cachedProject = findMatchingProject(input.cwd, this.projects);
+
+    const resolvedTitle =
+      input.title !== undefined && input.title.trim().length > 0
+        ? input.title
+        : existing && existing.title.trim().length > 0
+          ? existing.title
+          : (cachedProject?.title ?? (path.basename(input.cwd) || input.cwd));
+
+    const resolvedStatus =
+      input.status ?? (existing?.status === 'blocked' ? 'blocked' : 'running');
+
+    const updatedAt = input.updatedAt ?? this.now();
+
+    const candidate: Record<string, unknown> = {
+      id: input.id,
+      title: resolvedTitle,
+      cwd: input.cwd,
+      isWorktree: input.isWorktree ?? existing?.isWorktree ?? false,
+      status: resolvedStatus,
+      currentAction: input.currentAction ?? existing?.currentAction ?? '',
+      contextUsagePct: input.contextUsagePct ?? existing?.contextUsagePct ?? 0,
+      dirtyFiles: input.dirtyFiles ?? existing?.dirtyFiles ?? [],
+      conflictWithSessionIds: existing?.conflictWithSessionIds ?? [],
+      updatedAt,
+    };
+
+    const repoRoot =
+      input.repoRoot ?? existing?.repoRoot ?? cachedProject?.repoRoot;
+    if (repoRoot !== undefined) {
+      candidate.repoRoot = repoRoot;
+    }
+
+    const branch = input.branch ?? existing?.branch ?? cachedProject?.branch;
+    if (branch !== undefined) {
+      candidate.branch = branch;
+    }
+
+    const tokenCount = input.tokenCount ?? existing?.tokenCount;
+    if (tokenCount !== undefined) {
+      candidate.tokenCount = tokenCount;
+    }
+
+    const parentSessionId = input.parentSessionId ?? existing?.parentSessionId;
+    if (parentSessionId !== undefined) {
+      candidate.parentSessionId = parentSessionId;
+    }
+
+    const session = sessionStateSchema.parse(candidate);
+
+    this.db.runInTransaction(() => {
+      this.db.upsertSession(session);
+      this.db.appendActivity(
+        session.id,
+        'SESSION_INGEST',
+        {
+          status: session.status,
+          currentAction: session.currentAction,
+        },
+        session.updatedAt,
+      );
+    });
+
+    this.sessions.set(session.id, session);
+    this.emit({ type: 'SESSION_UPSERT', payload: session });
+    return session;
+  }
+
+  /**
+   * Archives a session by ID, clears conflict links on any peer sessions,
+   * persists the changes, and emits SESSION_UPSERT events.
+   */
+  archiveSession(id: string): SessionState | undefined {
+    const existing = this.sessions.get(id);
+    if (!existing) {
+      return undefined;
+    }
+
+    const timestamp = this.now();
+    const archived = sessionStateSchema.parse({
+      ...existing,
+      status: 'archived',
+      conflictWithSessionIds: [],
+      updatedAt: timestamp,
+    });
+
+    const updatedPeers: SessionState[] = [];
+    for (const peer of this.sessions.values()) {
+      if (peer.id !== id && peer.conflictWithSessionIds.includes(id)) {
+        const updatedPeer = sessionStateSchema.parse({
+          ...peer,
+          conflictWithSessionIds: peer.conflictWithSessionIds.filter(
+            (conflictId) => conflictId !== id,
+          ),
+          updatedAt: timestamp,
+        });
+        updatedPeers.push(updatedPeer);
+      }
+    }
+
+    this.db.runInTransaction(() => {
+      this.db.upsertSession(archived);
+      this.db.appendActivity(
+        archived.id,
+        'SESSION_ARCHIVED',
+        { previousStatus: existing.status },
+        timestamp,
+      );
+      for (const peer of updatedPeers) {
+        this.db.upsertSession(peer);
+      }
+    });
+
+    this.sessions.set(archived.id, archived);
+    this.emit({ type: 'SESSION_UPSERT', payload: archived });
+    for (const peer of updatedPeers) {
+      this.sessions.set(peer.id, peer);
+      this.emit({ type: 'SESSION_UPSERT', payload: peer });
+    }
+
+    return archived;
+  }
+
+  /**
+   * Downgrades running sessions that have not received a heartbeat within
+   * idleTimeoutMs to idle status.
+   */
+  downgradeStaleRunningSessions(idleTimeoutMs: number): SessionState[] {
+    const timestamp = this.now();
+    const downgraded: SessionState[] = [];
+
+    for (const session of this.sessions.values()) {
+      if (
+        session.status === 'running' &&
+        timestamp - session.updatedAt >= idleTimeoutMs
+      ) {
+        downgraded.push(
+          sessionStateSchema.parse({
+            ...session,
+            status: 'idle',
+            updatedAt: timestamp,
+          }),
+        );
+      }
+    }
+
+    if (downgraded.length === 0) {
+      return downgraded;
+    }
+
+    this.db.runInTransaction(() => {
+      for (const session of downgraded) {
+        this.db.upsertSession(session);
+        this.db.appendActivity(
+          session.id,
+          'SESSION_IDLE_TIMEOUT',
+          { idleTimeoutMs },
+          timestamp,
+        );
+      }
+    });
+
+    for (const session of downgraded) {
+      this.sessions.set(session.id, session);
+      this.emit({ type: 'SESSION_UPSERT', payload: session });
+    }
+
+    return downgraded;
+  }
+
+  /**
+   * Idempotently seeds realistic mock sessions and a pending approval for
+   * dashboard development and debugging.
+   */
+  seedMockData(): DebugMockResponse {
+    const timestamp = this.now();
+
+    const mockSessions: SessionState[] = [
+      sessionStateSchema.parse({
+        id: 'mock-session-auth',
+        title: 'acme-api (OAuth Refresh)',
+        cwd: '/workspace/acme-api',
+        repoRoot: '/workspace/acme-api',
+        branch: 'feat/oauth-refresh',
+        isWorktree: false,
+        status: 'running',
+        currentAction: 'Running auth integration tests',
+        contextUsagePct: 48,
+        tokenCount: 61_440,
+        dirtyFiles: ['src/auth/session.ts', 'src/auth/tokens.ts'],
+        conflictWithSessionIds: ['mock-session-billing'],
+        updatedAt: timestamp,
+      }),
+      sessionStateSchema.parse({
+        id: 'mock-session-billing',
+        title: 'acme-api (Webhook Idempotency)',
+        cwd: '/workspace/acme-api-wt-billing',
+        repoRoot: '/workspace/acme-api',
+        branch: 'feat/webhook-idempotency',
+        isWorktree: true,
+        status: 'blocked',
+        currentAction: 'Waiting for approval: pnpm db:migrate --force',
+        contextUsagePct: 81,
+        tokenCount: 103_680,
+        dirtyFiles: ['src/auth/session.ts', 'src/billing/webhook.ts'],
+        conflictWithSessionIds: ['mock-session-auth'],
+        updatedAt: timestamp - 1_000,
+      }),
+      sessionStateSchema.parse({
+        id: 'mock-session-docs',
+        title: 'acme-web (Docs Migration)',
+        cwd: '/workspace/acme-web',
+        repoRoot: '/workspace/acme-web',
+        branch: 'docs/v2-migration',
+        isWorktree: false,
+        status: 'idle',
+        currentAction: 'Waiting for next prompt',
+        contextUsagePct: 92,
+        tokenCount: 117_760,
+        dirtyFiles: ['docs/migration.md'],
+        conflictWithSessionIds: [],
+        parentSessionId: 'mock-session-auth',
+        updatedAt: timestamp - 20_000,
+      }),
+    ];
+
+    const mockApproval = approvalRequestSchema.parse({
+      id: MOCK_APPROVAL_ID,
+      sessionId: 'mock-session-billing',
+      cwd: '/workspace/acme-api-wt-billing',
+      toolName: 'run_command',
+      toolInput: { command: 'pnpm db:migrate --force' },
+      status: 'pending',
+      createdAt: timestamp,
+    });
+
+    this.db.runInTransaction(() => {
+      for (const session of mockSessions) {
+        this.db.upsertSession(session);
+        this.db.appendActivity(
+          session.id,
+          'DEBUG_MOCK_SEED',
+          { status: session.status },
+          timestamp,
+        );
+      }
+      this.db.upsertApproval(mockApproval);
+    });
+
+    for (const session of mockSessions) {
+      this.sessions.set(session.id, session);
+      this.emit({ type: 'SESSION_UPSERT', payload: session });
+    }
+
+    this.approvals.set(mockApproval.id, mockApproval);
+    this.emit({ type: 'APPROVAL_CREATED', payload: mockApproval });
+
+    return {
+      ok: true,
+      sessions: mockSessions,
+      approvals: [mockApproval],
+    };
+  }
+
+  private emit(event: WsEvent): void {
+    this.onEvent?.(event);
+  }
+}

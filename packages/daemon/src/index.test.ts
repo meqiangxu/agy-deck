@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { getDefaultDaemonConfig } from './index.js';
+import {
+  getDefaultDaemonConfig,
+  isLoopbackOrigin,
+  resolveDaemonConfig,
+} from './index.js';
 
 describe('getDefaultDaemonConfig', () => {
   it('returns the default daemon host, port, and base URL', () => {
@@ -8,5 +12,63 @@ describe('getDefaultDaemonConfig', () => {
       port: 4099,
       baseUrl: 'http://127.0.0.1:4099',
     });
+  });
+});
+
+describe('resolveDaemonConfig', () => {
+  it('supports environment overrides and ephemeral port 0', () => {
+    const config = resolveDaemonConfig(
+      {},
+      {
+        AGY_DECK_HOST: 'localhost',
+        AGY_DECK_PORT: '0',
+        AGY_DECK_DB_PATH: '/tmp/agy-test/daemon.db',
+        AGY_DECK_PROJECTS_CACHE_PATH: '/tmp/agy-test/projects.json',
+        AGY_DECK_HEARTBEAT_IDLE_TIMEOUT_MS: '20000',
+        AGY_DECK_WATCHDOG_INTERVAL_MS: '500',
+      },
+    );
+
+    expect(config).toEqual({
+      host: 'localhost',
+      port: 0,
+      dbPath: '/tmp/agy-test/daemon.db',
+      projectsCachePath: '/tmp/agy-test/projects.json',
+      heartbeatIdleTimeoutMs: 20_000,
+      watchdogIntervalMs: 500,
+    });
+  });
+
+  it('rejects non-loopback hosts', () => {
+    expect(() => resolveDaemonConfig({ host: '0.0.0.0' })).toThrow(RangeError);
+    expect(() => resolveDaemonConfig({ host: '192.168.1.50' })).toThrow(
+      RangeError,
+    );
+  });
+
+  it('rejects invalid ports and intervals', () => {
+    expect(() => resolveDaemonConfig({ port: -1 })).toThrow(RangeError);
+    expect(() => resolveDaemonConfig({ port: 70_000 })).toThrow(RangeError);
+    expect(() =>
+      resolveDaemonConfig({}, { AGY_DECK_PORT: 'not-a-number' }),
+    ).toThrow(RangeError);
+    expect(() => resolveDaemonConfig({ heartbeatIdleTimeoutMs: 0 })).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonConfig({ watchdogIntervalMs: -5 })).toThrow(
+      RangeError,
+    );
+  });
+});
+
+describe('isLoopbackOrigin', () => {
+  it('accepts strict loopback HTTP origins and rejects others', () => {
+    expect(isLoopbackOrigin('http://localhost:3000')).toBe(true);
+    expect(isLoopbackOrigin('http://127.0.0.1:4099')).toBe(true);
+    expect(isLoopbackOrigin('http://[::1]:5173')).toBe(true);
+    expect(isLoopbackOrigin('https://evil.com')).toBe(false);
+    expect(isLoopbackOrigin('http://localhost.evil.com')).toBe(false);
+    expect(isLoopbackOrigin('https://localhost:3000')).toBe(false);
+    expect(isLoopbackOrigin('not-a-url')).toBe(false);
   });
 });

@@ -11,12 +11,21 @@
     }
   },
   "dependencies": {
-    "@agy-deck/shared": "workspace:*"
+    "@agy-deck/shared": "workspace:*",
+    "@hono/node-server": "^1.19.19",
+    "better-sqlite3": "^12.11.1",
+    "hono": "^4.13.26",
+    "ws": "^8.23.2"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/ws": "^8.18.2"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "dev": "tsc -p tsconfig.build.json --watch",
+    "start": "node dist/cli.js",
     "test": "vitest run",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
   }
