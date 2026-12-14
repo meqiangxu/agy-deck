@@ -1045,4 +1045,58 @@ describe('InspectorDrawer', () => {
 
     expect(screen.queryByText('+standalone-a-diff')).not.toBeInTheDocument();
   });
+
+  it('renders structured diff2html unified diff files in CodeDiffTab and SESSION_NOT_FOUND in QuickReplyTab', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({
+      id: 's-unified',
+      dirtyFiles: ['src/app.ts'],
+    });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [session], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('s-unified', 'diff');
+
+    const diffFetcher = vi.fn().mockResolvedValue({
+      sessionId: 's-unified',
+      dirtyFiles: ['src/app.ts'],
+      diff: [
+        'diff --git a/src/app.ts b/src/app.ts',
+        '--- a/src/app.ts',
+        '+++ b/src/app.ts',
+        '@@ -1 +1 @@',
+        '-const oldLine = 1;',
+        '+const newLine = 2;',
+      ].join('\n'),
+      untrackedFiles: [{ path: 'extra.txt', content: 'untracked content' }],
+    } satisfies SessionDiffResponse);
+
+    const onSendReply = vi
+      .fn()
+      .mockRejectedValue(
+        new DaemonApiError('Session not found', 404, 'SESSION_NOT_FOUND'),
+      );
+
+    render(
+      <InspectorDrawer diffFetcher={diffFetcher} onSendReply={onSendReply} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('unified-diff-files')).toBeInTheDocument();
+    });
+    expect(screen.getByText('+const newLine = 2;')).toBeInTheDocument();
+    expect(screen.getByText('+ extra.txt')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Quick Reply' }));
+    await user.type(
+      screen.getByLabelText('Send Instruction to Session'),
+      'hello',
+    );
+    await user.click(screen.getByRole('button', { name: 'Send Reply' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Session not found');
+    });
+  });
 });

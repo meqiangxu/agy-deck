@@ -41,6 +41,14 @@ export interface ParsedGitStatus {
   dirtyFiles: string[];
 }
 
+/**
+ * Extended porcelain v2 status metadata including untracked file paths
+ * separated from tracked dirty files.
+ */
+export interface ParsedGitStatusDetailed extends ParsedGitStatus {
+  untrackedPaths: string[];
+}
+
 /** Options controlling a single Git directory probe. */
 export interface ProbeGitOptions {
   timeoutMs?: number;
@@ -94,12 +102,16 @@ function sliceAfterSpaces(
 const BRANCH_HEAD_PREFIX = '# branch.head ';
 
 /**
- * Parses `git status --porcelain=v2 --branch -z -uall` output into branch
- * metadata and sorted, deduplicated repo-relative POSIX dirty file paths.
+ * Parses `git status --porcelain=v2 [--branch] -z -uall` output into branch
+ * metadata, sorted/deduplicated dirty file paths, and sorted/deduplicated
+ * untracked file paths.
  */
-export function parseGitStatusPorcelainV2(stdout: string): ParsedGitStatus {
+export function parseGitStatusPorcelainV2Detailed(
+  stdout: string,
+): ParsedGitStatusDetailed {
   const tokens = stdout.split('\0');
   const files = new Set<string>();
+  const untracked = new Set<string>();
   let branch: string | undefined;
 
   for (let index = 0; index < tokens.length; index += 1) {
@@ -126,6 +138,7 @@ export function parseGitStatusPorcelainV2(stdout: string): ParsedGitStatus {
       const filePath = normalizePorcelainPath(entry.slice(2));
       if (filePath !== undefined) {
         files.add(filePath);
+        untracked.add(filePath);
       }
       continue;
     }
@@ -168,11 +181,27 @@ export function parseGitStatusPorcelainV2(stdout: string): ParsedGitStatus {
     }
   }
 
-  const parsed: ParsedGitStatus = {
+  const parsed: ParsedGitStatusDetailed = {
     dirtyFiles: [...files].sort(),
+    untrackedPaths: [...untracked].sort(),
   };
   if (branch !== undefined) {
     parsed.branch = branch;
+  }
+  return parsed;
+}
+
+/**
+ * Parses `git status --porcelain=v2 --branch -z -uall` output into branch
+ * metadata and sorted, deduplicated repo-relative POSIX dirty file paths.
+ */
+export function parseGitStatusPorcelainV2(stdout: string): ParsedGitStatus {
+  const detailed = parseGitStatusPorcelainV2Detailed(stdout);
+  const parsed: ParsedGitStatus = {
+    dirtyFiles: detailed.dirtyFiles,
+  };
+  if (detailed.branch !== undefined) {
+    parsed.branch = detailed.branch;
   }
   return parsed;
 }

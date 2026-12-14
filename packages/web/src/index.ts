@@ -30,6 +30,16 @@ export {
   type StatusBadgeProps,
 } from './components/common/StatusBadge.js';
 export {
+  UnifiedDiffViewer,
+  type UnifiedDiffViewerProps,
+} from './components/diff/UnifiedDiffViewer.js';
+export {
+  type DiffLoadState,
+  type UseSessionDiffOptions,
+  type UseSessionDiffResult,
+  useSessionDiff,
+} from './components/diff/useSessionDiff.js';
+export {
   CodeDiffTab,
   MAX_DIFF_PREVIEW_CHARS,
   MAX_UNTRACKED_PREVIEW_CHARS,
@@ -103,6 +113,18 @@ export {
   isEditableKeyboardTarget,
   resolveConflictPeerTitles,
 } from './features/mission-control/mission-control-utils.js';
+export {
+  ReviewFeedbackBar,
+  type ReviewFeedbackBarProps,
+} from './features/review-inbox/ReviewFeedbackBar.js';
+export {
+  ReviewInboxView,
+  type ReviewInboxViewProps,
+} from './features/review-inbox/ReviewInboxView.js';
+export {
+  ReviewSessionList,
+  type ReviewSessionListProps,
+} from './features/review-inbox/ReviewSessionList.js';
 export {
   DEFAULT_MAX_ACTIVITY_ENTRIES,
   EMPTY_SESSION_ACTIVITIES,

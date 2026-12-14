@@ -4,10 +4,18 @@ import {
   apiErrorResponseSchema,
   createSessionResponseSchema,
   getApprovalDecidePath,
+  getSessionDiffPath,
+  getSessionHandoffPath,
+  getSessionReplyPath,
+  sessionDiffResponseSchema,
+  sessionHandoffResponseSchema,
+  sessionReplyResponseSchema,
 } from '@agy-deck/shared';
+import { AgyExecutor, AgyExecutorError } from './agy-executor.js';
 import { type CreateAppOptions, createApp } from './app.js';
 import { ApprovalAbortedError, ApprovalQueue } from './approval-queue.js';
 import { DaemonDatabase } from './db.js';
+import { GitDiffError, GitDiffExecutor } from './git-diff.js';
 import {
   SessionLaunchError,
   type SessionLauncher,
@@ -375,5 +383,181 @@ describe('createApp', () => {
     expect(
       store.getSnapshot().sessions.some((s) => s.id === 'sess-new-1'),
     ).toBe(true);
+  });
+
+  it('handles GET /api/sessions/:id/diff validation, 404, 200, and executor errors', async () => {
+    const db = new DaemonDatabase(':memory:');
+    openDbs.push(db);
+    const store = new DaemonStore({ db, now: () => 2_000 });
+    const gitDiffExecutor = new GitDiffExecutor();
+    const app = createApp(store, new ApprovalQueue({ store }), {
+      gitDiffExecutor,
+    });
+
+    const invalidRes = await app.request('/api/sessions/%20%20/diff');
+    expect(invalidRes.status).toBe(400);
+
+    const missingRes = await app.request(getSessionDiffPath('unknown-sess'));
+    expect(missingRes.status).toBe(404);
+
+    store.ingestStatus({
+      id: 'sess-diff',
+      cwd: '/workspace/app',
+      status: 'running',
+    });
+
+    vi.spyOn(gitDiffExecutor, 'getSessionDiff').mockResolvedValueOnce({
+      sessionId: 'sess-diff',
+      diff: 'diff --git a/a.ts b/a.ts\n',
+      dirtyFiles: ['a.ts'],
+      untrackedFiles: [],
+    });
+    const okRes = await app.request(getSessionDiffPath('sess-diff'));
+    expect(okRes.status).toBe(200);
+    expect(sessionDiffResponseSchema.parse(await okRes.json())).toEqual({
+      sessionId: 'sess-diff',
+      diff: 'diff --git a/a.ts b/a.ts\n',
+      dirtyFiles: ['a.ts'],
+      untrackedFiles: [],
+    });
+
+    const cases: Array<[GitDiffError['code'], number]> = [
+      ['INVALID_CWD', 422],
+      ['NOT_A_GIT_REPO', 422],
+      ['REQUEST_ABORTED', 408],
+      ['COMMAND_TIMEOUT', 504],
+      ['DIFF_TOO_LARGE', 413],
+      ['GIT_EXEC_ERROR', 502],
+    ];
+    for (const [code, expectedStatus] of cases) {
+      vi.spyOn(gitDiffExecutor, 'getSessionDiff').mockRejectedValueOnce(
+        new GitDiffError(code, `err ${code}`),
+      );
+      const errRes = await app.request(getSessionDiffPath('sess-diff'));
+      expect(errRes.status).toBe(expectedStatus);
+      const body = apiErrorResponseSchema.parse(await errRes.json());
+      expect(body.code).toBe(code);
+    }
+  });
+
+  it('handles POST /api/sessions/:id/reply validation, 404, 200, and executor errors', async () => {
+    const db = new DaemonDatabase(':memory:');
+    openDbs.push(db);
+    const store = new DaemonStore({ db, now: () => 3_000 });
+    const agyExecutor = new AgyExecutor();
+    const app = createApp(store, new ApprovalQueue({ store }), { agyExecutor });
+
+    const invalidJson = await app.request(getSessionReplyPath('sess-1'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{bad',
+    });
+    expect(invalidJson.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await invalidJson.json()).code).toBe(
+      'INVALID_JSON',
+    );
+
+    const invalidPayload = await app.request(getSessionReplyPath('sess-1'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: '   ' }),
+    });
+    expect(invalidPayload.status).toBe(400);
+
+    const missingRes = await app.request(getSessionReplyPath('missing-sess'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'hello' }),
+    });
+    expect(missingRes.status).toBe(404);
+
+    store.ingestStatus({
+      id: 'sess-reply',
+      cwd: '/workspace/app',
+      status: 'running',
+    });
+
+    vi.spyOn(agyExecutor, 'reply').mockResolvedValueOnce({ output: 'ok' });
+    const okRes = await app.request(getSessionReplyPath('sess-reply'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'continue' }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(sessionReplyResponseSchema.parse(await okRes.json())).toEqual({
+      ok: true,
+      sessionId: 'sess-reply',
+      repliedAt: 3_000,
+      output: 'ok',
+    });
+
+    const cases: Array<[AgyExecutorError['code'], number]> = [
+      ['INVALID_CWD', 422],
+      ['REQUEST_ABORTED', 408],
+      ['COMMAND_TIMEOUT', 504],
+      ['AGY_NOT_FOUND', 503],
+      ['OUTPUT_TOO_LARGE', 502],
+      ['AGY_EXEC_ERROR', 502],
+      ['INVALID_HANDOFF_OUTPUT', 502],
+    ];
+    for (const [code, expectedStatus] of cases) {
+      vi.spyOn(agyExecutor, 'reply').mockRejectedValueOnce(
+        new AgyExecutorError(code, `err ${code}`),
+      );
+      const errRes = await app.request(getSessionReplyPath('sess-reply'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ message: 'continue' }),
+      });
+      expect(errRes.status).toBe(expectedStatus);
+      const body = apiErrorResponseSchema.parse(await errRes.json());
+      expect(body.code).toBe(code);
+    }
+  });
+
+  it('handles POST /api/sessions/:id/handoff empty body, invalid JSON, 404, and 200', async () => {
+    const db = new DaemonDatabase(':memory:');
+    openDbs.push(db);
+    const store = new DaemonStore({ db, now: () => 4_000 });
+    const agyExecutor = new AgyExecutor();
+    const app = createApp(store, new ApprovalQueue({ store }), { agyExecutor });
+
+    const badJson = await app.request(getSessionHandoffPath('sess-1'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{bad',
+    });
+    expect(badJson.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await badJson.json()).code).toBe(
+      'INVALID_JSON',
+    );
+
+    const missingRes = await app.request(getSessionHandoffPath('missing'), {
+      method: 'POST',
+    });
+    expect(missingRes.status).toBe(404);
+
+    store.ingestStatus({
+      id: 'sess-parent',
+      title: 'Parent Task',
+      cwd: '/workspace/app',
+      status: 'idle',
+    });
+
+    vi.spyOn(agyExecutor, 'handoff').mockResolvedValueOnce({
+      childSessionId: 'sess-child',
+      targetCwd: '/workspace/app',
+      summary: 'Ready to continue.',
+    });
+    const emptyBodyRes = await app.request(
+      getSessionHandoffPath('sess-parent'),
+      { method: 'POST' },
+    );
+    expect(emptyBodyRes.status).toBe(200);
+    const body = sessionHandoffResponseSchema.parse(await emptyBodyRes.json());
+    expect(body.parentSessionId).toBe('sess-parent');
+    expect(body.childSession.id).toBe('sess-child');
+    expect(body.childSession.parentSessionId).toBe('sess-parent');
+    expect(body.summary).toBe('Ready to continue.');
   });
 });

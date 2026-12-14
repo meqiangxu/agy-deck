@@ -17,13 +17,20 @@ import {
   debugMockResponseSchema,
   getApprovalDecidePath,
   getSessionArchivePath,
+  getSessionDiffPath,
+  getSessionHandoffPath,
+  getSessionReplyPath,
   getSessionsResponseSchema,
   ingestStatusResponseSchema,
   initStateEventSchema,
   sessionArchiveResponseSchema,
+  sessionDiffResponseSchema,
+  sessionHandoffResponseSchema,
+  sessionReplyResponseSchema,
   sessionUpsertEventSchema,
   wsEventSchema,
 } from '@agy-deck/shared';
+import { type CommandRunner } from './command-runner.js';
 import { DaemonDatabase } from './db.js';
 import { type DaemonServer, createDaemonServer } from './server.js';
 import { type SessionLauncher } from './session-launcher.js';
@@ -2221,6 +2228,169 @@ describe('daemon integration', () => {
       });
     } finally {
       db.close();
+    }
+  });
+
+  it('serves real git diff and executes reply/handoff with WS and SQLite persistence', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const missingCache = path.join(dir, 'missing-projects.json');
+    const repoDir = path.join(dir, 'repo');
+    const targetDir = path.join(dir, 'target-repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    fs.mkdirSync(targetDir, { recursive: true });
+
+    execFileSync('git', ['init'], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, 'app.ts'), 'export const x = 1;\n');
+    execFileSync('git', ['add', 'app.ts'], { cwd: repoDir });
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '-m',
+        'init',
+      ],
+      { cwd: repoDir },
+    );
+
+    const agyCalls: Array<{
+      file: string;
+      args: readonly string[];
+      cwd: string;
+    }> = [];
+    const commandRunner: CommandRunner = async (file, args, options) => {
+      if (file === 'git') {
+        const { execFileCommandRunner } = await import('./command-runner.js');
+        return execFileCommandRunner(file, args, options);
+      }
+      agyCalls.push({ file, args, cwd: options.cwd });
+      if (args.includes('--output-format')) {
+        if (args.includes('--conversation')) {
+          return {
+            ok: true,
+            stdout: JSON.stringify({ summary: 'Handed off state summary.' }),
+            stderr: '',
+          };
+        }
+        return {
+          ok: true,
+          stdout: JSON.stringify({ session_id: 'child-e2e-1' }),
+          stderr: '',
+        };
+      }
+      return { ok: true, stdout: 'Reply acknowledged', stderr: '' };
+    };
+
+    const server1 = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: missingCache,
+      gitProbeIntervalMs: 60_000,
+      gitProbeDebounceMs: 10,
+      commandRunner,
+    });
+    ctx.servers.push(server1);
+    const info = await server1.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const ingestRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'sess-e2e',
+        title: 'E2E Session',
+        cwd: repoDir,
+        status: 'idle',
+      }),
+    });
+    expect(ingestRes.status).toBe(200);
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' && event.payload.id === 'sess-e2e',
+    );
+
+    fs.writeFileSync(path.join(repoDir, 'app.ts'), 'export const x = 2;\n');
+    fs.writeFileSync(path.join(repoDir, 'notes.md'), '# Notes\n');
+    fs.writeFileSync(
+      path.join(repoDir, 'blob.bin'),
+      Buffer.from([0x00, 0x01, 0x02]),
+    );
+
+    const diffRes = await fetch(
+      `${info.baseUrl}${getSessionDiffPath('sess-e2e')}`,
+    );
+    expect(diffRes.status).toBe(200);
+    const diffBody = sessionDiffResponseSchema.parse(await diffRes.json());
+    expect(diffBody.diff).toContain('+export const x = 2;');
+    expect(diffBody.dirtyFiles).toEqual(['app.ts', 'blob.bin', 'notes.md']);
+    expect(diffBody.untrackedFiles).toEqual([
+      { path: 'blob.bin', binary: true },
+      { path: 'notes.md', content: '# Notes\n' },
+    ]);
+
+    const replyRes = await fetch(
+      `${info.baseUrl}${getSessionReplyPath('sess-e2e')}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ message: 'Run pnpm test' }),
+      },
+    );
+    expect(replyRes.status).toBe(200);
+    const replyBody = sessionReplyResponseSchema.parse(await replyRes.json());
+    expect(replyBody.output).toBe('Reply acknowledged');
+    expect(agyCalls[0]).toEqual({
+      file: 'agy',
+      args: ['--conversation', 'sess-e2e', '-p', 'Run pnpm test'],
+      cwd: repoDir,
+    });
+
+    const handoffRes = await fetch(
+      `${info.baseUrl}${getSessionHandoffPath('sess-e2e')}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ targetCwd: targetDir }),
+      },
+    );
+    expect(handoffRes.status).toBe(200);
+    const handoffBody = sessionHandoffResponseSchema.parse(
+      await handoffRes.json(),
+    );
+    expect(handoffBody.parentSessionId).toBe('sess-e2e');
+    expect(handoffBody.childSession.id).toBe('child-e2e-1');
+    expect(handoffBody.childSession.parentSessionId).toBe('sess-e2e');
+    expect(handoffBody.childSession.cwd).toBe(targetDir);
+    expect(agyCalls).toHaveLength(3);
+    expect(agyCalls[2]?.cwd).toBe(targetDir);
+
+    const childUpsert = await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' && event.payload.id === 'child-e2e-1',
+    );
+    const parsedUpsert = sessionUpsertEventSchema.parse(childUpsert);
+    expect(parsedUpsert.payload.parentSessionId).toBe('sess-e2e');
+
+    await server1.stop();
+
+    const reloadedDb = new DaemonDatabase(dbPath);
+    try {
+      const persistedChild = reloadedDb
+        .listSessions()
+        .find((session) => session.id === 'child-e2e-1');
+      expect(persistedChild?.parentSessionId).toBe('sess-e2e');
+      expect(reloadedDb.listActivity('sess-e2e')[0]?.eventType).toBe(
+        'SESSION_HANDOFF',
+      );
+    } finally {
+      reloadedDb.close();
     }
   });
 });

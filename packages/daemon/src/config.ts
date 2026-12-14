@@ -9,12 +9,21 @@ import {
   type DaemonEndpointConfig,
   getDaemonBaseUrl,
 } from '@agy-deck/shared';
+import { type CommandRunner } from './command-runner.js';
 import { type SessionLauncher } from './session-launcher.js';
 
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 1_000;
 export const DEFAULT_GIT_PROBE_TIMEOUT_MS = 3_000;
 export const DEFAULT_GIT_PROBE_DEBOUNCE_MS = 100;
 export const DEFAULT_GIT_PROBE_CONCURRENCY = 4;
+export const DEFAULT_GIT_DIFF_TIMEOUT_MS = 10_000;
+export const DEFAULT_GIT_DIFF_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+export const DEFAULT_UNTRACKED_MAX_FILE_BYTES = 64 * 1024;
+export const DEFAULT_UNTRACKED_MAX_TOTAL_BYTES = 1024 * 1024;
+export const DEFAULT_UNTRACKED_MAX_FILES = 200;
+export const DEFAULT_AGY_BIN = 'agy';
+export const DEFAULT_AGY_COMMAND_TIMEOUT_MS = 120_000;
+export const DEFAULT_AGY_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const LOOPBACK_ORIGIN_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -58,6 +67,9 @@ export interface DaemonConfig {
   gitProbeTimeoutMs: number;
   gitProbeDebounceMs: number;
   gitProbeConcurrency: number;
+  gitDiffTimeoutMs: number;
+  agyBin: string;
+  agyCommandTimeoutMs: number;
   approvalTimeoutMs: number;
 }
 
@@ -73,7 +85,11 @@ export interface DaemonServerOptions {
   gitProbeTimeoutMs?: number;
   gitProbeDebounceMs?: number;
   gitProbeConcurrency?: number;
+  gitDiffTimeoutMs?: number;
+  agyBin?: string;
+  agyCommandTimeoutMs?: number;
   approvalTimeoutMs?: number;
+  commandRunner?: CommandRunner;
   now?: () => number;
   launchSession?: SessionLauncher;
 }
@@ -259,6 +275,39 @@ export function resolveDaemonConfig(
           Number.MAX_SAFE_INTEGER,
         );
 
+  const gitDiffTimeoutMs =
+    options.gitDiffTimeoutMs !== undefined
+      ? validatePositiveInt(options.gitDiffTimeoutMs, 'gitDiffTimeoutMs')
+      : parseIntegerOption(
+          env.AGY_DECK_GIT_DIFF_TIMEOUT_MS,
+          DEFAULT_GIT_DIFF_TIMEOUT_MS,
+          'AGY_DECK_GIT_DIFF_TIMEOUT_MS',
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+
+  const rawAgyBin =
+    options.agyBin ??
+    (env.AGY_DECK_AGY_BIN !== undefined &&
+    env.AGY_DECK_AGY_BIN.trim().length > 0
+      ? env.AGY_DECK_AGY_BIN
+      : DEFAULT_AGY_BIN);
+  const agyBin = rawAgyBin.trim();
+  if (agyBin.length === 0) {
+    throw new RangeError('Invalid agyBin: must not be empty');
+  }
+
+  const agyCommandTimeoutMs =
+    options.agyCommandTimeoutMs !== undefined
+      ? validatePositiveInt(options.agyCommandTimeoutMs, 'agyCommandTimeoutMs')
+      : parseIntegerOption(
+          env.AGY_DECK_AGY_COMMAND_TIMEOUT_MS,
+          DEFAULT_AGY_COMMAND_TIMEOUT_MS,
+          'AGY_DECK_AGY_COMMAND_TIMEOUT_MS',
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+
   const approvalTimeoutMs =
     options.approvalTimeoutMs !== undefined
       ? validatePositiveInt(
@@ -285,6 +334,9 @@ export function resolveDaemonConfig(
     gitProbeTimeoutMs,
     gitProbeDebounceMs,
     gitProbeConcurrency,
+    gitDiffTimeoutMs,
+    agyBin,
+    agyCommandTimeoutMs,
     approvalTimeoutMs,
   };
 }

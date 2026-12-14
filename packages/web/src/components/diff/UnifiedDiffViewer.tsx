@@ -1,0 +1,343 @@
+import { type SessionDiffResponse } from '@agy-deck/shared';
+import { parse as parseUnifiedDiff } from 'diff2html';
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import { useMemo, useState } from 'react';
+
+export const MAX_DIFF_PREVIEW_CHARS = 100_000;
+export const MAX_UNTRACKED_PREVIEW_CHARS = 50_000;
+
+type ParsedDiffFile = ReturnType<typeof parseUnifiedDiff>[number];
+type ParsedDiffLine = ParsedDiffFile['blocks'][number]['lines'][number];
+
+interface TruncatedPreview {
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly omittedChars: number;
+}
+
+/**
+ * Truncates preview text to `maxChars` without splitting UTF-16 surrogate
+ * pairs.
+ */
+export function truncatePreviewText(
+  content: string,
+  maxChars: number,
+): TruncatedPreview {
+  if (content.length <= maxChars) {
+    return { text: content, truncated: false, omittedChars: 0 };
+  }
+  let end = maxChars;
+  if (end > 0) {
+    const code = content.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return {
+    text: content.slice(0, end),
+    truncated: true,
+    omittedChars: content.length - end,
+  };
+}
+
+function getDisplayFileName(file: ParsedDiffFile): string {
+  if (file.isRename && file.oldName !== file.newName) {
+    return `${file.oldName} → ${file.newName}`;
+  }
+  if (file.isDeleted) {
+    return file.oldName;
+  }
+  return file.newName !== '/dev/null' ? file.newName : file.oldName;
+}
+
+function getFileStatusLabel(file: ParsedDiffFile): string | null {
+  if (file.isBinary) {
+    return 'Binary';
+  }
+  if (file.isNew) {
+    return 'New';
+  }
+  if (file.isDeleted) {
+    return 'Deleted';
+  }
+  if (file.isRename) {
+    return 'Renamed';
+  }
+  return null;
+}
+
+function getLineClassName(line: ParsedDiffLine): string {
+  const kind: string = line.type;
+  if (kind === 'insert') {
+    return 'bg-emerald-950/40 text-emerald-200';
+  }
+  if (kind === 'delete') {
+    return 'bg-rose-950/40 text-rose-200';
+  }
+  return 'text-slate-300';
+}
+
+function safeParseUnifiedDiff(rawDiff: string): ParsedDiffFile[] {
+  if (rawDiff.trim().length === 0) {
+    return [];
+  }
+  try {
+    const parsed = parseUnifiedDiff(rawDiff);
+    const hasRenderable = parsed.some(
+      (file) =>
+        file.blocks.length > 0 ||
+        (file.isBinary ?? false) ||
+        (file.isRename ?? false) ||
+        (file.isDeleted ?? false) ||
+        (file.isNew ?? false),
+    );
+    return hasRenderable ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+interface DiffFileCardProps {
+  readonly file: ParsedDiffFile;
+  readonly fileKey: string;
+}
+
+function DiffFileCard({ file, fileKey }: DiffFileCardProps) {
+  const [collapsed, setCollapsed] = useState(false);
+  const displayName = getDisplayFileName(file);
+  const statusLabel = getFileStatusLabel(file);
+
+  return (
+    <div
+      data-testid="diff-file-card"
+      className="overflow-hidden rounded-lg border border-slate-800 bg-slate-950"
+    >
+      <button
+        type="button"
+        onClick={() => {
+          setCollapsed((prev) => !prev);
+        }}
+        aria-expanded={!collapsed}
+        className="flex w-full items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-900/70 px-3 py-2 text-left transition hover:bg-slate-900"
+      >
+        <span className="flex min-w-0 items-center gap-2">
+          {collapsed ? (
+            <ChevronRight
+              className="h-3.5 w-3.5 shrink-0 text-slate-400"
+              aria-hidden="true"
+            />
+          ) : (
+            <ChevronDown
+              className="h-3.5 w-3.5 shrink-0 text-slate-400"
+              aria-hidden="true"
+            />
+          )}
+          <span className="truncate font-mono text-xs font-medium text-slate-100">
+            {displayName}
+          </span>
+          {statusLabel !== null && (
+            <span className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-300">
+              {statusLabel}
+            </span>
+          )}
+        </span>
+        <span className="flex shrink-0 items-center gap-2 font-mono text-xs">
+          <span className="text-emerald-400">+{file.addedLines}</span>
+          <span className="text-rose-400">-{file.deletedLines}</span>
+        </span>
+      </button>
+
+      {!collapsed && (
+        <div className="overflow-x-auto">
+          {file.isBinary ? (
+            <p className="px-3 py-2.5 text-xs text-slate-400">
+              Binary file changed.
+            </p>
+          ) : file.blocks.length === 0 ? (
+            <p className="px-3 py-2.5 text-xs text-slate-400">
+              No line changes.
+            </p>
+          ) : (
+            <div className="divide-y divide-slate-800/60 font-mono text-xs">
+              {file.blocks.map((block, blockIndex) => (
+                <div key={`${fileKey}-block-${String(blockIndex)}`}>
+                  <div className="bg-slate-900/50 px-3 py-1 text-[11px] text-sky-300/80">
+                    {block.header}
+                  </div>
+                  <div>
+                    {block.lines.map((line, lineIndex) => (
+                      <div
+                        key={`${fileKey}-b${String(blockIndex)}-l${String(
+                          lineIndex,
+                        )}`}
+                        className={`flex leading-5 ${getLineClassName(line)}`}
+                      >
+                        <span className="w-10 shrink-0 select-none border-r border-slate-800/60 px-2 text-right text-[11px] text-slate-500">
+                          {line.oldNumber ?? ''}
+                        </span>
+                        <span className="w-10 shrink-0 select-none border-r border-slate-800/60 px-2 text-right text-[11px] text-slate-500">
+                          {line.newNumber ?? ''}
+                        </span>
+                        <span className="min-w-0 flex-1 whitespace-pre px-3">
+                          {line.content}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Props for {@link UnifiedDiffViewer}. */
+export interface UnifiedDiffViewerProps {
+  readonly diffResponse: SessionDiffResponse;
+  readonly variant?: 'compact' | 'full';
+}
+
+/**
+ * Renders tracked unified diffs (parsed via `diff2html` into XSS-safe React
+ * elements) alongside untracked file previews.
+ */
+export function UnifiedDiffViewer({
+  diffResponse,
+  variant = 'full',
+}: UnifiedDiffViewerProps) {
+  const { diff, untrackedFiles } = diffResponse;
+  const hasDiffContent = diff.trim().length > 0;
+
+  const truncatedDiff = useMemo(
+    () => truncatePreviewText(diff, MAX_DIFF_PREVIEW_CHARS),
+    [diff],
+  );
+
+  const parsedFiles = useMemo(
+    () => safeParseUnifiedDiff(truncatedDiff.text),
+    [truncatedDiff.text],
+  );
+
+  const untrackedPreviews = useMemo(
+    () =>
+      untrackedFiles.map((untracked) => ({
+        ...untracked,
+        preview:
+          !untracked.binary && untracked.content !== undefined
+            ? truncatePreviewText(
+                untracked.content,
+                MAX_UNTRACKED_PREVIEW_CHARS,
+              )
+            : null,
+      })),
+    [untrackedFiles],
+  );
+
+  const diffScrollClass = variant === 'compact' ? 'max-h-96 overflow-auto' : '';
+  const untrackedScrollClass =
+    variant === 'compact' ? 'max-h-48 overflow-auto' : 'overflow-x-auto';
+
+  return (
+    <div className="space-y-4" data-testid="diff-preview-panel">
+      {hasDiffContent ? (
+        <div className="space-y-1.5">
+          {parsedFiles.length > 0 ? (
+            <div
+              data-testid="unified-diff-files"
+              className={`space-y-3 ${diffScrollClass}`.trim()}
+            >
+              {parsedFiles.map((file, index) => {
+                const fileKey = `${file.oldName}->${file.newName}#${String(
+                  index,
+                )}`;
+                return (
+                  <DiffFileCard key={fileKey} file={file} fileKey={fileKey} />
+                );
+              })}
+            </div>
+          ) : (
+            <pre
+              className={`${
+                variant === 'compact' ? 'max-h-96' : ''
+              } overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-200`.trim()}
+            >
+              {truncatedDiff.text}
+            </pre>
+          )}
+          {truncatedDiff.truncated && (
+            <p
+              data-testid="diff-truncated-notice"
+              className="text-xs text-amber-300"
+            >
+              Diff preview truncated at{' '}
+              {MAX_DIFF_PREVIEW_CHARS.toLocaleString()} characters (
+              {truncatedDiff.omittedChars.toLocaleString()} characters omitted).
+            </p>
+          )}
+        </div>
+      ) : (
+        <p className="rounded-lg border border-slate-800 bg-slate-900/40 p-3 text-xs text-slate-400">
+          No tracked diff hunks returned.
+        </p>
+      )}
+
+      {untrackedPreviews.length > 0 && (
+        <div className="space-y-2">
+          <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            Untracked Files ({untrackedPreviews.length})
+          </h4>
+          {untrackedPreviews.map((untracked) => (
+            <div
+              key={untracked.path}
+              className="rounded-lg border border-slate-800 bg-slate-950/80 p-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <p className="font-mono text-xs font-medium text-emerald-300">
+                  + {untracked.path}
+                </p>
+                {untracked.truncated === true && (
+                  <span
+                    data-testid="untracked-daemon-truncated-badge"
+                    className="rounded border border-amber-500/40 bg-amber-950/30 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                  >
+                    Truncated by daemon
+                  </span>
+                )}
+              </div>
+              {untracked.binary ? (
+                <p className="mt-1 text-xs text-slate-400">
+                  Binary file omitted.
+                </p>
+              ) : (
+                untracked.preview !== null && (
+                  <>
+                    <pre
+                      className={`mt-2 font-mono text-xs text-slate-300 ${untrackedScrollClass}`.trim()}
+                    >
+                      {untracked.preview.text}
+                    </pre>
+                    {untracked.preview.truncated && (
+                      <p
+                        data-testid="untracked-truncated-notice"
+                        className="mt-1.5 text-xs text-amber-300"
+                      >
+                        File preview truncated at{' '}
+                        {MAX_UNTRACKED_PREVIEW_CHARS.toLocaleString()}{' '}
+                        characters (
+                        {untracked.preview.omittedChars.toLocaleString()}{' '}
+                        characters omitted).
+                      </p>
+                    )}
+                  </>
+                )
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

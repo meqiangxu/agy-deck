@@ -25,6 +25,40 @@ import {
 } from './projects-cache.js';
 
 const MOCK_APPROVAL_ID = '11111111-1111-4111-8111-111111111111';
+const MAX_ACTIVITY_TEXT_CHARS = 512;
+
+function truncateActivityText(value: string): string {
+  if (value.length <= MAX_ACTIVITY_TEXT_CHARS) {
+    return value;
+  }
+  return `${value.slice(0, MAX_ACTIVITY_TEXT_CHARS - 3)}...`;
+}
+
+function deriveHandoffTitle(
+  explicitTitle: string | undefined,
+  existing: SessionState | undefined,
+  parent: SessionState | undefined,
+  cwd: string,
+  cachedProject: CachedProjectInfo | undefined,
+): string {
+  if (explicitTitle !== undefined && explicitTitle.trim().length > 0) {
+    return explicitTitle.trim();
+  }
+  if (existing !== undefined && existing.title.trim().length > 0) {
+    return existing.title;
+  }
+  if (parent !== undefined) {
+    const parentTitle = parent.title.trim();
+    if (parentTitle.startsWith('Handoff:')) {
+      return parentTitle;
+    }
+    if (parentTitle.length > 0) {
+      return `Handoff: ${parentTitle}`;
+    }
+    return `Handoff: ${parent.id}`;
+  }
+  return cachedProject?.title ?? (path.basename(cwd) || cwd);
+}
 
 function isTerminalSessionStatus(status: SessionStatus): boolean {
   switch (status) {
@@ -89,6 +123,21 @@ export interface ResolveApprovalInput {
 export type ResolveApprovalResult =
   | { ok: true; approval: ApprovalRequest; session?: SessionState }
   | { ok: false; reason: 'not_found' | 'already_resolved' };
+
+/** Input payload for recording a quick reply sent to a session. */
+export interface RecordSessionReplyInput {
+  message: string;
+  output?: string;
+}
+
+/** Input payload for creating or linking a handoff child session. */
+export interface CreateHandoffChildSessionInput {
+  id: string;
+  parentSessionId: string;
+  cwd: string;
+  summary: string;
+  title?: string;
+}
 
 /** Options for constructing a DaemonStore instance. */
 export interface DaemonStoreOptions {
@@ -681,6 +730,166 @@ export class DaemonStore {
     }
 
     return archived;
+  }
+
+  /**
+   * Records a successful quick-reply invocation on a session, refreshing
+   * `updatedAt` without clobbering `blocked` status or Git metadata, and
+   * appending a `SESSION_REPLY` activity log entry.
+   */
+  recordSessionReply(
+    sessionId: string,
+    input: RecordSessionReplyInput,
+  ): SessionState | undefined {
+    const parsedId = sessionIdSchema.safeParse(sessionId);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    const existing = this.sessions.get(parsedId.data);
+    if (!existing) {
+      return undefined;
+    }
+
+    const timestamp = this.now();
+    const updated: SessionState = {
+      ...existing,
+      dirtyFiles: [...existing.dirtyFiles],
+      conflictWithSessionIds: [...existing.conflictWithSessionIds],
+      updatedAt: timestamp,
+    };
+
+    const activityPayload: Record<string, unknown> = {
+      message: truncateActivityText(input.message),
+    };
+    if (input.output !== undefined && input.output.length > 0) {
+      activityPayload.output = truncateActivityText(input.output);
+    }
+
+    this.db.runInTransaction(() => {
+      this.db.upsertSession(updated);
+      this.db.appendActivity(
+        updated.id,
+        'SESSION_REPLY',
+        activityPayload,
+        timestamp,
+      );
+    });
+
+    this.sessions.set(updated.id, updated);
+    this.emit({ type: 'SESSION_UPSERT', payload: updated });
+    return updated;
+  }
+
+  /**
+   * Creates or safely merges a child session produced by a handoff, linking
+   * `parentSessionId`, logging parent/child activities, broadcasting
+   * `SESSION_UPSERT`, and scheduling a Git probe on `cwd`.
+   */
+  createHandoffChildSession(
+    input: CreateHandoffChildSessionInput,
+  ): SessionState {
+    const childId = sessionIdSchema.parse(input.id);
+    const parentId = sessionIdSchema.parse(input.parentSessionId);
+    const timestamp = this.now();
+    const existing = this.sessions.get(childId);
+    const parent = this.sessions.get(parentId);
+    const cachedProject = findMatchingProject(input.cwd, this.projects);
+    const resolvedCwd = path.resolve(input.cwd);
+    const sameCwdAsParent =
+      parent !== undefined && path.resolve(parent.cwd) === resolvedCwd;
+
+    const title = deriveHandoffTitle(
+      input.title,
+      existing,
+      parent,
+      input.cwd,
+      cachedProject,
+    );
+
+    const child: SessionState = existing
+      ? {
+          ...existing,
+          title,
+          dirtyFiles: [...existing.dirtyFiles],
+          conflictWithSessionIds: [...existing.conflictWithSessionIds],
+          parentSessionId: parentId,
+          updatedAt: timestamp,
+        }
+      : {
+          id: childId,
+          title,
+          cwd: input.cwd,
+          isWorktree: sameCwdAsParent ? parent.isWorktree : false,
+          status: 'idle',
+          currentAction: 'Handed off from parent session',
+          contextUsagePct: 0,
+          dirtyFiles: [],
+          conflictWithSessionIds: [],
+          parentSessionId: parentId,
+          updatedAt: timestamp,
+        };
+
+    const inheritedRepoRoot =
+      child.repoRoot ??
+      (sameCwdAsParent ? parent.repoRoot : cachedProject?.repoRoot);
+    if (inheritedRepoRoot !== undefined) {
+      child.repoRoot = inheritedRepoRoot;
+    }
+
+    const inheritedBranch =
+      child.branch ?? (sameCwdAsParent ? parent.branch : cachedProject?.branch);
+    if (inheritedBranch !== undefined) {
+      child.branch = inheritedBranch;
+    }
+
+    const updatedPeers =
+      existing !== undefined || child.dirtyFiles.length > 0
+        ? this.recomputeConflictsForSession(child, timestamp)
+        : [];
+
+    const truncatedSummary = truncateActivityText(input.summary);
+    this.db.runInTransaction(() => {
+      this.db.upsertSession(child);
+      for (const peer of updatedPeers) {
+        this.db.upsertSession(peer);
+      }
+      this.db.appendActivity(
+        child.id,
+        'SESSION_HANDOFF_CREATED',
+        {
+          parentSessionId: parentId,
+          cwd: child.cwd,
+          summary: truncatedSummary,
+        },
+        timestamp,
+      );
+      this.db.appendActivity(
+        parentId,
+        'SESSION_HANDOFF',
+        {
+          childSessionId: child.id,
+          targetCwd: child.cwd,
+          summary: truncatedSummary,
+        },
+        timestamp,
+      );
+    });
+
+    this.sessions.set(child.id, child);
+    for (const peer of updatedPeers) {
+      this.sessions.set(peer.id, peer);
+    }
+    if (child.status === 'running') {
+      this.lastHeartbeatAt.set(child.id, timestamp);
+    }
+
+    this.emit({ type: 'SESSION_UPSERT', payload: child });
+    for (const peer of updatedPeers) {
+      this.emit({ type: 'SESSION_UPSERT', payload: peer });
+    }
+    this.onSessionCwdChange?.(child);
+
+    return child;
   }
 
   /**
