@@ -6,10 +6,10 @@ import {
   GitBranch,
   GitFork,
 } from 'lucide-react';
+import { memo, useMemo } from 'react';
 import {
   type RepoGroup,
   type WorktreeGroup,
-  findSessionForDirtyFile,
   normalizeSessionDirtyFileKey,
 } from '../../lib/repo-grouping.js';
 import { type InspectorTab } from '../../store/dashboard-store.js';
@@ -28,9 +28,56 @@ interface WorktreeRowProps {
   readonly onOpenSession: (sessionId: string, tab: InspectorTab) => void;
 }
 
-function WorktreeRow({ repoRoot, worktree, onOpenSession }: WorktreeRowProps) {
-  const overlappingSet = new Set(worktree.overlappingKeys);
-  const summarySession = findSessionForDirtyFile(worktree.sessions);
+const WorktreeRow = memo(function WorktreeRow({
+  repoRoot,
+  worktree,
+  onOpenSession,
+}: WorktreeRowProps) {
+  const { summarySession, dirtyFileEntries } = useMemo(() => {
+    const overlapLookup = new Set(worktree.overlappingKeys);
+    const orderedSessions = [
+      ...worktree.sessions.filter((s) => s.status !== 'archived'),
+      ...worktree.sessions.filter((s) => s.status === 'archived'),
+    ];
+    const ownerByNormalizedFile = new Map<string, SessionState>();
+    for (const session of orderedSessions) {
+      for (const dirtyFile of session.dirtyFiles) {
+        const normalized = dirtyFile.trim().replace(/\\/g, '/');
+        if (!ownerByNormalizedFile.has(normalized)) {
+          ownerByNormalizedFile.set(normalized, session);
+        }
+      }
+    }
+    const fallbackSession =
+      orderedSessions.find((s) =>
+        s.dirtyFiles.some((f) => f.trim().length > 0),
+      ) ?? orderedSessions[0];
+
+    const entries = worktree.dirtyFiles.map((file) => {
+      const key = normalizeSessionDirtyFileKey(
+        { cwd: worktree.cwd, repoRoot },
+        file,
+      );
+      const normalizedFile = file.trim().replace(/\\/g, '/');
+      return {
+        file,
+        isOverlapping: overlapLookup.has(key),
+        ownerSession:
+          ownerByNormalizedFile.get(normalizedFile) ?? fallbackSession,
+      };
+    });
+
+    return {
+      summarySession: fallbackSession,
+      dirtyFileEntries: entries,
+    };
+  }, [
+    repoRoot,
+    worktree.cwd,
+    worktree.dirtyFiles,
+    worktree.overlappingKeys,
+    worktree.sessions,
+  ]);
 
   return (
     <div
@@ -121,18 +168,9 @@ function WorktreeRow({ repoRoot, worktree, onOpenSession }: WorktreeRowProps) {
         })}
       </div>
 
-      {worktree.dirtyFiles.length > 0 && (
+      {dirtyFileEntries.length > 0 && (
         <ul className="mt-2.5 flex flex-wrap gap-1.5">
-          {worktree.dirtyFiles.map((file) => {
-            const key = normalizeSessionDirtyFileKey(
-              { cwd: worktree.cwd, repoRoot },
-              file,
-            );
-            const isOverlapping = overlappingSet.has(key);
-            const ownerSession = findSessionForDirtyFile(
-              worktree.sessions,
-              file,
-            );
+          {dirtyFileEntries.map(({ file, isOverlapping, ownerSession }) => {
             return (
               <li key={file}>
                 <button
@@ -163,13 +201,13 @@ function WorktreeRow({ repoRoot, worktree, onOpenSession }: WorktreeRowProps) {
       )}
     </div>
   );
-}
+});
 
 /**
  * Displays a Git repository group card with worktree rows, dirty file counts,
  * and an Overlapping Dirty Files conflict banner when sessions collide.
  */
-export function RepoGroupCard({
+export const RepoGroupCard = memo(function RepoGroupCard({
   repo,
   sessionsById,
   onOpenSession,
@@ -278,4 +316,4 @@ export function RepoGroupCard({
       </div>
     </section>
   );
-}
+});

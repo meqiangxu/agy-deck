@@ -5,8 +5,11 @@ import {
   selectDashboardCounts,
   selectOrderedApprovals,
   selectOrderedSessions,
+  selectPendingApprovalCount,
   selectPendingApprovals,
+  selectReviewSessionCount,
   selectReviewSessions,
+  selectSessionCount,
 } from './selectors.js';
 
 function makeSession(
@@ -169,6 +172,73 @@ describe('dashboardStore', () => {
     expect(store.getState().isNewSessionModalOpen).toBe(false);
     expect(store.getState().hasHydrated).toBe(false);
   });
+
+  it('preserves activityBySessionId references on no-op heartbeats and re-hydration', () => {
+    const store = createDashboardStore();
+    const initialSession = makeSession('sess-1', {
+      status: 'running',
+      currentAction: 'Running tests',
+      contextUsagePct: 25,
+      updatedAt: 1_700_000_000_000,
+    });
+
+    store.getState().applyWsEvent({
+      type: 'SESSION_UPSERT',
+      payload: initialSession,
+    });
+    const activityMapAfterInsert = store.getState().activityBySessionId;
+    const sessionLogAfterInsert = activityMapAfterInsert['sess-1'];
+    expect(sessionLogAfterInsert).toHaveLength(1);
+
+    // No-op heartbeat (updatedAt & contextUsagePct change, status/action same)
+    store.getState().applyWsEvent({
+      type: 'SESSION_UPSERT',
+      payload: makeSession('sess-1', {
+        status: 'running',
+        currentAction: 'Running tests',
+        contextUsagePct: 45,
+        updatedAt: 1_700_000_005_000,
+      }),
+    });
+    expect(store.getState().activityBySessionId).toBe(activityMapAfterInsert);
+    expect(store.getState().activityBySessionId['sess-1']).toBe(
+      sessionLogAfterInsert,
+    );
+
+    // Re-hydration with unchanged status/action preserves activityBySessionId.
+    store.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: {
+        sessions: [
+          makeSession('sess-1', {
+            status: 'running',
+            currentAction: 'Running tests',
+            contextUsagePct: 50,
+            updatedAt: 1_700_000_010_000,
+          }),
+        ],
+        approvals: [],
+      },
+    });
+    expect(store.getState().activityBySessionId).toBe(activityMapAfterInsert);
+
+    // Changed currentAction updates both map and session log
+    store.getState().applyWsEvent({
+      type: 'SESSION_UPSERT',
+      payload: makeSession('sess-1', {
+        status: 'running',
+        currentAction: 'Building package',
+        updatedAt: 1_700_000_015_000,
+      }),
+    });
+    expect(store.getState().activityBySessionId).not.toBe(
+      activityMapAfterInsert,
+    );
+    expect(store.getState().activityBySessionId['sess-1']).not.toBe(
+      sessionLogAfterInsert,
+    );
+    expect(store.getState().activityBySessionId['sess-1']).toHaveLength(2);
+  });
 });
 
 describe('dashboard selectors', () => {
@@ -211,5 +281,21 @@ describe('dashboard selectors', () => {
       APPROVAL_1,
       APPROVAL_2,
     ]);
+  });
+
+  it('computes scalar counts without sorting', () => {
+    const sessions: Record<string, SessionState> = {
+      s1: makeSession('s1', { status: 'running', dirtyFiles: ['a.ts'] }),
+      s2: makeSession('s2', { status: 'idle', dirtyFiles: [] }),
+      s3: makeSession('s3', { status: 'archived', dirtyFiles: ['b.ts'] }),
+    };
+    const approvals: Record<string, ApprovalRequest> = {
+      [APPROVAL_1]: makeApproval(APPROVAL_1, { status: 'pending' }),
+      [APPROVAL_2]: makeApproval(APPROVAL_2, { status: 'approved' }),
+    };
+
+    expect(selectSessionCount(sessions)).toBe(3);
+    expect(selectReviewSessionCount(sessions)).toBe(1);
+    expect(selectPendingApprovalCount(approvals)).toBe(1);
   });
 });

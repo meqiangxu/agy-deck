@@ -16,6 +16,36 @@ import {
   fetchSessionDiff,
 } from '../../lib/session-actions-api.js';
 
+export const MAX_DIFF_PREVIEW_CHARS = 100_000;
+export const MAX_UNTRACKED_PREVIEW_CHARS = 50_000;
+
+interface TruncatedPreview {
+  readonly text: string;
+  readonly truncated: boolean;
+  readonly omittedChars: number;
+}
+
+function truncatePreviewText(
+  content: string,
+  maxChars: number,
+): TruncatedPreview {
+  if (content.length <= maxChars) {
+    return { text: content, truncated: false, omittedChars: 0 };
+  }
+  let end = maxChars;
+  if (end > 0) {
+    const code = content.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return {
+    text: content.slice(0, end),
+    truncated: true,
+    omittedChars: content.length - end,
+  };
+}
+
 /** Signature for fetching a session's diff (injectable for tests / #12). */
 export type SessionDiffFetcher = (
   sessionId: string,
@@ -119,6 +149,27 @@ export function CodeDiffTab({
     };
   }, [session.id, dirtyFilesKey, loadDiff]);
 
+  const diffPreview = useMemo(() => {
+    if (diffState.status !== 'loaded') {
+      return null;
+    }
+    const { diff, untrackedFiles } = diffState.data;
+    return {
+      hasDiffContent: diff.trim().length > 0,
+      diff: truncatePreviewText(diff, MAX_DIFF_PREVIEW_CHARS),
+      untrackedFiles: untrackedFiles.map((untracked) => ({
+        ...untracked,
+        preview:
+          !untracked.binary && untracked.content !== undefined
+            ? truncatePreviewText(
+                untracked.content,
+                MAX_UNTRACKED_PREVIEW_CHARS,
+              )
+            : null,
+      })),
+    };
+  }, [diffState]);
+
   const showCleanBanner =
     displayedDirtyFiles.length === 0 &&
     (diffState.status === 'idle' ||
@@ -221,24 +272,37 @@ export function CodeDiffTab({
         </div>
       )}
 
-      {diffState.status === 'loaded' && !showCleanBanner && (
+      {diffPreview !== null && !showCleanBanner && (
         <div className="space-y-4" data-testid="diff-preview-panel">
-          {diffState.data.diff.trim().length > 0 ? (
-            <pre className="max-h-96 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-200">
-              {diffState.data.diff}
-            </pre>
+          {diffPreview.hasDiffContent ? (
+            <div className="space-y-1.5">
+              <pre className="max-h-96 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-200">
+                {diffPreview.diff.text}
+              </pre>
+              {diffPreview.diff.truncated && (
+                <p
+                  data-testid="diff-truncated-notice"
+                  className="text-xs text-amber-300"
+                >
+                  Diff preview truncated at{' '}
+                  {MAX_DIFF_PREVIEW_CHARS.toLocaleString()} characters (
+                  {diffPreview.diff.omittedChars.toLocaleString()} characters
+                  omitted).
+                </p>
+              )}
+            </div>
           ) : (
             <p className="rounded-lg border border-slate-800 bg-slate-900/40 p-3 text-xs text-slate-400">
               No tracked diff hunks returned.
             </p>
           )}
 
-          {diffState.data.untrackedFiles.length > 0 && (
+          {diffPreview.untrackedFiles.length > 0 && (
             <div className="space-y-2">
               <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Untracked Files ({diffState.data.untrackedFiles.length})
+                Untracked Files ({diffPreview.untrackedFiles.length})
               </h4>
-              {diffState.data.untrackedFiles.map((untracked) => (
+              {diffPreview.untrackedFiles.map((untracked) => (
                 <div
                   key={untracked.path}
                   className="rounded-lg border border-slate-800 bg-slate-950/80 p-3"
@@ -251,10 +315,24 @@ export function CodeDiffTab({
                       Binary file omitted.
                     </p>
                   ) : (
-                    untracked.content !== undefined && (
-                      <pre className="mt-2 max-h-48 overflow-auto font-mono text-xs text-slate-300">
-                        {untracked.content}
-                      </pre>
+                    untracked.preview !== null && (
+                      <>
+                        <pre className="mt-2 max-h-48 overflow-auto font-mono text-xs text-slate-300">
+                          {untracked.preview.text}
+                        </pre>
+                        {untracked.preview.truncated && (
+                          <p
+                            data-testid="untracked-truncated-notice"
+                            className="mt-1.5 text-xs text-amber-300"
+                          >
+                            File preview truncated at{' '}
+                            {MAX_UNTRACKED_PREVIEW_CHARS.toLocaleString()}{' '}
+                            characters (
+                            {untracked.preview.omittedChars.toLocaleString()}{' '}
+                            characters omitted).
+                          </p>
+                        )}
+                      </>
                     )
                   )}
                 </div>

@@ -16,6 +16,7 @@ import {
 import { type MissionControlGroupBy } from '../features/mission-control/mission-control-utils.js';
 import {
   DEFAULT_MAX_ACTIVITY_ENTRIES,
+  EMPTY_SESSION_ACTIVITIES,
   type SessionActivityEntry,
   appendSessionActivity,
   createReplyActivityEntry,
@@ -42,7 +43,7 @@ export interface DashboardCounts {
 export interface DashboardState {
   sessions: Record<string, SessionState>;
   approvals: Record<string, ApprovalRequest>;
-  activityBySessionId: Record<string, SessionActivityEntry[]>;
+  activityBySessionId: Record<string, readonly SessionActivityEntry[]>;
   connectionStatus: ConnectionStatus;
   hasHydrated: boolean;
   lastError: string | null;
@@ -119,10 +120,10 @@ function indexById<T extends { id: string }>(items: T[]): Record<string, T> {
   return record;
 }
 
-function omitKey<T>(
-  record: Readonly<Record<string, T>>,
-  key: string,
-): Record<string, T> {
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!Object.hasOwn(record, key)) {
+    return record;
+  }
   const next: Record<string, T> = {};
   for (const [entryKey, value] of Object.entries(record)) {
     if (entryKey !== key) {
@@ -158,18 +159,19 @@ function buildHydratedState(
 ): Partial<DashboardState> {
   const nextSessions = indexById(snapshot.sessions);
   const nextApprovals = indexById(snapshot.approvals);
-  const nextActivity: Record<string, SessionActivityEntry[]> = {
-    ...state.activityBySessionId,
-  };
+  let nextActivity: Record<string, readonly SessionActivityEntry[]> | null =
+    null;
 
   for (const session of snapshot.sessions) {
     const prevSession = state.sessions[session.id];
-    const existingLog = nextActivity[session.id] ?? [];
-    nextActivity[session.id] = appendSessionActivity(
-      existingLog,
-      prevSession,
-      session,
-    );
+    const existingLog =
+      (nextActivity ?? state.activityBySessionId)[session.id] ??
+      EMPTY_SESSION_ACTIVITIES;
+    const updatedLog = appendSessionActivity(existingLog, prevSession, session);
+    if (updatedLog !== existingLog) {
+      nextActivity ??= { ...state.activityBySessionId };
+      nextActivity[session.id] = updatedLog;
+    }
   }
 
   const selectedExists =
@@ -179,7 +181,7 @@ function buildHydratedState(
   return {
     sessions: nextSessions,
     approvals: nextApprovals,
-    activityBySessionId: nextActivity,
+    activityBySessionId: nextActivity ?? state.activityBySessionId,
     hasHydrated: true,
     lastError: null,
     selectedSessionId: selectedExists ? state.selectedSessionId : null,
@@ -219,7 +221,8 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
           const session = event.payload;
           set((state) => {
             const prevSession = state.sessions[session.id];
-            const existingLog = state.activityBySessionId[session.id] ?? [];
+            const existingLog =
+              state.activityBySessionId[session.id] ?? EMPTY_SESSION_ACTIVITIES;
             const updatedLog = appendSessionActivity(
               existingLog,
               prevSession,
@@ -230,10 +233,13 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
                 ...state.sessions,
                 [session.id]: session,
               },
-              activityBySessionId: {
-                ...state.activityBySessionId,
-                [session.id]: updatedLog,
-              },
+              activityBySessionId:
+                updatedLog === existingLog
+                  ? state.activityBySessionId
+                  : {
+                      ...state.activityBySessionId,
+                      [session.id]: updatedLog,
+                    },
               archiveErrors:
                 session.status === 'archived'
                   ? omitKey(state.archiveErrors, session.id)
@@ -315,7 +321,8 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
 
     recordQuickReply: (sessionId, message, timestamp) => {
       set((state) => {
-        const existing = state.activityBySessionId[sessionId] ?? [];
+        const existing =
+          state.activityBySessionId[sessionId] ?? EMPTY_SESSION_ACTIVITIES;
         const entry = createReplyActivityEntry(sessionId, message, timestamp);
         const combined = [...existing, entry];
         const bounded =

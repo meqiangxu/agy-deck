@@ -4,6 +4,7 @@ import { userEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { dashboardStore } from '../../store/dashboard-store.js';
 import { MissionControlView } from './MissionControlView.js';
+import * as missionControlUtils from './mission-control-utils.js';
 
 function makeSession(overrides: Partial<SessionState> = {}): SessionState {
   return {
@@ -257,5 +258,41 @@ describe('MissionControlView integration', () => {
     });
 
     expect(screen.queryByTestId('session-card-s1')).not.toBeInTheDocument();
+  });
+
+  it('does not re-run SessionBoard grouping on approval-only updates', () => {
+    const s1 = makeSession({ id: 's1', title: 'Stable Session' });
+    const approval = makeApproval();
+    const groupSpy = vi.spyOn(missionControlUtils, 'groupSessionsByStatus');
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [s1], approvals: [] },
+      });
+    });
+
+    render(<MissionControlView />);
+    const callsAfterMount = groupSpy.mock.calls.length;
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'APPROVAL_CREATED',
+        payload: approval,
+      });
+    });
+    expect(screen.getByTestId(`approval-card-${approval.id}`)).toBeDefined();
+    expect(groupSpy).toHaveBeenCalledTimes(callsAfterMount);
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'APPROVAL_RESOLVED',
+        payload: { ...approval, status: 'approved' },
+      });
+    });
+    expect(
+      screen.queryByTestId(`approval-card-${approval.id}`),
+    ).not.toBeInTheDocument();
+    expect(groupSpy).toHaveBeenCalledTimes(callsAfterMount);
   });
 });

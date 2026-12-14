@@ -1,5 +1,6 @@
 import { FlaskConical, Plus, Wifi, WifiOff } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { seedMockData } from '../api/client.js';
 import {
   type ConnectionStatus,
@@ -35,7 +36,9 @@ const STATUS_META: Record<
 
 /** Global top status bar with live counts, WS status, and quick actions. */
 export function TopBar({ showDevTools = import.meta.env.DEV }: TopBarProps) {
-  const sessions = useDashboardStore((state) => state.sessions);
+  const counts = useDashboardStore(
+    useShallow((state) => selectDashboardCounts(state.sessions)),
+  );
   const connectionStatus = useDashboardStore((state) => state.connectionStatus);
   const setLastError = useDashboardStore((state) => state.setLastError);
   const setNewSessionModalOpen = useDashboardStore(
@@ -44,7 +47,6 @@ export function TopBar({ showDevTools = import.meta.env.DEV }: TopBarProps) {
 
   const [isSeeding, setIsSeeding] = useState(false);
 
-  const counts = useMemo(() => selectDashboardCounts(sessions), [sessions]);
   const statusMeta = STATUS_META[connectionStatus];
 
   const handleSeedMock = async (): Promise<void> => {

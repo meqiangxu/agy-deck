@@ -1,4 +1,5 @@
 import { type SessionState, type SessionStatus } from '@agy-deck/shared';
+import { memo } from 'react';
 import { ContextUsageBar } from './ContextUsageBar.js';
 import { getContextUsageLevel } from './mission-control-utils.js';
 
@@ -56,7 +57,7 @@ function getStatusBadge(status: SessionStatus): {
  * Renders a session card with status, conflict warnings, context, and
  * actions.
  */
-export function SessionCard({
+export const SessionCard = memo(function SessionCard({
   session,
   conflictTitles,
   isSelected,
@@ -188,4 +189,4 @@ export function SessionCard({
       ) : null}
     </article>
   );
-}
+});

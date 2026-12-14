@@ -1,4 +1,5 @@
 import { type SessionState } from '@agy-deck/shared';
+import { memo, useMemo } from 'react';
 import { SessionCard } from './SessionCard.js';
 import {
   type MissionControlGroupBy,
@@ -24,8 +25,10 @@ export interface SessionBoardProps {
   onArchiveSession: (sessionId: string) => void;
 }
 
+const EMPTY_CONFLICT_TITLES: readonly string[] = [];
+
 /** Renders the Session Board grouped by status swimlanes or repository. */
-export function SessionBoard({
+export const SessionBoard = memo(function SessionBoard({
   sessions,
   sessionsById,
   groupBy,
@@ -40,22 +43,40 @@ export function SessionBoard({
   onHandoffSession,
   onArchiveSession,
 }: SessionBoardProps) {
-  const archivedCount = sessions.filter(
-    (session) => session.status === 'archived',
-  ).length;
-  const groups: SessionGroup[] =
-    groupBy === 'status'
-      ? groupSessionsByStatus(sessions, showArchived)
-      : groupSessionsByRepo(sessions, showArchived);
+  const archivedCount = useMemo(
+    () => sessions.filter((session) => session.status === 'archived').length,
+    [sessions],
+  );
+  const groups: SessionGroup[] = useMemo(
+    () =>
+      groupBy === 'status'
+        ? groupSessionsByStatus(sessions, showArchived)
+        : groupSessionsByRepo(sessions, showArchived),
+    [groupBy, sessions, showArchived],
+  );
 
-  const primaryStatusGroups =
-    groupBy === 'status'
-      ? groups.filter((group) => group.id !== 'archived')
-      : [];
-  const archivedGroup =
-    groupBy === 'status'
-      ? groups.find((group) => group.id === 'archived')
-      : undefined;
+  const { primaryStatusGroups, archivedGroup } = useMemo(() => {
+    if (groupBy !== 'status') {
+      return {
+        primaryStatusGroups: [] as SessionGroup[],
+        archivedGroup: undefined,
+      };
+    }
+    return {
+      primaryStatusGroups: groups.filter((group) => group.id !== 'archived'),
+      archivedGroup: groups.find((group) => group.id === 'archived'),
+    };
+  }, [groupBy, groups]);
+
+  const conflictTitlesBySessionId = useMemo(() => {
+    const map = new Map<string, readonly string[]>();
+    for (const session of sessions) {
+      if (session.conflictWithSessionIds.length > 0) {
+        map.set(session.id, resolveConflictPeerTitles(session, sessionsById));
+      }
+    }
+    return map;
+  }, [sessions, sessionsById]);
 
   const renderGroupCardList = (group: SessionGroup) => {
     if (group.sessions.length === 0) {
@@ -72,7 +93,9 @@ export function SessionBoard({
           <SessionCard
             key={session.id}
             session={session}
-            conflictTitles={resolveConflictPeerTitles(session, sessionsById)}
+            conflictTitles={
+              conflictTitlesBySessionId.get(session.id) ?? EMPTY_CONFLICT_TITLES
+            }
             isSelected={session.id === selectedSessionId}
             isArchiving={Boolean(archivingSessionIds[session.id])}
             archiveError={archiveErrors[session.id]}
@@ -236,10 +259,10 @@ export function SessionBoard({
                   <SessionCard
                     key={session.id}
                     session={session}
-                    conflictTitles={resolveConflictPeerTitles(
-                      session,
-                      sessionsById,
-                    )}
+                    conflictTitles={
+                      conflictTitlesBySessionId.get(session.id) ??
+                      EMPTY_CONFLICT_TITLES
+                    }
                     isSelected={session.id === selectedSessionId}
                     isArchiving={Boolean(archivingSessionIds[session.id])}
                     archiveError={archiveErrors[session.id]}
@@ -256,4 +279,4 @@ export function SessionBoard({
       )}
     </section>
   );
-}
+});
