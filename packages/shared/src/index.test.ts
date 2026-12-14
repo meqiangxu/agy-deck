@@ -1,36 +1,110 @@
 import { describe, expect, it } from 'vitest';
 import {
+  API_ROUTES,
+  APPROVAL_DECISIONS,
+  APPROVAL_STATUSES,
+  DEFAULT_APPROVAL_TIMEOUT_MS,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
+  DEFAULT_DAEMON_WS_PATH,
+  DEFAULT_GIT_PROBE_INTERVAL_MS,
+  DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS,
+  DEFAULT_STATUS_REPORT_TIMEOUT_MS,
+  RESOLVED_APPROVAL_STATUSES,
+  SESSION_STATUSES,
+  WS_EVENT_TYPES,
+  apiErrorResponseSchema,
+  approvalDecideRequestSchema,
+  approvalDecideResponseSchema,
+  approvalDecisionSchema,
+  approvalRequestSchema,
+  approvalStatusSchema,
+  approvalWaitRequestSchema,
+  approvalWaitResponseSchema,
+  createSessionRequestSchema,
+  createSessionResponseSchema,
+  debugMockResponseSchema,
+  getApprovalDecidePath,
   getDaemonBaseUrl,
+  getDaemonWsUrl,
+  getSessionArchivePath,
+  getSessionDiffPath,
+  getSessionHandoffPath,
+  getSessionReplyPath,
+  getSessionsResponseSchema,
+  hookDecisionOutputSchema,
+  ingestStatusRequestSchema,
+  ingestStatusResponseSchema,
+  nonEmptyStringSchema,
+  resolvedApprovalStatusSchema,
+  sessionArchiveResponseSchema,
+  sessionDiffResponseSchema,
+  sessionHandoffRequestSchema,
+  sessionHandoffResponseSchema,
+  sessionReplyRequestSchema,
+  sessionReplyResponseSchema,
+  sessionStateSchema,
+  sessionStatusSchema,
+  untrackedFileSchema,
+  wsEventSchema,
 } from './index.js';
 
-describe('getDaemonBaseUrl', () => {
-  it('returns the default daemon base URL', () => {
+describe('@agy-deck/shared barrel exports', () => {
+  it('re-exports config constants and helpers', () => {
     expect(DEFAULT_DAEMON_HOST).toBe('127.0.0.1');
     expect(DEFAULT_DAEMON_PORT).toBe(4099);
+    expect(DEFAULT_DAEMON_WS_PATH).toBe('/ws');
+    expect(DEFAULT_STATUS_REPORT_TIMEOUT_MS).toBe(200);
+    expect(DEFAULT_APPROVAL_TIMEOUT_MS).toBe(300_000);
+    expect(DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS).toBe(15_000);
+    expect(DEFAULT_GIT_PROBE_INTERVAL_MS).toBe(5_000);
+    expect(API_ROUTES.ingestStatus).toBe('/api/ingest/status');
     expect(getDaemonBaseUrl()).toBe('http://127.0.0.1:4099');
+    expect(getDaemonWsUrl()).toBe('ws://127.0.0.1:4099/ws');
+    expect(getApprovalDecidePath('a1')).toBe('/api/approvals/a1/decide');
+    expect(getSessionDiffPath('s1')).toBe('/api/sessions/s1/diff');
+    expect(getSessionReplyPath('s1')).toBe('/api/sessions/s1/reply');
+    expect(getSessionHandoffPath('s1')).toBe('/api/sessions/s1/handoff');
+    expect(getSessionArchivePath('s1')).toBe('/api/sessions/s1/archive');
   });
 
-  it('trims whitespace around a valid host and formats custom port', () => {
-    expect(getDaemonBaseUrl('  localhost ', 5000)).toBe(
-      'http://localhost:5000',
-    );
-  });
+  it('re-exports model, API, and WS constants and Zod schemas', () => {
+    expect(SESSION_STATUSES.length).toBe(6);
+    expect(APPROVAL_STATUSES.length).toBe(4);
+    expect(RESOLVED_APPROVAL_STATUSES.length).toBe(3);
+    expect(APPROVAL_DECISIONS.length).toBe(2);
+    expect(WS_EVENT_TYPES.length).toBe(4);
 
-  it('rejects empty hosts or hosts containing whitespace or URL delimiters', () => {
-    expect(() => getDaemonBaseUrl('')).toThrow(RangeError);
-    expect(() => getDaemonBaseUrl('   ')).toThrow(RangeError);
-    expect(() => getDaemonBaseUrl('http://127.0.0.1')).toThrow(RangeError);
-    expect(() => getDaemonBaseUrl('127.0.0.1/path')).toThrow(RangeError);
-    expect(() => getDaemonBaseUrl('local host')).toThrow(RangeError);
-    expect(() => getDaemonBaseUrl('user@127.0.0.1')).toThrow(RangeError);
-  });
-
-  it('rejects invalid port numbers', () => {
-    expect(() => getDaemonBaseUrl('127.0.0.1', 0)).toThrow(RangeError);
-    expect(() => getDaemonBaseUrl('127.0.0.1', 65536)).toThrow(RangeError);
-    expect(() => getDaemonBaseUrl('127.0.0.1', 4099.5)).toThrow(RangeError);
-    expect(() => getDaemonBaseUrl('127.0.0.1', Number.NaN)).toThrow(RangeError);
+    for (const schema of [
+      nonEmptyStringSchema,
+      sessionStatusSchema,
+      sessionStateSchema,
+      approvalStatusSchema,
+      resolvedApprovalStatusSchema,
+      approvalDecisionSchema,
+      approvalRequestSchema,
+      ingestStatusRequestSchema,
+      ingestStatusResponseSchema,
+      approvalWaitRequestSchema,
+      approvalWaitResponseSchema,
+      hookDecisionOutputSchema,
+      approvalDecideRequestSchema,
+      approvalDecideResponseSchema,
+      getSessionsResponseSchema,
+      untrackedFileSchema,
+      sessionDiffResponseSchema,
+      sessionReplyRequestSchema,
+      sessionReplyResponseSchema,
+      sessionHandoffRequestSchema,
+      sessionHandoffResponseSchema,
+      sessionArchiveResponseSchema,
+      createSessionRequestSchema,
+      createSessionResponseSchema,
+      debugMockResponseSchema,
+      apiErrorResponseSchema,
+      wsEventSchema,
+    ]) {
+      expect(typeof schema.safeParse).toBe('function');
+    }
   });
 });
