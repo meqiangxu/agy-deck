@@ -7,6 +7,7 @@ import {
   parseApprovalWaitResponse,
   requestApprovalFromDaemon,
   resolveApprovalTimeoutMs,
+  resolveExplicitApprovalTimeoutMs,
 } from './transport.js';
 
 const BASE_PAYLOAD = {
@@ -62,6 +63,56 @@ describe('resolveApprovalTimeoutMs', () => {
         env: {},
       }),
     ).toBe(4321);
+  });
+});
+
+describe('resolveExplicitApprovalTimeoutMs', () => {
+  it('returns undefined when unset, blank, invalid, or non-positive', () => {
+    vi.stubEnv('AGY_DECK_APPROVAL_TIMEOUT_MS', '9999');
+    try {
+      expect(resolveExplicitApprovalTimeoutMs({ env: {} })).toBeUndefined();
+      expect(
+        resolveExplicitApprovalTimeoutMs({
+          env: { AGY_DECK_APPROVAL_TIMEOUT_MS: '   ' },
+        }),
+      ).toBeUndefined();
+      expect(
+        resolveExplicitApprovalTimeoutMs({
+          env: { AGY_DECK_APPROVAL_TIMEOUT_MS: 'abc' },
+        }),
+      ).toBeUndefined();
+      expect(
+        resolveExplicitApprovalTimeoutMs({
+          timeoutMs: 0,
+          fallbackTimeoutMs: -5,
+          env: { AGY_DECK_APPROVAL_TIMEOUT_MS: '0' },
+        }),
+      ).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('prefers options.timeoutMs > env > fallbackTimeoutMs', () => {
+    expect(
+      resolveExplicitApprovalTimeoutMs({
+        timeoutMs: 120.8,
+        fallbackTimeoutMs: 500,
+        env: { AGY_DECK_APPROVAL_TIMEOUT_MS: '250' },
+      }),
+    ).toBe(120);
+    expect(
+      resolveExplicitApprovalTimeoutMs({
+        fallbackTimeoutMs: 500,
+        env: { AGY_DECK_APPROVAL_TIMEOUT_MS: '250.9' },
+      }),
+    ).toBe(250);
+    expect(
+      resolveExplicitApprovalTimeoutMs({
+        fallbackTimeoutMs: 500.4,
+        env: {},
+      }),
+    ).toBe(500);
   });
 });
 
@@ -331,6 +382,68 @@ describe('requestApprovalFromDaemon', () => {
       code: 'network',
       reason: 'Failed to send approval request',
     });
+  });
+
+  it('omits timeoutMs from serialized body when unset and strips invalid payload timeoutMs', async () => {
+    const sentBodies: string[] = [];
+    const mockSuccess = (): void => {
+      const fakeReq = new FakeClientRequest();
+      fakeReq.end = vi.fn((chunk?: unknown) => {
+        if (typeof chunk === 'string') {
+          sentBodies.push(chunk);
+        } else if (Buffer.isBuffer(chunk)) {
+          sentBodies.push(chunk.toString('utf8'));
+        } else {
+          sentBodies.push('');
+        }
+        return fakeReq;
+      });
+      const fakeRes = createFakeResponse(200, true);
+      vi.spyOn(http, 'request').mockImplementationOnce((...args: unknown[]) => {
+        const cb = args.find((arg) => typeof arg === 'function') as
+          ((res: http.IncomingMessage) => void) | undefined;
+        queueMicrotask(() => {
+          cb?.(fakeRes as unknown as http.IncomingMessage);
+          fakeRes.emit(
+            'data',
+            JSON.stringify({
+              approvalId: '11111111-1111-4111-8111-111111111111',
+              status: 'approved',
+              decision: 'allow',
+            }),
+          );
+          fakeRes.emit('end');
+        });
+        return fakeReq as unknown as http.ClientRequest;
+      });
+    };
+
+    mockSuccess();
+    const unsetResult = await requestApprovalFromDaemon(BASE_PAYLOAD, {
+      endpoint: 'http://127.0.0.1:4099/api/approvals/wait',
+      env: {},
+    });
+    expect(unsetResult.ok).toBe(true);
+    const unsetJson = JSON.parse(sentBodies[0] ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(Object.hasOwn(unsetJson, 'timeoutMs')).toBe(false);
+
+    mockSuccess();
+    const invalidPayloadResult = await requestApprovalFromDaemon(
+      { ...BASE_PAYLOAD, timeoutMs: -5 },
+      {
+        endpoint: 'http://127.0.0.1:4099/api/approvals/wait',
+        env: {},
+      },
+    );
+    expect(invalidPayloadResult.ok).toBe(true);
+    const invalidJson = JSON.parse(sentBodies[1] ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(Object.hasOwn(invalidJson, 'timeoutMs')).toBe(false);
   });
 
   it('aborts cleanly if signal fires during lazy node:https import', async () => {

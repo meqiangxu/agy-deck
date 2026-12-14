@@ -39,7 +39,7 @@ describe('resolveDaemonConfig', () => {
         AGY_DECK_GIT_PROBE_TIMEOUT_MS: '1500',
         AGY_DECK_GIT_PROBE_DEBOUNCE_MS: '0',
         AGY_DECK_GIT_PROBE_CONCURRENCY: '2',
-        AGY_DECK_APPROVAL_TIMEOUT_MS: '600000',
+        AGY_DECK_APPROVAL_TIMEOUT_MS: '180000',
       },
     );
 
@@ -54,7 +54,7 @@ describe('resolveDaemonConfig', () => {
       gitProbeTimeoutMs: 1_500,
       gitProbeDebounceMs: 0,
       gitProbeConcurrency: 2,
-      approvalTimeoutMs: 600_000,
+      approvalTimeoutMs: 180_000,
     });
   });
 
@@ -65,9 +65,28 @@ describe('resolveDaemonConfig', () => {
     expect(
       resolveDaemonConfig(
         { approvalTimeoutMs: 120_000 },
-        { AGY_DECK_APPROVAL_TIMEOUT_MS: '600000' },
+        { AGY_DECK_APPROVAL_TIMEOUT_MS: '240000' },
       ).approvalTimeoutMs,
     ).toBe(120_000);
+    expect(
+      resolveDaemonConfig({ approvalTimeoutMs: 1 }, {}).approvalTimeoutMs,
+    ).toBe(1);
+    expect(
+      resolveDaemonConfig(
+        { approvalTimeoutMs: DEFAULT_APPROVAL_TIMEOUT_MS },
+        {},
+      ).approvalTimeoutMs,
+    ).toBe(DEFAULT_APPROVAL_TIMEOUT_MS);
+    expect(
+      resolveDaemonConfig({}, { AGY_DECK_APPROVAL_TIMEOUT_MS: '1' })
+        .approvalTimeoutMs,
+    ).toBe(1);
+    expect(
+      resolveDaemonConfig(
+        {},
+        { AGY_DECK_APPROVAL_TIMEOUT_MS: String(DEFAULT_APPROVAL_TIMEOUT_MS) },
+      ).approvalTimeoutMs,
+    ).toBe(DEFAULT_APPROVAL_TIMEOUT_MS);
   });
 
   it('rejects non-loopback hosts', () => {
@@ -118,6 +137,25 @@ describe('resolveDaemonConfig', () => {
     ).toThrow(RangeError);
     expect(() =>
       resolveDaemonConfig({}, { AGY_DECK_APPROVAL_TIMEOUT_MS: 'not-a-number' }),
+    ).toThrow(RangeError);
+    expect(() =>
+      resolveDaemonConfig({
+        approvalTimeoutMs: DEFAULT_APPROVAL_TIMEOUT_MS + 1,
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      resolveDaemonConfig({ approvalTimeoutMs: 2_147_483_648 }),
+    ).toThrow(RangeError);
+    expect(() =>
+      resolveDaemonConfig(
+        {},
+        {
+          AGY_DECK_APPROVAL_TIMEOUT_MS: String(DEFAULT_APPROVAL_TIMEOUT_MS + 1),
+        },
+      ),
+    ).toThrow(RangeError);
+    expect(() =>
+      resolveDaemonConfig({}, { AGY_DECK_APPROVAL_TIMEOUT_MS: '2147483648' }),
     ).toThrow(RangeError);
   });
 });
