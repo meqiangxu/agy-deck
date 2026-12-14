@@ -26,6 +26,10 @@ describe('resolveDaemonConfig', () => {
         AGY_DECK_PROJECTS_CACHE_PATH: '/tmp/agy-test/projects.json',
         AGY_DECK_HEARTBEAT_IDLE_TIMEOUT_MS: '20000',
         AGY_DECK_WATCHDOG_INTERVAL_MS: '500',
+        AGY_DECK_GIT_PROBE_INTERVAL_MS: '2500',
+        AGY_DECK_GIT_PROBE_TIMEOUT_MS: '1500',
+        AGY_DECK_GIT_PROBE_DEBOUNCE_MS: '0',
+        AGY_DECK_GIT_PROBE_CONCURRENCY: '2',
       },
     );
 
@@ -36,6 +40,10 @@ describe('resolveDaemonConfig', () => {
       projectsCachePath: '/tmp/agy-test/projects.json',
       heartbeatIdleTimeoutMs: 20_000,
       watchdogIntervalMs: 500,
+      gitProbeIntervalMs: 2_500,
+      gitProbeTimeoutMs: 1_500,
+      gitProbeDebounceMs: 0,
+      gitProbeConcurrency: 2,
     });
   });
 
@@ -56,6 +64,18 @@ describe('resolveDaemonConfig', () => {
       RangeError,
     );
     expect(() => resolveDaemonConfig({ watchdogIntervalMs: -5 })).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonConfig({ gitProbeIntervalMs: 0 })).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonConfig({ gitProbeTimeoutMs: 0 })).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonConfig({ gitProbeDebounceMs: -1 })).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonConfig({ gitProbeConcurrency: 0 })).toThrow(
       RangeError,
     );
   });

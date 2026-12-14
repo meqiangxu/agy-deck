@@ -648,4 +648,236 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
     );
     expect(secondBatch.map((session) => session.id)).toEqual(['legacy-future']);
   });
+
+  it('applies git probe results, updates conflicts, omits optional keys on not_git, and preserves heartbeat', () => {
+    const { store, events, advanceTime, setNow } = createStore(1_000);
+    store.hydrate(path.join(os.tmpdir(), 'missing-projects-store.json'));
+
+    store.ingestStatus({ id: 's1', cwd: '/repo/main' });
+    store.ingestStatus({ id: 's2', cwd: '/repo/wt' });
+    events.length = 0;
+
+    setNow(5_000);
+    const firstChanged = store.applyGitProbeResults(
+      new Map([
+        [
+          '/repo/main',
+          {
+            kind: 'git',
+            cwd: '/repo/main',
+            isGitRepo: true,
+            repoRoot: '/repo/main',
+            worktreeRoot: '/repo/main',
+            branch: 'main',
+            isWorktree: false,
+            dirtyFiles: ['src/shared.ts'],
+            worktrees: [],
+          },
+        ],
+        [
+          '/repo/wt',
+          {
+            kind: 'git',
+            cwd: '/repo/wt',
+            isGitRepo: true,
+            repoRoot: '/repo/main',
+            worktreeRoot: '/repo/wt',
+            branch: 'feat/wt',
+            isWorktree: true,
+            dirtyFiles: ['src/shared.ts'],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+
+    expect(firstChanged).toHaveLength(2);
+    expect(store.getSession('s1')?.conflictWithSessionIds).toEqual(['s2']);
+    expect(store.getSession('s2')?.conflictWithSessionIds).toEqual(['s1']);
+    expect(events.filter((e) => e.type === 'SESSION_UPSERT')).toHaveLength(2);
+
+    // Unchanged probe results are a no-op.
+    events.length = 0;
+    const noOp = store.applyGitProbeResults(
+      new Map([
+        [
+          '/repo/main',
+          {
+            kind: 'git',
+            cwd: '/repo/main',
+            isGitRepo: true,
+            repoRoot: '/repo/main',
+            worktreeRoot: '/repo/main',
+            branch: 'main',
+            isWorktree: false,
+            dirtyFiles: ['src/shared.ts'],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    expect(noOp).toEqual([]);
+    expect(events).toHaveLength(0);
+
+    // Watchdog still downgrades s1/s2 based on original ingest heartbeat
+    // (1_000), not the probe timestamp (5_000).
+    setNow(1_000 + DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS);
+    const downgraded = store.downgradeStaleRunningSessions(
+      DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS,
+    );
+    expect(downgraded.map((s) => s.id).sort()).toEqual(['s1', 's2']);
+
+    // Transitioning a session to not_git clears optional keys and peer
+    // conflicts.
+    advanceTime(1_000);
+    store.applyGitProbeResults(
+      new Map([
+        [
+          '/repo/wt',
+          {
+            kind: 'not_git',
+            cwd: '/repo/wt',
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    const s2After = store.getSession('s2');
+    expect(s2After?.repoRoot).toBeUndefined();
+    expect(s2After?.branch).toBeUndefined();
+    expect('repoRoot' in (s2After ?? {})).toBe(false);
+    expect('branch' in (s2After ?? {})).toBe(false);
+    expect(s2After?.isWorktree).toBe(false);
+    expect(s2After?.dirtyFiles).toEqual([]);
+    expect(store.getSession('s1')?.conflictWithSessionIds).toEqual([]);
+  });
+
+  it('invokes onSessionCwdChange only on new active session, cwd change, or unarchive', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cwd-cb-'));
+    ctx.tempDirs.push(dir);
+    const db = new DaemonDatabase(path.join(dir, 'daemon.db'));
+    ctx.dbs.push(db);
+
+    const triggeredCwds: string[] = [];
+    const store = new DaemonStore({
+      db,
+      now: () => 2_000,
+      onSessionCwdChange: (session) => {
+        triggeredCwds.push(session.cwd);
+      },
+    });
+    store.hydrate(path.join(dir, 'missing.json'));
+
+    store.ingestStatus({ id: 's1', cwd: '/workspace/a' });
+    store.ingestStatus({ id: 's1', cwd: '/workspace/a', currentAction: 'Run' });
+    store.ingestStatus({ id: 's1', cwd: '/workspace/b' });
+    store.archiveSession('s1');
+    store.ingestStatus({ id: 's1', cwd: '/workspace/b', status: 'running' });
+
+    expect(triggeredCwds).toEqual([
+      '/workspace/a',
+      '/workspace/b',
+      '/workspace/b',
+    ]);
+  });
+
+  it('clears Git state and peer conflicts on invalid_cwd, preserves on error, and clears on cwd change', () => {
+    const { store, events } = createStore(1_000);
+    store.hydrate(path.join(os.tmpdir(), 'missing-projects-invalid.json'));
+
+    store.ingestStatus({ id: 's1', cwd: '/repo/main' });
+    store.ingestStatus({ id: 's2', cwd: '/repo/wt' });
+    store.applyGitProbeResults(
+      new Map([
+        [
+          '/repo/main',
+          {
+            kind: 'git',
+            cwd: '/repo/main',
+            isGitRepo: true,
+            repoRoot: '/repo/main',
+            worktreeRoot: '/repo/main',
+            branch: 'main',
+            isWorktree: false,
+            dirtyFiles: ['src/shared.ts'],
+            worktrees: [],
+          },
+        ],
+        [
+          '/repo/wt',
+          {
+            kind: 'git',
+            cwd: '/repo/wt',
+            isGitRepo: true,
+            repoRoot: '/repo/main',
+            worktreeRoot: '/repo/wt',
+            branch: 'feat/wt',
+            isWorktree: true,
+            dirtyFiles: ['src/shared.ts'],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    expect(store.getSession('s1')?.conflictWithSessionIds).toEqual(['s2']);
+    expect(store.getSession('s2')?.conflictWithSessionIds).toEqual(['s1']);
+
+    // Transient 'error' keeps last known Git state and conflicts.
+    events.length = 0;
+    const errorChanged = store.applyGitProbeResults(
+      new Map([
+        [
+          '/repo/wt',
+          {
+            kind: 'error',
+            cwd: '/repo/wt',
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+            error: 'timeout',
+          },
+        ],
+      ]),
+    );
+    expect(errorChanged).toEqual([]);
+    expect(store.getSession('s2')?.dirtyFiles).toEqual(['src/shared.ts']);
+    expect(store.getSession('s1')?.conflictWithSessionIds).toEqual(['s2']);
+
+    // 'invalid_cwd' clears Git fields and peer conflicts with SESSION_UPSERT.
+    events.length = 0;
+    const invalidChanged = store.applyGitProbeResults(
+      new Map([
+        [
+          '/repo/wt',
+          {
+            kind: 'invalid_cwd',
+            cwd: '/repo/wt',
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    expect(invalidChanged.map((s) => s.id).sort()).toEqual(['s1', 's2']);
+    expect(store.getSession('s2')?.repoRoot).toBeUndefined();
+    expect(store.getSession('s2')?.branch).toBeUndefined();
+    expect(store.getSession('s2')?.isWorktree).toBe(false);
+    expect(store.getSession('s2')?.dirtyFiles).toEqual([]);
+    expect(store.getSession('s2')?.conflictWithSessionIds).toEqual([]);
+    expect(store.getSession('s1')?.conflictWithSessionIds).toEqual([]);
+    expect(events.filter((e) => e.type === 'SESSION_UPSERT')).toHaveLength(2);
+
+    // Changing cwd on ingest clears stale Git fields from the old cwd.
+    const moved = store.ingestStatus({ id: 's1', cwd: '/repo/other' });
+    expect(moved.repoRoot).toBeUndefined();
+    expect(moved.branch).toBeUndefined();
+    expect(moved.isWorktree).toBe(false);
+    expect(moved.dirtyFiles).toEqual([]);
+  });
 });

@@ -7,6 +7,9 @@ export {
   type DecideApprovalResult,
 } from './approval-queue.js';
 export {
+  DEFAULT_GIT_PROBE_CONCURRENCY,
+  DEFAULT_GIT_PROBE_DEBOUNCE_MS,
+  DEFAULT_GIT_PROBE_TIMEOUT_MS,
   DEFAULT_WATCHDOG_INTERVAL_MS,
   type DaemonConfig,
   type DaemonRuntimeConfig,
@@ -23,6 +26,26 @@ export {
   type DaemonDatabaseOptions,
   DaemonDatabase,
 } from './db.js';
+export {
+  computeSessionConflicts,
+  normalizeDirtyFileKey,
+  stringArraysEqual,
+} from './git-conflicts.js';
+export {
+  GitProbeScheduler,
+  type GitProbeSchedulerOptions,
+} from './git-probe-scheduler.js';
+export {
+  DEFAULT_GIT_MAX_BUFFER_BYTES,
+  DEFAULT_GIT_PROBE_TIMEOUT_MS as DEFAULT_PROBER_TIMEOUT_MS,
+  type GitProbeOutcomeKind,
+  type GitProbeResult,
+  type GitWorktreeInfo,
+  type ProbeGitOptions,
+  parseGitStatusPorcelain,
+  parseGitWorktreeList,
+  probeGitDirectory,
+} from './git-prober.js';
 export {
   type CachedProjectInfo,
   findMatchingProject,

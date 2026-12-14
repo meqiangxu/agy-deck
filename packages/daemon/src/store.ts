@@ -15,6 +15,8 @@ import {
   sessionIdSchema,
 } from '@agy-deck/shared';
 import { type DaemonDatabase } from './db.js';
+import { computeSessionConflicts, stringArraysEqual } from './git-conflicts.js';
+import { type GitProbeResult } from './git-prober.js';
 import {
   type CachedProjectInfo,
   findMatchingProject,
@@ -79,6 +81,7 @@ export interface DaemonStoreOptions {
   db: DaemonDatabase;
   now?: () => number;
   onEvent?: (event: WsEvent) => void;
+  onSessionCwdChange?: (session: SessionState) => void;
 }
 
 /**
@@ -89,6 +92,7 @@ export class DaemonStore {
   private readonly db: DaemonDatabase;
   private readonly now: () => number;
   private readonly onEvent?: (event: WsEvent) => void;
+  private readonly onSessionCwdChange?: (session: SessionState) => void;
   private readonly sessions = new Map<string, SessionState>();
   private readonly approvals = new Map<string, ApprovalRequest>();
   private readonly lastHeartbeatAt = new Map<string, number>();
@@ -99,6 +103,7 @@ export class DaemonStore {
     this.db = options.db;
     this.now = options.now ?? (() => Date.now());
     this.onEvent = options.onEvent;
+    this.onSessionCwdChange = options.onSessionCwdChange;
   }
 
   /**
@@ -257,9 +262,13 @@ export class DaemonStore {
 
     const updatedAt = receivedAt;
 
+    const cwdChanged =
+      existing !== undefined &&
+      path.resolve(existing.cwd) !== path.resolve(normalized.cwd);
+
     const dirtyFiles = normalized.dirtyFiles
       ? [...normalized.dirtyFiles]
-      : existing
+      : existing && !cwdChanged
         ? [...existing.dirtyFiles]
         : [];
     const conflictWithSessionIds = existing
@@ -270,7 +279,10 @@ export class DaemonStore {
       id: normalized.id,
       title: resolvedTitle,
       cwd: normalized.cwd,
-      isWorktree: normalized.isWorktree ?? existing?.isWorktree ?? false,
+      isWorktree:
+        normalized.isWorktree ??
+        (!cwdChanged ? existing?.isWorktree : false) ??
+        false,
       status: resolvedStatus,
       currentAction: normalized.currentAction ?? existing?.currentAction ?? '',
       contextUsagePct:
@@ -281,13 +293,17 @@ export class DaemonStore {
     };
 
     const repoRoot =
-      normalized.repoRoot ?? existing?.repoRoot ?? cachedProject?.repoRoot;
+      normalized.repoRoot ??
+      (!cwdChanged ? existing?.repoRoot : undefined) ??
+      cachedProject?.repoRoot;
     if (repoRoot !== undefined) {
       session.repoRoot = repoRoot;
     }
 
     const branch =
-      normalized.branch ?? existing?.branch ?? cachedProject?.branch;
+      normalized.branch ??
+      (!cwdChanged ? existing?.branch : undefined) ??
+      cachedProject?.branch;
     if (branch !== undefined) {
       session.branch = branch;
     }
@@ -303,7 +319,39 @@ export class DaemonStore {
       session.parentSessionId = parentSessionId;
     }
 
-    if (hasMeaningfulIngestChange(existing, session)) {
+    const updatedPeers: SessionState[] = [];
+    const conflictsMayHaveChanged =
+      existing?.status !== session.status ||
+      existing.cwd !== session.cwd ||
+      existing.repoRoot !== session.repoRoot ||
+      !stringArraysEqual(existing.dirtyFiles, session.dirtyFiles);
+
+    if (conflictsMayHaveChanged) {
+      const nextSessions = new Map(this.sessions);
+      nextSessions.set(session.id, session);
+      const conflictsById = computeSessionConflicts(nextSessions.values());
+      session.conflictWithSessionIds = conflictsById.get(session.id) ?? [];
+
+      for (const peer of this.sessions.values()) {
+        if (peer.id === session.id) {
+          continue;
+        }
+        const nextPeerConflicts = conflictsById.get(peer.id) ?? [];
+        if (
+          !stringArraysEqual(peer.conflictWithSessionIds, nextPeerConflicts)
+        ) {
+          updatedPeers.push({
+            ...peer,
+            dirtyFiles: [...peer.dirtyFiles],
+            conflictWithSessionIds: nextPeerConflicts,
+            updatedAt: receivedAt,
+          });
+        }
+      }
+    }
+
+    const meaningfulChange = hasMeaningfulIngestChange(existing, session);
+    if (meaningfulChange || updatedPeers.length > 0) {
       const activityPayload: Record<string, unknown> = {
         status: session.status,
         currentAction: session.currentAction,
@@ -317,12 +365,17 @@ export class DaemonStore {
 
       this.db.runInTransaction(() => {
         this.db.upsertSession(session);
-        this.db.appendActivity(
-          session.id,
-          'SESSION_INGEST',
-          activityPayload,
-          session.updatedAt,
-        );
+        if (meaningfulChange) {
+          this.db.appendActivity(
+            session.id,
+            'SESSION_INGEST',
+            activityPayload,
+            session.updatedAt,
+          );
+        }
+        for (const peer of updatedPeers) {
+          this.db.upsertSession(peer);
+        }
       });
     } else {
       this.db.upsertSession(session);
@@ -343,7 +396,125 @@ export class DaemonStore {
       this.lastHeartbeatAt.delete(session.id);
     }
     this.emit({ type: 'SESSION_UPSERT', payload: session });
+    for (const peer of updatedPeers) {
+      this.sessions.set(peer.id, peer);
+      this.emit({ type: 'SESSION_UPSERT', payload: peer });
+    }
+
+    if (
+      session.status !== 'archived' &&
+      (!existing ||
+        existing.status === 'archived' ||
+        path.resolve(existing.cwd) !== path.resolve(session.cwd))
+    ) {
+      this.onSessionCwdChange?.(session);
+    }
+
     return session;
+  }
+
+  /**
+   * Applies Git probe results keyed by canonicalized `cwd`, recomputes
+   * symmetric dirty-file conflicts across active sessions, and persists
+   * only sessions whose Git metadata or conflict lists changed.
+   */
+  applyGitProbeResults(
+    resultsByCwd: ReadonlyMap<string, GitProbeResult>,
+  ): SessionState[] {
+    if (resultsByCwd.size === 0) {
+      return [];
+    }
+
+    const candidates = new Map<string, SessionState>();
+    for (const [id, session] of this.sessions.entries()) {
+      if (session.status === 'archived') {
+        candidates.set(id, session);
+        continue;
+      }
+
+      const probe = resultsByCwd.get(path.resolve(session.cwd));
+      if (!probe || probe.kind === 'error') {
+        candidates.set(id, session);
+        continue;
+      }
+
+      if (probe.kind === 'git') {
+        const next: SessionState = {
+          ...session,
+          isWorktree: probe.isWorktree,
+          dirtyFiles: [...probe.dirtyFiles],
+          conflictWithSessionIds: [...session.conflictWithSessionIds],
+        };
+        if (probe.repoRoot !== undefined) {
+          next.repoRoot = probe.repoRoot;
+        } else {
+          delete next.repoRoot;
+        }
+        if (probe.branch !== undefined) {
+          next.branch = probe.branch;
+        } else {
+          delete next.branch;
+        }
+        candidates.set(id, next);
+        continue;
+      }
+
+      const notGit: SessionState = {
+        ...session,
+        isWorktree: false,
+        dirtyFiles: [],
+        conflictWithSessionIds: [...session.conflictWithSessionIds],
+      };
+      delete notGit.repoRoot;
+      delete notGit.branch;
+      candidates.set(id, notGit);
+    }
+
+    const conflictsById = computeSessionConflicts(candidates.values());
+    const timestamp = this.now();
+    const changedSessions: SessionState[] = [];
+
+    for (const [id, candidate] of candidates.entries()) {
+      const previous = this.sessions.get(id);
+      if (!previous) {
+        continue;
+      }
+
+      const nextConflicts = conflictsById.get(id) ?? [];
+      const changed =
+        previous.repoRoot !== candidate.repoRoot ||
+        previous.branch !== candidate.branch ||
+        previous.isWorktree !== candidate.isWorktree ||
+        !stringArraysEqual(previous.dirtyFiles, candidate.dirtyFiles) ||
+        !stringArraysEqual(previous.conflictWithSessionIds, nextConflicts);
+
+      if (!changed) {
+        continue;
+      }
+
+      changedSessions.push({
+        ...candidate,
+        conflictWithSessionIds: nextConflicts,
+        updatedAt: timestamp,
+      });
+    }
+
+    if (changedSessions.length === 0) {
+      return [];
+    }
+
+    this.db.runInTransaction(() => {
+      for (const session of changedSessions) {
+        this.db.upsertSession(session);
+      }
+    });
+
+    for (const session of changedSessions) {
+      this.sessions.set(session.id, session);
+      this.emit({ type: 'SESSION_UPSERT', payload: session });
+    }
+
+    return changedSessions;
   }
 
   /**

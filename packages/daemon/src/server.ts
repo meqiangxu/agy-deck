@@ -10,6 +10,7 @@ import {
   resolveDaemonConfig,
 } from './config.js';
 import { DaemonDatabase } from './db.js';
+import { GitProbeScheduler } from './git-probe-scheduler.js';
 import { DaemonStore } from './store.js';
 import { HeartbeatWatchdog } from './watchdog.js';
 import { WsHub } from './ws-hub.js';
@@ -55,11 +56,15 @@ export function createDaemonServer(
   try {
     wsHub = new WsHub();
     const activeWsHub = wsHub;
+    const schedulerRef: { current?: GitProbeScheduler } = {};
     const store = new DaemonStore({
       db,
       now: options.now,
       onEvent: (event) => {
         activeWsHub.broadcast(event);
+      },
+      onSessionCwdChange: (session) => {
+        schedulerRef.current?.scheduleCwd(session.cwd);
       },
     });
 
@@ -79,6 +84,15 @@ export function createDaemonServer(
       idleTimeoutMs: config.heartbeatIdleTimeoutMs,
       intervalMs: config.watchdogIntervalMs,
     });
+
+    const gitProbeScheduler = new GitProbeScheduler({
+      store,
+      intervalMs: config.gitProbeIntervalMs,
+      timeoutMs: config.gitProbeTimeoutMs,
+      debounceMs: config.gitProbeDebounceMs,
+      concurrency: config.gitProbeConcurrency,
+    });
+    schedulerRef.current = gitProbeScheduler;
 
     const app = createApp(store, activeApprovalQueue);
     const httpServer = createAdaptorServer({
@@ -108,6 +122,11 @@ export function createDaemonServer(
         try {
           watchdog.stop();
           activeApprovalQueue.shutdown();
+          try {
+            await gitProbeScheduler.stop();
+          } catch (error) {
+            firstError ??= error;
+          }
           try {
             await activeWsHub.close();
           } catch (error) {
@@ -199,6 +218,7 @@ export function createDaemonServer(
             wsUrl: getDaemonWsUrl(config.host, boundPort, API_ROUTES.ws),
           };
           watchdog.start();
+          gitProbeScheduler.start();
           runtimeInfo = info;
           return info;
         } catch (error) {

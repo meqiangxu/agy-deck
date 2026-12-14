@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -844,6 +845,157 @@ describe('daemon integration', () => {
       'Canonical Newer Title',
     );
     reopenedDb.close();
+  });
+
+  it('probes real git worktrees, detects cross-session conflicts, and clears on archive/clean', async () => {
+    const dir = createTempDir();
+    const mainRepo = path.join(dir, 'main-repo');
+    const worktreeRepo = path.join(dir, 'wt-feature');
+    const nonGitDir = path.join(dir, 'plain-dir');
+    fs.mkdirSync(mainRepo);
+    fs.mkdirSync(nonGitDir);
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test Author',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test Author',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo, env: gitEnv });
+    fs.mkdirSync(path.join(mainRepo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(mainRepo, 'src', 'shared.ts'),
+      'export const v = 1;\n',
+    );
+    execFileSync('git', ['add', '.'], { cwd: mainRepo, env: gitEnv });
+    execFileSync('git', ['commit', '-m', 'init'], {
+      cwd: mainRepo,
+      env: gitEnv,
+    });
+    execFileSync(
+      'git',
+      ['worktree', 'add', '-b', 'feat/conflict', worktreeRepo],
+      { cwd: mainRepo, env: gitEnv },
+    );
+
+    // Dirty the same file in both main repo and linked worktree.
+    fs.writeFileSync(
+      path.join(mainRepo, 'src', 'shared.ts'),
+      'export const v = 2;\n',
+    );
+    fs.writeFileSync(
+      path.join(worktreeRepo, 'src', 'shared.ts'),
+      'export const v = 3;\n',
+    );
+
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+      gitProbeIntervalMs: 50,
+      gitProbeDebounceMs: 10,
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    // Ingest sessions for main repo, linked worktree, and non-Git dir.
+    for (const payload of [
+      { id: 'sess-main', cwd: mainRepo },
+      { id: 'sess-wt', cwd: worktreeRepo },
+      { id: 'sess-plain', cwd: nonGitDir },
+    ]) {
+      const res = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    // Wait for WS updates reflecting cross-worktree conflict on both sessions.
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-main' &&
+        event.payload.conflictWithSessionIds.includes('sess-wt'),
+    );
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-wt' &&
+        event.payload.conflictWithSessionIds.includes('sess-main'),
+    );
+
+    const canonicalMain = fs.realpathSync(mainRepo);
+    const mainSession = server.store.getSession('sess-main');
+    const wtSession = server.store.getSession('sess-wt');
+    const plainSession = server.store.getSession('sess-plain');
+
+    expect(mainSession?.repoRoot).toBe(canonicalMain);
+    expect(mainSession?.isWorktree).toBe(false);
+    expect(mainSession?.dirtyFiles).toEqual(['src/shared.ts']);
+    expect(wtSession?.repoRoot).toBe(canonicalMain);
+    expect(wtSession?.isWorktree).toBe(true);
+    expect(wtSession?.branch).toBe('feat/conflict');
+    expect(wtSession?.dirtyFiles).toEqual(['src/shared.ts']);
+    expect(plainSession?.repoRoot).toBeUndefined();
+    expect(plainSession?.isWorktree).toBe(false);
+    expect(plainSession?.dirtyFiles).toEqual([]);
+
+    // Reverting dirty file in worktree clears conflict on next probe tick.
+    fs.writeFileSync(
+      path.join(worktreeRepo, 'src', 'shared.ts'),
+      'export const v = 1;\n',
+    );
+
+    // Wait for sess-wt to be probed clean (repoRoot set, dirtyFiles empty).
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-wt' &&
+        event.payload.repoRoot !== undefined &&
+        event.payload.dirtyFiles.length === 0 &&
+        event.payload.conflictWithSessionIds.length === 0,
+    );
+    expect(
+      server.store.getSession('sess-main')?.conflictWithSessionIds,
+    ).toEqual([]);
+    expect(server.store.getSession('sess-wt')?.conflictWithSessionIds).toEqual(
+      [],
+    );
+
+    // Re-dirty worktree file, verify conflict returns, then archive sess-wt.
+    fs.writeFileSync(
+      path.join(worktreeRepo, 'src', 'shared.ts'),
+      'export const v = 4;\n',
+    );
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-main' &&
+        event.payload.conflictWithSessionIds.includes('sess-wt'),
+    );
+
+    const archiveRes = await fetch(
+      `${info.baseUrl}${getSessionArchivePath('sess-wt')}`,
+      { method: 'POST' },
+    );
+    expect(archiveRes.status).toBe(200);
+
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-wt' &&
+        event.payload.status === 'archived',
+    );
+    expect(
+      server.store.getSession('sess-main')?.conflictWithSessionIds,
+    ).toEqual([]);
   });
 
   it('suspends POST /api/approvals/wait and resolves on allow under 100ms', async () => {
