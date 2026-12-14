@@ -749,4 +749,119 @@ describe('DaemonDatabase', () => {
     });
     reopened.close();
   });
+
+  it('deduplicates legacy untrimmed approvals preferring resolved over pending and cleans up SQLite in normalizeLegacyApprovals()', () => {
+    const dbPath = createTempDbPath();
+    const db = new DaemonDatabase(dbPath);
+    db.close();
+
+    const uuidDupTimeout = '55555555-5555-4555-8555-555555555555';
+    const uuidTabPending = '66666666-6666-4666-8666-666666666666';
+    const uuidDupApproved = '77777777-7777-4777-8777-777777777777';
+
+    const rawDb = new Database(dbPath);
+    const insertRaw = rawDb.prepare(`
+      INSERT INTO approvals (
+        id, session_id, cwd, tool_name, tool_input, status, reason, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    // Duplicate pair 1: space-padded pending + canonical timeout.
+    insertRaw.run(
+      `  ${uuidDupTimeout}  `,
+      '  sess-1  ',
+      '/workspace/app',
+      'run_command',
+      '{}',
+      'pending',
+      null,
+      1_000,
+    );
+    insertRaw.run(
+      uuidDupTimeout,
+      'sess-1',
+      '/workspace/app',
+      'run_command',
+      '{}',
+      'timeout',
+      'Daemon restarted',
+      1_000,
+    );
+    // Single row with tab/newline padded id and session_id.
+    insertRaw.run(
+      `\t${uuidTabPending}\n`,
+      '\tsess-2\n',
+      '/workspace/app',
+      'write_file',
+      '{}',
+      'pending',
+      null,
+      2_000,
+    );
+    // Duplicate pair 2: untrimmed approved + canonical pending.
+    insertRaw.run(
+      ` ${uuidDupApproved} `,
+      ' sess-3 ',
+      '/workspace/app',
+      'read_file',
+      '{}',
+      'approved',
+      null,
+      3_000,
+    );
+    insertRaw.run(
+      uuidDupApproved,
+      'sess-3',
+      '/workspace/app',
+      'read_file',
+      '{}',
+      'pending',
+      null,
+      3_000,
+    );
+    rawDb.close();
+
+    const reopened = new DaemonDatabase(dbPath);
+
+    // Read-only listApprovals() deduplicates and prefers resolved without
+    // mutating SQLite.
+    const listed = reopened.listApprovals();
+    expect(
+      listed.map((item) => ({
+        id: item.id,
+        sessionId: item.sessionId,
+        status: item.status,
+      })),
+    ).toEqual([
+      { id: uuidDupApproved, sessionId: 'sess-3', status: 'approved' },
+      { id: uuidTabPending, sessionId: 'sess-2', status: 'pending' },
+      { id: uuidDupTimeout, sessionId: 'sess-1', status: 'timeout' },
+    ]);
+
+    const rawBeforeNormalize = new Database(dbPath, { readonly: true });
+    const countBefore = rawBeforeNormalize
+      .prepare('SELECT COUNT(*) as count FROM approvals')
+      .get() as { count: number };
+    rawBeforeNormalize.close();
+    expect(countBefore.count).toBe(5);
+
+    const normalized = reopened.normalizeLegacyApprovals();
+    expect(normalized).toEqual(listed);
+
+    const rawAfterNormalize = new Database(dbPath, { readonly: true });
+    const rowsAfter = rawAfterNormalize
+      .prepare('SELECT id, session_id, status FROM approvals ORDER BY id ASC')
+      .all() as Array<{ id: string; session_id: string; status: string }>;
+    rawAfterNormalize.close();
+    expect(rowsAfter).toEqual([
+      { id: uuidDupTimeout, session_id: 'sess-1', status: 'timeout' },
+      { id: uuidTabPending, session_id: 'sess-2', status: 'pending' },
+      { id: uuidDupApproved, session_id: 'sess-3', status: 'approved' },
+    ]);
+
+    const txSpy = vi.spyOn(reopened, 'runInTransaction');
+    expect(reopened.normalizeLegacyApprovals()).toEqual(listed);
+    expect(txSpy).not.toHaveBeenCalled();
+
+    reopened.close();
+  });
 });

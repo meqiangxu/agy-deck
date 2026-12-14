@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS,
@@ -8,6 +9,7 @@ import {
   approvalRequestSchema,
   sessionStateSchema,
 } from '@agy-deck/shared';
+import { ApprovalQueue } from './approval-queue.js';
 import { DaemonDatabase } from './db.js';
 import { DaemonStore } from './store.js';
 
@@ -1788,6 +1790,119 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
     const persistedSessions = new Map(db.listSessions().map((s) => [s.id, s]));
     expect(persistedSessions.get('s2')?.conflictWithSessionIds).toEqual(['s1']);
     expect(persistedSessions.get('s1')?.conflictWithSessionIds).toEqual(['s2']);
+  });
+
+  it('does not resurrect legacy padded pending approvals across repeated restarts', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-store-legacy-'));
+    ctx.tempDirs.push(dir);
+    const dbPath = path.join(dir, 'daemon.db');
+    const projectsCachePath = path.join(dir, 'missing-projects.json');
+
+    const initDb = new DaemonDatabase(dbPath);
+    initDb.upsertSession({
+      id: 'sess-legacy',
+      title: 'Legacy Session',
+      cwd: '/workspace/legacy',
+      isWorktree: false,
+      status: 'blocked',
+      currentAction: 'Waiting for approval: run_command',
+      contextUsagePct: 10,
+      dirtyFiles: [],
+      conflictWithSessionIds: [],
+      updatedAt: 1_000,
+    });
+    initDb.upsertSession({
+      id: 'sess-dup',
+      title: 'Duplicate Session',
+      cwd: '/workspace/legacy',
+      isWorktree: false,
+      status: 'running',
+      currentAction: 'Approval approved: read_file',
+      contextUsagePct: 10,
+      dirtyFiles: [],
+      conflictWithSessionIds: [],
+      updatedAt: 2_000,
+    });
+    initDb.close();
+
+    const orphanUuid = '88888888-8888-4888-8888-888888888888';
+    const dupUuid = '99999999-9999-4999-8999-999999999999';
+
+    const rawDb = new Database(dbPath);
+    const insertRaw = rawDb.prepare(`
+      INSERT INTO approvals (
+        id, session_id, cwd, tool_name, tool_input, status, reason, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertRaw.run(
+      `  ${orphanUuid}  `,
+      '  sess-legacy  ',
+      '/workspace/legacy',
+      'run_command',
+      '{}',
+      'pending',
+      null,
+      1_500,
+    );
+    insertRaw.run(
+      ` ${dupUuid} `,
+      ' sess-dup ',
+      '/workspace/legacy',
+      'read_file',
+      '{}',
+      'pending',
+      null,
+      2_500,
+    );
+    insertRaw.run(
+      dupUuid,
+      'sess-dup',
+      '/workspace/legacy',
+      'read_file',
+      '{}',
+      'approved',
+      null,
+      2_500,
+    );
+    rawDb.close();
+
+    // Restart 1: hydrate normalizes legacy rows, expireOrphanedApprovals
+    // expires the single orphaned pending approval, and dup stays approved.
+    const db1 = new DaemonDatabase(dbPath);
+    ctx.dbs.push(db1);
+    const store1 = new DaemonStore({ db: db1, now: () => 5_000 });
+    store1.hydrate(projectsCachePath);
+
+    expect(store1.getApproval(orphanUuid)?.status).toBe('pending');
+    expect(store1.getApproval(dupUuid)?.status).toBe('approved');
+
+    const queue1 = new ApprovalQueue({ store: store1 });
+    expect(queue1.expireOrphanedApprovals('Daemon restarted')).toBe(1);
+    expect(store1.getApproval(orphanUuid)?.status).toBe('timeout');
+    expect(store1.getSession('sess-legacy')?.status).toBe('running');
+    db1.close();
+
+    // Restart 2: legacy padded pending row must not resurface.
+    const db2 = new DaemonDatabase(dbPath);
+    ctx.dbs.push(db2);
+    const store2 = new DaemonStore({ db: db2, now: () => 6_000 });
+    store2.hydrate(projectsCachePath);
+
+    const queue2 = new ApprovalQueue({ store: store2 });
+    expect(queue2.expireOrphanedApprovals('Daemon restarted')).toBe(0);
+    expect(store2.getApproval(orphanUuid)?.status).toBe('timeout');
+    expect(store2.getApproval(dupUuid)?.status).toBe('approved');
+    db2.close();
+
+    const inspectDb = new Database(dbPath, { readonly: true });
+    const rows = inspectDb
+      .prepare('SELECT id, session_id, status FROM approvals ORDER BY id ASC')
+      .all() as Array<{ id: string; session_id: string; status: string }>;
+    inspectDb.close();
+    expect(rows).toEqual([
+      { id: orphanUuid, session_id: 'sess-legacy', status: 'timeout' },
+      { id: dupUuid, session_id: 'sess-dup', status: 'approved' },
+    ]);
   });
 
   it('caps resolved approvals in SQLite and store while keeping pending approvals', () => {

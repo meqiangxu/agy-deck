@@ -541,4 +541,205 @@ describe('ApprovalQueue', () => {
       dbError,
     );
   });
+
+  it('resolves immediately when synchronous onEvent subscriber calls decide()', async () => {
+    vi.useFakeTimers();
+    const db = new DaemonDatabase(':memory:');
+    openDbs.push(db);
+
+    const ids = [`  ${UUID_1}  `, UUID_2];
+    const queueRef: { current?: ApprovalQueue } = {};
+    const store = new DaemonStore({
+      db,
+      now: () => 1_000,
+      onEvent: (event) => {
+        if (event.type !== 'APPROVAL_CREATED' || !queueRef.current) {
+          return;
+        }
+        expect(queueRef.current.hasPending(` ${event.payload.id} `)).toBe(true);
+        if (event.payload.id === UUID_1) {
+          queueRef.current.decide(event.payload.id, { decision: 'allow' });
+        } else {
+          queueRef.current.decide(event.payload.id, {
+            decision: 'deny',
+            reason: 'Denied synchronously',
+          });
+        }
+      },
+    });
+
+    const queue = new ApprovalQueue({
+      store,
+      defaultTimeoutMs: 5_000,
+      generateId: () => ids.shift() ?? UUID_3,
+    });
+    queueRef.current = queue;
+
+    const allowController = new AbortController();
+    const allowRemoveSpy = vi.spyOn(
+      allowController.signal,
+      'removeEventListener',
+    );
+    const allowPromise = queue.waitForApproval(
+      {
+        sessionId: 'sess-sync',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: { command: 'echo ok' },
+      },
+      allowController.signal,
+    );
+
+    await expect(allowPromise).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'approved',
+      decision: 'allow',
+    });
+    expect(allowRemoveSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+    expect(queue.getPendingCount()).toBe(0);
+    expect(queue.hasPending(UUID_1)).toBe(false);
+
+    const denyPromise = queue.waitForApproval({
+      sessionId: 'sess-sync',
+      cwd: '/workspace/app',
+      toolName: 'write_file',
+      toolInput: { path: 'x.ts' },
+    });
+
+    await expect(denyPromise).resolves.toEqual({
+      approvalId: UUID_2,
+      status: 'rejected',
+      decision: 'deny',
+      reason: 'Denied synchronously',
+    });
+    expect(queue.getPendingCount()).toBe(0);
+
+    const resolveSpy = vi.spyOn(store, 'resolveApproval');
+    await vi.advanceTimersByTimeAsync(10_000);
+    allowController.abort();
+    expect(resolveSpy).not.toHaveBeenCalled();
+  });
+
+  it('cleans up pendingResolvers, timer, and abort listener when createPendingApproval throws', async () => {
+    vi.useFakeTimers();
+    const { store } = createStoreContext(10_000);
+    const queue = new ApprovalQueue({
+      store,
+      defaultTimeoutMs: 5_000,
+      generateId: () => UUID_1,
+    });
+
+    const createError = new Error('sqlite insert failed');
+    vi.spyOn(store, 'createPendingApproval').mockImplementation(() => {
+      throw createError;
+    });
+    const resolveSpy = vi.spyOn(store, 'resolveApproval');
+
+    const controller = new AbortController();
+    const removeSpy = vi.spyOn(controller.signal, 'removeEventListener');
+
+    await expect(
+      queue.waitForApproval(
+        {
+          sessionId: 'sess-throw',
+          cwd: '/workspace/app',
+          toolName: 'run_command',
+          toolInput: {},
+        },
+        controller.signal,
+      ),
+    ).rejects.toThrow(createError);
+
+    expect(queue.getPendingCount()).toBe(0);
+    expect(queue.hasPending(UUID_1)).toBe(false);
+    expect(removeSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    controller.abort();
+    expect(resolveSpy).not.toHaveBeenCalled();
+  });
+
+  it('preserves existing waiter when generateId collides with an active pending approval', async () => {
+    const { store } = createStoreContext(10_000);
+    const queue = new ApprovalQueue({
+      store,
+      generateId: () => UUID_1,
+    });
+
+    const firstWait = queue.waitForApproval({
+      sessionId: 'sess-collide-1',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'ls' },
+    });
+    expect(queue.getPendingCount()).toBe(1);
+    expect(queue.hasPending(UUID_1)).toBe(true);
+
+    await expect(
+      queue.waitForApproval({
+        sessionId: 'sess-collide-2',
+        cwd: '/workspace/app',
+        toolName: 'write_file',
+        toolInput: { path: 'a.ts' },
+      }),
+    ).rejects.toThrow(`Approval "${UUID_1}" already exists`);
+
+    expect(queue.getPendingCount()).toBe(1);
+    expect(queue.hasPending(UUID_1)).toBe(true);
+
+    const decision = queue.decide(UUID_1, { decision: 'allow' });
+    expect(decision.ok).toBe(true);
+    await expect(firstWait).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'approved',
+      decision: 'allow',
+    });
+    expect(queue.getPendingCount()).toBe(0);
+  });
+
+  it('preserves active waiter when store.resolveApproval throws during decide()', async () => {
+    const { store } = createStoreContext(10_000);
+    const queue = new ApprovalQueue({
+      store,
+      generateId: () => UUID_1,
+    });
+
+    const waitPromise = queue.waitForApproval({
+      sessionId: 'sess-resolve-err',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: {},
+    });
+
+    const resolveError = new Error('transient db write error');
+    const originalResolve = store.resolveApproval.bind(store);
+    const resolveSpy = vi
+      .spyOn(store, 'resolveApproval')
+      .mockImplementationOnce(() => {
+        throw resolveError;
+      })
+      .mockImplementation((id, resolution) => originalResolve(id, resolution));
+
+    expect(() => queue.decide(UUID_1, { decision: 'allow' })).toThrow(
+      resolveError,
+    );
+    expect(queue.getPendingCount()).toBe(1);
+    expect(queue.hasPending(UUID_1)).toBe(true);
+
+    const settled = await Promise.race([
+      waitPromise.then(() => 'settled'),
+      Promise.resolve('pending'),
+    ]);
+    expect(settled).toBe('pending');
+
+    const retryResult = queue.decide(UUID_1, { decision: 'allow' });
+    expect(retryResult.ok).toBe(true);
+    expect(resolveSpy).toHaveBeenCalledTimes(2);
+    await expect(waitPromise).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'approved',
+      decision: 'allow',
+    });
+    expect(queue.getPendingCount()).toBe(0);
+  });
 });
