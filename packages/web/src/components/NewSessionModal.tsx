@@ -7,15 +7,16 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type SubmitEvent,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   type SessionActionRequestOptions,
   createSession,
 } from '../api/client.js';
 import { useDashboardStore } from '../store/dashboard-store.js';
+import { selectRecentDirectories } from '../store/selectors.js';
 
 /** Function signature for launching a new session via the daemon API. */
 export type SessionCreator = (
@@ -27,8 +28,6 @@ export type SessionCreator = (
 export interface NewSessionModalProps {
   readonly onCreateSession?: SessionCreator;
 }
-
-const MAX_RECENT_DIRECTORIES = 5;
 
 function quotePosixArg(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -49,7 +48,9 @@ interface NewSessionModalContentProps {
 function NewSessionModalContent({
   onCreateSession,
 }: NewSessionModalContentProps) {
-  const sessions = useDashboardStore((state) => state.sessions);
+  const recentDirectories = useDashboardStore(
+    useShallow((state) => selectRecentDirectories(state.sessions)),
+  );
   const setNewSessionModalOpen = useDashboardStore(
     (state) => state.setNewSessionModalOpen,
   );
@@ -67,21 +68,6 @@ function NewSessionModalContent({
   const abortControllerRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const recentDirectories = useMemo(() => {
-    const unique = new Set<string>();
-    for (const session of Object.values(sessions)) {
-      if (session.repoRoot && session.repoRoot.trim().length > 0) {
-        unique.add(session.repoRoot.trim());
-      }
-      if (session.cwd.trim().length > 0) {
-        unique.add(session.cwd.trim());
-      }
-    }
-    return [...unique]
-      .sort((a, b) => a.localeCompare(b))
-      .slice(0, MAX_RECENT_DIRECTORIES);
-  }, [sessions]);
 
   useEffect(() => {
     isMountedRef.current = true;

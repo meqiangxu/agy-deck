@@ -9,17 +9,24 @@ import {
   Loader2,
   RefreshCw,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { memo, useCallback, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { StatusBadge } from '../../components/common/StatusBadge.js';
 import { UnifiedDiffViewer } from '../../components/diff/UnifiedDiffViewer.js';
 import {
   type SessionDiffFetcher,
   useSessionDiff,
 } from '../../components/diff/useSessionDiff.js';
-import { type SessionReplySender } from '../../components/inspector/QuickReplyTab.js';
-import { normalizeSessionDirtyFileKey } from '../../lib/repo-grouping.js';
+import { type SessionReplySender } from '../../hooks/useSessionReplyComposer.js';
+import {
+  getUniqueConflictCount,
+  normalizeSessionDirtyFileKey,
+} from '../../lib/repo-grouping.js';
 import { useDashboardStore } from '../../store/dashboard-store.js';
-import { selectReviewSessions } from '../../store/selectors.js';
+import {
+  selectOtherSessionsDirtyFileKeys,
+  selectReviewSessions,
+} from '../../store/selectors.js';
 import { ReviewFeedbackBar } from './ReviewFeedbackBar.js';
 import { ReviewSessionList } from './ReviewSessionList.js';
 
@@ -31,7 +38,6 @@ export interface ReviewInboxViewProps {
 
 interface ReviewSessionDetailProps {
   readonly session: SessionState;
-  readonly allSessions: readonly SessionState[];
   readonly diffFetcher?: SessionDiffFetcher;
   readonly onSendReply?: SessionReplySender;
   readonly onInspectSession: (sessionId: string) => void;
@@ -42,14 +48,18 @@ interface ReviewSessionDetailProps {
   ) => void;
 }
 
-function ReviewSessionDetail({
+const ReviewSessionDetail = memo(function ReviewSessionDetail({
   session,
-  allSessions,
   diffFetcher,
   onSendReply,
   onInspectSession,
   onReplyRecorded,
 }: ReviewSessionDetailProps) {
+  const peerDirtyFileKeys = useDashboardStore(
+    useShallow((state) =>
+      selectOtherSessionsDirtyFileKeys(state.sessions, session.id),
+    ),
+  );
   const {
     diffState,
     displayedDirtyFiles,
@@ -58,14 +68,12 @@ function ReviewSessionDetail({
     refresh,
   } = useSessionDiff({
     session,
-    allSessions,
+    peerDirtyFileKeys,
     diffFetcher,
   });
 
   const title = session.title.trim() || session.id;
-  const conflictCount = new Set(
-    session.conflictWithSessionIds.filter((id) => id !== session.id),
-  ).size;
+  const conflictCount = getUniqueConflictCount(session);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50">
@@ -213,7 +221,11 @@ function ReviewSessionDetail({
         )}
 
         {diffState.status === 'loaded' && !showCleanBanner && (
-          <UnifiedDiffViewer diffResponse={diffState.data} variant="full" />
+          <UnifiedDiffViewer
+            diffResponse={diffState.data}
+            variant="full"
+            tone="zinc"
+          />
         )}
       </div>
 
@@ -224,7 +236,7 @@ function ReviewSessionDetail({
       />
     </div>
   );
-}
+});
 
 /**
  * Full-screen split-pane Review Inbox view showing dirty sessions on the left
@@ -234,15 +246,18 @@ export function ReviewInboxView({
   diffFetcher,
   onSendReply,
 }: ReviewInboxViewProps) {
-  const sessions = useDashboardStore((state) => state.sessions);
+  const reviewSessions = useDashboardStore(
+    useShallow((state) => selectReviewSessions(state.sessions)),
+  );
   const selectSession = useDashboardStore((state) => state.selectSession);
   const recordQuickReply = useDashboardStore((state) => state.recordQuickReply);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
 
-  const allSessions = useMemo(() => Object.values(sessions), [sessions]);
-  const reviewSessions = useMemo(
-    () => selectReviewSessions(sessions),
-    [sessions],
+  const handleInspectSession = useCallback(
+    (sessionId: string) => {
+      selectSession(sessionId, 'activity');
+    },
+    [selectSession],
   );
 
   const effectiveSession = useMemo(() => {
@@ -284,12 +299,9 @@ export function ReviewInboxView({
           </div>
           <ReviewSessionDetail
             session={effectiveSession}
-            allSessions={allSessions}
             diffFetcher={diffFetcher}
             onSendReply={onSendReply}
-            onInspectSession={(sessionId) => {
-              selectSession(sessionId, 'activity');
-            }}
+            onInspectSession={handleInspectSession}
             onReplyRecorded={recordQuickReply}
           />
         </div>

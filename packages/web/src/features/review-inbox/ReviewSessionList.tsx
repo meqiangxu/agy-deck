@@ -1,6 +1,8 @@
 import { type SessionState } from '@agy-deck/shared';
 import { AlertTriangle, GitBranch, GitFork } from 'lucide-react';
+import { memo } from 'react';
 import { StatusBadge } from '../../components/common/StatusBadge.js';
+import { getUniqueConflictCount } from '../../lib/repo-grouping.js';
 
 /** Props for {@link ReviewSessionList}. */
 export interface ReviewSessionListProps {
@@ -9,17 +11,10 @@ export interface ReviewSessionListProps {
   readonly onSelectSession: (sessionId: string) => void;
 }
 
-function getConflictCount(session: SessionState): number {
-  const uniquePeers = new Set(
-    session.conflictWithSessionIds.filter((id) => id !== session.id),
-  );
-  return uniquePeers.size;
-}
-
 /**
  * Left-pane list of non-archived sessions with dirty files awaiting review.
  */
-export function ReviewSessionList({
+export const ReviewSessionList = memo(function ReviewSessionList({
   sessions,
   selectedSessionId,
   onSelectSession,
@@ -33,7 +28,7 @@ export function ReviewSessionList({
         const isSelected = session.id === selectedSessionId;
         const title = session.title.trim() || session.id;
         const subtitle = session.currentAction || session.cwd;
-        const conflictCount = getConflictCount(session);
+        const conflictCount = getUniqueConflictCount(session);
 
         return (
           <button
@@ -87,4 +82,4 @@ export function ReviewSessionList({
       })}
     </nav>
   );
-}
+});

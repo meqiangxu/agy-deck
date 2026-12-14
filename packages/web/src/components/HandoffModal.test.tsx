@@ -3,7 +3,13 @@ import {
   type SessionHandoffResponse,
   type SessionState,
 } from '@agy-deck/shared';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DaemonApiError } from '../api/client.js';
@@ -304,6 +310,194 @@ describe('HandoffModal', () => {
     });
 
     expect(await screen.findByText('Handoff Complete')).toBeInTheDocument();
+  });
+
+  it('blocks Escape and backdrop close while submitting, and closes on backdrop when idle', async () => {
+    const user = userEvent.setup();
+    const parent = makeSession({ id: 's-parent-busy' });
+    let resolveHandoff: ((value: SessionHandoffResponse) => void) | undefined;
+    const onHandoff = vi.fn<SessionHandoffSender>(
+      () =>
+        new Promise<SessionHandoffResponse>((resolve) => {
+          resolveHandoff = resolve;
+        }),
+    );
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [parent], approvals: [] },
+      });
+      dashboardStore.getState().openHandoff('s-parent-busy');
+    });
+
+    const { container } = render(<HandoffModal onHandoff={onHandoff} />);
+    const backdrop = container.firstElementChild?.firstElementChild ?? null;
+    expect(backdrop).not.toBeNull();
+
+    // Backdrop click closes when idle.
+    if (backdrop) {
+      fireEvent.click(backdrop);
+    }
+    expect(dashboardStore.getState().handoffSessionId).toBeNull();
+
+    // Re-open and start submitting.
+    act(() => {
+      dashboardStore.getState().openHandoff('s-parent-busy');
+    });
+    await user.click(screen.getByRole('button', { name: 'Confirm Handoff' }));
+    expect(
+      screen.getByRole('button', { name: 'Handing Off...' }),
+    ).toBeDisabled();
+
+    // Escape and backdrop click are blocked while submitting.
+    await user.keyboard('{Escape}');
+    const activeBackdrop =
+      container.firstElementChild?.firstElementChild ?? null;
+    if (activeBackdrop) {
+      fireEvent.click(activeBackdrop);
+    }
+    expect(dashboardStore.getState().handoffSessionId).toBe('s-parent-busy');
+
+    act(() => {
+      resolveHandoff?.({
+        ok: true,
+        parentSessionId: 's-parent-busy',
+        childSession: makeSession({
+          id: 's-child-busy',
+          title: '   ',
+          parentSessionId: 's-parent-busy',
+        }),
+        summary: '   ',
+      });
+    });
+
+    expect(await screen.findByText('Handoff Complete')).toBeInTheDocument();
+    // Empty summary and childSession.title fallbacks:
+    expect(screen.getByText('No summary text returned.')).toBeInTheDocument();
+    expect(screen.getByText('s-child-busy')).toBeInTheDocument();
+
+    // Post-success Close button closes the modal.
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    expect(dashboardStore.getState().handoffSessionId).toBeNull();
+  });
+
+  it('closes missing-session fallback via Close button', async () => {
+    const user = userEvent.setup();
+    act(() => {
+      dashboardStore.getState().openHandoff('missing-session');
+    });
+
+    render(<HandoffModal />);
+    expect(
+      screen.getByText('Session is no longer available.'),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    expect(dashboardStore.getState().handoffSessionId).toBeNull();
+  });
+
+  it('aborts in-flight handoff on unmount and ignores late resolve/reject', async () => {
+    const user = userEvent.setup();
+    const parent = makeSession({ id: 's-unmount' });
+    const capturedSignals: AbortSignal[] = [];
+    let resolveFirst: ((value: SessionHandoffResponse) => void) | undefined;
+    let rejectSecond: ((reason?: unknown) => void) | undefined;
+
+    const onHandoff = vi
+      .fn<SessionHandoffSender>()
+      .mockImplementationOnce((_id, _req, options) => {
+        if (options?.signal) {
+          capturedSignals.push(options.signal);
+        }
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      })
+      .mockImplementationOnce((_id, _req, options) => {
+        if (options?.signal) {
+          capturedSignals.push(options.signal);
+        }
+        return new Promise((_resolve, reject) => {
+          rejectSecond = reject;
+        });
+      });
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [parent], approvals: [] },
+      });
+      dashboardStore.getState().openHandoff('s-unmount');
+    });
+
+    const firstRender = render(<HandoffModal onHandoff={onHandoff} />);
+    await user.click(screen.getByRole('button', { name: 'Confirm Handoff' }));
+    expect(capturedSignals[0]?.aborted).toBe(false);
+
+    firstRender.unmount();
+    expect(capturedSignals[0]?.aborted).toBe(true);
+
+    // Late resolve after unmount must not add child session.
+    await act(async () => {
+      resolveFirst?.({
+        ok: true,
+        parentSessionId: 's-unmount',
+        childSession: makeSession({
+          id: 's-child-late',
+          parentSessionId: 's-unmount',
+        }),
+        summary: 'Late',
+      });
+      await Promise.resolve();
+    });
+    expect(dashboardStore.getState().sessions['s-child-late']).toBeUndefined();
+
+    // Second mount: late reject after unmount must not throw.
+    const secondRender = render(<HandoffModal onHandoff={onHandoff} />);
+    await user.click(screen.getByRole('button', { name: 'Confirm Handoff' }));
+    secondRender.unmount();
+    expect(capturedSignals[1]?.aborted).toBe(true);
+
+    await act(async () => {
+      rejectSecond?.(new Error('Aborted'));
+      await Promise.resolve();
+    });
+  });
+
+  it('formats 501 unavailable, generic Error, and non-Error handoff failures', async () => {
+    const user = userEvent.setup();
+    const parent = makeSession({ id: 's-fmt' });
+    const onHandoff = vi
+      .fn<SessionHandoffSender>()
+      .mockRejectedValueOnce(new DaemonApiError('Not implemented', 501))
+      .mockRejectedValueOnce(new Error('Process crashed'))
+      .mockRejectedValueOnce('string error');
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [parent], approvals: [] },
+      });
+      dashboardStore.getState().openHandoff('s-fmt');
+    });
+
+    render(<HandoffModal onHandoff={onHandoff} />);
+
+    await user.click(screen.getByRole('button', { name: 'Confirm Handoff' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Handoff endpoint is not available yet on the daemon.',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Confirm Handoff' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Process crashed',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Confirm Handoff' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Failed to hand off session.',
+    );
   });
 
   it('classifies 404 SESSION_NOT_FOUND, 404 NOT_FOUND session error, and 501 route-unavailable consistently', async () => {

@@ -7,6 +7,7 @@ import {
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Profiler } from 'react';
 import { DaemonApiError } from '../../api/client.js';
 import { dashboardStore } from '../../store/dashboard-store.js';
 import { ReviewInboxView } from './ReviewInboxView.js';
@@ -389,6 +390,73 @@ describe('ReviewInboxView', () => {
             entry.message.includes('Check edge cases'),
         ),
     ).toBe(true);
+  });
+
+  it('avoids re-renders on unrelated clean/archived heartbeats and uses zinc tone', async () => {
+    const dirty1 = makeSession({
+      id: 's1',
+      title: 'Dirty 1',
+      dirtyFiles: ['src/app.ts'],
+    });
+    const cleanPeer = makeSession({
+      id: 'clean-peer',
+      title: 'Clean Peer',
+      dirtyFiles: [],
+    });
+    const archivedPeer = makeSession({
+      id: 'archived-peer',
+      title: 'Archived Peer',
+      status: 'archived',
+      dirtyFiles: ['src/old.ts'],
+    });
+
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: {
+        sessions: [dirty1, cleanPeer, archivedPeer],
+        approvals: [],
+      },
+    });
+
+    const diffFetcher = vi.fn((sessionId: string) =>
+      Promise.resolve(makeDiff(sessionId)),
+    );
+    const onRender = vi.fn();
+
+    render(
+      <Profiler id="review-inbox" onRender={onRender}>
+        <ReviewInboxView diffFetcher={diffFetcher} />
+      </Profiler>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId('diff-file-card').length).toBeGreaterThan(0);
+    });
+    expect(screen.getAllByTestId('diff-file-card')[0]).toHaveClass(
+      'border-zinc-800',
+    );
+
+    const rendersAfterLoad = onRender.mock.calls.length;
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'SESSION_UPSERT',
+        payload: {
+          ...cleanPeer,
+          currentAction: 'Thinking...',
+          updatedAt: 1_700_000_010_000,
+        },
+      });
+      dashboardStore.getState().applyWsEvent({
+        type: 'SESSION_UPSERT',
+        payload: {
+          ...archivedPeer,
+          updatedAt: 1_700_000_011_000,
+        },
+      });
+    });
+
+    expect(onRender.mock.calls.length).toBe(rendersAfterLoad);
   });
 
   it('auto-refreshes diff after Send Back to Agent without refetching unrelated sessions', async () => {

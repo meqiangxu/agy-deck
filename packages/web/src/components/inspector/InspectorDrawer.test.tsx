@@ -1116,6 +1116,73 @@ describe('InspectorDrawer', () => {
     });
   });
 
+  it('excludes self ID and duplicates from InspectorHeader conflict count', () => {
+    const session = makeSession({
+      id: 's-1',
+      conflictWithSessionIds: ['s-1', ' s-1 ', '', 's-2', 's-2'],
+    });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [session], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('s-1', 'activity');
+
+    render(<InspectorDrawer />);
+    expect(screen.getByTestId('inspector-conflict-badge')).toHaveTextContent(
+      '1 conflict',
+    );
+  });
+
+  it('guards QuickReplyTab against same-tick double submits and unmount while in-flight', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({ id: 's-1' });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [session], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('s-1', 'reply');
+
+    let resolveReply!: (value: {
+      ok: true;
+      sessionId: string;
+      repliedAt: number;
+    }) => void;
+    const onSendReply = vi.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveReply = resolve;
+        }),
+    );
+
+    const { unmount } = render(<InspectorDrawer onSendReply={onSendReply} />);
+
+    await user.type(
+      screen.getByLabelText('Send Instruction to Session'),
+      'Double submit test',
+    );
+    await user.keyboard(
+      '{Control>}{Enter}{/Control}{Control>}{Enter}{/Control}',
+    );
+    expect(onSendReply).toHaveBeenCalledTimes(1);
+
+    unmount();
+
+    await act(async () => {
+      resolveReply({ ok: true, sessionId: 's-1', repliedAt: 12_345 });
+      await Promise.resolve();
+    });
+
+    expect(
+      dashboardStore
+        .getState()
+        .activityBySessionId['s-1']?.some(
+          (entry) =>
+            entry.kind === 'reply' &&
+            entry.message.includes('Double submit test'),
+        ),
+    ).toBe(true);
+  });
+
   it('fetches initial diff on mount before GitProbeScheduler sync and skips auto-fetch for archived non-Git sessions', async () => {
     const user = userEvent.setup();
     const runningUnprobed = makeSession({

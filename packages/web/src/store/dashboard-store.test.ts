@@ -6,8 +6,10 @@ import {
   selectDashboardCounts,
   selectOrderedApprovals,
   selectOrderedSessions,
+  selectOtherSessionsDirtyFileKeys,
   selectPendingApprovalCount,
   selectPendingApprovals,
+  selectRecentDirectories,
   selectReviewSessionCount,
   selectReviewSessions,
   selectSessionCount,
@@ -597,6 +599,66 @@ describe('dashboard selectors', () => {
     expect(selectSessionCount(sessions)).toBe(3);
     expect(selectReviewSessionCount(sessions)).toBe(1);
     expect(selectPendingApprovalCount(approvals)).toBe(1);
+  });
+
+  it('selectRecentDirectories dedupes, sorts, trims, and caps at limit', () => {
+    const sessions: Record<string, SessionState> = {
+      s1: makeSession('s1', {
+        cwd: ' /workspace/b/wt-1 ',
+        repoRoot: '/workspace/b',
+      }),
+      s2: makeSession('s2', {
+        cwd: '/workspace/a',
+        repoRoot: '  ',
+      }),
+      s3: makeSession('s3', {
+        cwd: '/workspace/c',
+        repoRoot: '/workspace/b',
+      }),
+      s4: makeSession('s4', {
+        cwd: '/workspace/d',
+        repoRoot: '/workspace/e',
+      }),
+    };
+
+    expect(selectRecentDirectories(sessions)).toEqual([
+      '/workspace/a',
+      '/workspace/b',
+      '/workspace/b/wt-1',
+      '/workspace/c',
+      '/workspace/d',
+    ]);
+    expect(selectRecentDirectories(sessions, 2)).toEqual([
+      '/workspace/a',
+      '/workspace/b',
+    ]);
+    expect(selectRecentDirectories(sessions, 0)).toEqual([]);
+  });
+
+  it('selectOtherSessionsDirtyFileKeys excludes self and archived peers', () => {
+    const sessions: Record<string, SessionState> = {
+      s1: makeSession('s1', {
+        cwd: '/repos/app',
+        repoRoot: '/repos/app',
+        dirtyFiles: ['src/self.ts'],
+      }),
+      s2: makeSession('s2', {
+        cwd: '/repos/app/wt-2',
+        repoRoot: '/repos/app',
+        dirtyFiles: ['src/shared.ts', '   ', 'src/z.ts'],
+      }),
+      s3: makeSession('s3', {
+        status: 'archived',
+        cwd: '/repos/app',
+        repoRoot: '/repos/app',
+        dirtyFiles: ['src/archived.ts'],
+      }),
+    };
+
+    expect(selectOtherSessionsDirtyFileKeys(sessions, 's1')).toEqual([
+      '/repos/app/src/shared.ts',
+      '/repos/app/src/z.ts',
+    ]);
   });
 
   it('tracks replyRevisionBySessionId per session and prunes/resets it', () => {
