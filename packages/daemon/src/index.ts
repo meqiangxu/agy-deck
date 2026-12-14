@@ -94,6 +94,17 @@ export {
 } from './projects-cache.js';
 export { type DaemonServer, createDaemonServer } from './server.js';
 export {
+  type CreateSessionLauncherOptions,
+  type LaunchSessionParams,
+  type LaunchSessionResult,
+  type SessionLaunchErrorCode,
+  type SessionLauncher,
+  SessionLaunchError,
+  createSessionLauncher,
+  deriveSessionTitle,
+  validateSessionCwd,
+} from './session-launcher.js';
+export {
   type CreateHandoffChildSessionInput,
   type CreatePendingApprovalInput,
   type CreatePendingApprovalResult,

@@ -42,7 +42,6 @@ export function MissionControlView() {
   const decideApproval = useDashboardStore((state) => state.decideApproval);
   const archiveSession = useDashboardStore((state) => state.archiveSession);
   const openHandoff = useDashboardStore((state) => state.openHandoff);
-  const closeHandoff = useDashboardStore((state) => state.closeHandoff);
 
   const sessions = useMemo(
     () => Object.values(sessionsRecord),
@@ -102,21 +101,13 @@ export function MissionControlView() {
     [archiveSession],
   );
 
-  const handoffTitle = (() => {
-    if (handoffSessionId === null) {
-      return '';
-    }
-    const raw = sessionsById.get(handoffSessionId)?.title.trim();
-    return raw && raw.length > 0 ? raw : handoffSessionId;
-  })();
-
   return (
     <div className="space-y-6">
       <AttentionQueue
         approvals={pendingApprovals}
         errorSessions={errorSessions}
         sessionsById={sessionsById}
-        isModalOpen={isNewSessionModalOpen}
+        isModalOpen={isNewSessionModalOpen || handoffSessionId !== null}
         submittingApprovalIds={submittingApprovalIds}
         approvalErrors={approvalErrors}
         archivingSessionIds={archivingSessionIds}
@@ -126,25 +117,6 @@ export function MissionControlView() {
         onSelectSession={handleSelectSession}
         onArchiveSession={handleArchiveSession}
       />
-
-      {handoffSessionId !== null ? (
-        <div
-          role="status"
-          className="flex items-center justify-between gap-3 rounded-lg border border-sky-500/40 bg-sky-950/40 px-4 py-2.5 text-xs text-sky-200"
-        >
-          <span>
-            Handoff requested for session{' '}
-            <strong className="font-semibold">{handoffTitle}</strong>.
-          </span>
-          <button
-            type="button"
-            onClick={closeHandoff}
-            className="rounded border border-sky-500/40 px-2 py-0.5 text-xs hover:bg-sky-900/50"
-          >
-            Dismiss
-          </button>
-        </div>
-      ) : null}
 
       <SessionBoard
         sessions={sessions}

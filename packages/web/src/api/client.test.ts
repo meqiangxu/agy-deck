@@ -3,9 +3,11 @@ import {
   DaemonApiError,
   archiveSession,
   createDaemonApiClient,
+  createSession,
   decideApproval,
   fetchSessionDiff,
   fetchSessions,
+  postSessionHandoff,
   postSessionReply,
   seedMockData,
 } from './client.js';
@@ -552,5 +554,97 @@ describe('standalone session action helpers', () => {
       'http://127.0.0.1:4099/api/sessions/s-1/diff',
       expect.objectContaining({ method: 'GET' }),
     );
+  });
+
+  it('posts session handoff and creates sessions with validation and error propagation', async () => {
+    const childSession = {
+      id: 'sess-child-1',
+      title: 'Child Session',
+      cwd: '/workspace/repo',
+      isWorktree: false,
+      status: 'running' as const,
+      currentAction: 'Starting...',
+      contextUsagePct: 5,
+      dirtyFiles: [],
+      conflictWithSessionIds: [],
+      parentSessionId: 'sess-parent-1',
+      updatedAt: 1_700_000_000_100,
+    };
+
+    const fetchMock = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          parentSessionId: 'sess-parent-1',
+          childSession,
+          summary: 'Summary of prior work',
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ ok: true, session: childSession }, 201),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { error: 'agy binary not found', code: 'LAUNCH_FAILED' },
+          503,
+        ),
+      );
+
+    const handoffResult = await postSessionHandoff(
+      '  sess-parent-1  ',
+      { targetCwd: '/workspace/repo', prompt: 'Continue tests' },
+      { baseUrl: 'http://127.0.0.1:4099', fetch: fetchMock },
+    );
+    expect(handoffResult.parentSessionId).toBe('sess-parent-1');
+    expect(handoffResult.childSession.id).toBe('sess-child-1');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'http://127.0.0.1:4099/api/sessions/sess-parent-1/handoff',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          targetCwd: '/workspace/repo',
+          prompt: 'Continue tests',
+        }),
+      }),
+    );
+
+    const createdResult = await createSession(
+      { cwd: '/workspace/repo', prompt: 'Fix bug #13', title: 'Fix #13' },
+      { baseUrl: 'http://127.0.0.1:4099', fetch: fetchMock },
+    );
+    expect(createdResult.session.id).toBe('sess-child-1');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'http://127.0.0.1:4099/api/sessions',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          cwd: '/workspace/repo',
+          prompt: 'Fix bug #13',
+          title: 'Fix #13',
+        }),
+      }),
+    );
+
+    await expect(
+      postSessionHandoff('   ', {}, { fetch: fetchMock }),
+    ).rejects.toThrow();
+    await expect(
+      createSession({ cwd: '   ', prompt: 'hello' }, { fetch: fetchMock }),
+    ).rejects.toThrow();
+
+    await expect(
+      createSession(
+        { cwd: '/workspace/repo', prompt: 'hello' },
+        { baseUrl: 'http://127.0.0.1:4099', fetch: fetchMock },
+      ),
+    ).rejects.toMatchObject({
+      name: 'DaemonApiError',
+      status: 503,
+      code: 'LAUNCH_FAILED',
+      message: 'agy binary not found',
+    });
   });
 });

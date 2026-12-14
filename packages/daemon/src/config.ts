@@ -10,6 +10,7 @@ import {
   getDaemonBaseUrl,
 } from '@agy-deck/shared';
 import { type CommandRunner } from './command-runner.js';
+import { type SessionLauncher } from './session-launcher.js';
 
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 1_000;
 export const DEFAULT_GIT_PROBE_TIMEOUT_MS = 3_000;
@@ -90,6 +91,7 @@ export interface DaemonServerOptions {
   approvalTimeoutMs?: number;
   commandRunner?: CommandRunner;
   now?: () => number;
+  launchSession?: SessionLauncher;
 }
 
 /** Returns the default runtime host, port, and base URL for the daemon. */

@@ -1,5 +1,6 @@
 import { type SessionState } from '@agy-deck/shared';
 import { AlertTriangle, FolderGit2, GitBranch, GitFork, X } from 'lucide-react';
+import { getContextUsageLevel } from '../../features/mission-control/mission-control-utils.js';
 import { StatusBadge } from '../common/StatusBadge.js';
 
 /** Props for the Inspector Drawer header. */
@@ -7,6 +8,7 @@ export interface InspectorHeaderProps {
   readonly session: SessionState;
   readonly parentSession?: SessionState;
   readonly onSelectSession: (sessionId: string) => void;
+  readonly onHandoff?: (sessionId: string) => void;
   readonly onClose: () => void;
 }
 
@@ -18,6 +20,7 @@ export function InspectorHeader({
   session,
   parentSession,
   onSelectSession,
+  onHandoff,
   onClose,
 }: InspectorHeaderProps) {
   const displayTitle =
@@ -28,6 +31,8 @@ export function InspectorHeader({
     parentId !== undefined &&
     parentId !== session.id &&
     parentSession !== undefined;
+  const isCriticalContext =
+    getContextUsageLevel(session.contextUsagePct) === 'critical';
 
   return (
     <header className="border-b border-slate-800 bg-slate-900/90 px-5 py-4">
@@ -102,14 +107,33 @@ export function InspectorHeader({
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Close inspector"
-          className="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
-        >
-          <X className="h-4 w-4" aria-hidden="true" />
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {onHandoff !== undefined && (
+            <button
+              type="button"
+              onClick={() => {
+                onHandoff(session.id);
+              }}
+              data-highlighted={isCriticalContext ? 'true' : 'false'}
+              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                isCriticalContext
+                  ? 'border-rose-500/60 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
+                  : 'border-slate-700 bg-slate-800 text-slate-200 hover:bg-slate-700'
+              }`}
+            >
+              <GitFork className="h-3.5 w-3.5" aria-hidden="true" />
+              Handoff
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close inspector"
+            className="rounded-md p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </header>
   );

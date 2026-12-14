@@ -2,24 +2,33 @@ import {
   API_ROUTES,
   type ApprovalDecideRequest,
   type ApprovalDecideResponse,
+  type CreateSessionRequest,
+  type CreateSessionResponse,
   type DebugMockResponse,
   type GetSessionsResponse,
   type SessionArchiveResponse,
   type SessionDiffResponse,
+  type SessionHandoffRequest,
+  type SessionHandoffResponse,
   type SessionReplyRequest,
   type SessionReplyResponse,
   apiErrorResponseSchema,
   approvalDecideRequestSchema,
   approvalDecideResponseSchema,
   approvalIdSchema,
+  createSessionRequestSchema,
+  createSessionResponseSchema,
   debugMockResponseSchema,
   getApprovalDecidePath,
   getSessionArchivePath,
   getSessionDiffPath,
+  getSessionHandoffPath,
   getSessionReplyPath,
   getSessionsResponseSchema,
   sessionArchiveResponseSchema,
   sessionDiffResponseSchema,
+  sessionHandoffRequestSchema,
+  sessionHandoffResponseSchema,
   sessionIdSchema,
   sessionReplyRequestSchema,
   sessionReplyResponseSchema,
@@ -89,6 +98,15 @@ export interface DaemonApiClient {
     input: SessionReplyRequest,
     signal?: AbortSignal,
   ): Promise<SessionReplyResponse>;
+  handoffSession(
+    sessionId: string,
+    input?: SessionHandoffRequest,
+    signal?: AbortSignal,
+  ): Promise<SessionHandoffResponse>;
+  createSession(
+    input: CreateSessionRequest,
+    signal?: AbortSignal,
+  ): Promise<CreateSessionResponse>;
   seedMockData(signal?: AbortSignal): Promise<DebugMockResponse>;
 }
 
@@ -238,6 +256,50 @@ export function createDaemonApiClient(
       );
     },
 
+    async handoffSession(
+      sessionId: string,
+      input: SessionHandoffRequest = {},
+      signal?: AbortSignal,
+    ): Promise<SessionHandoffResponse> {
+      const validId = sessionIdSchema.parse(sessionId);
+      const validInput = sessionHandoffRequestSchema.parse(input);
+      return requestJson(
+        fetchFn,
+        buildUrl(getSessionHandoffPath(validId)),
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify(validInput),
+          signal,
+        },
+        sessionHandoffResponseSchema,
+      );
+    },
+
+    async createSession(
+      input: CreateSessionRequest,
+      signal?: AbortSignal,
+    ): Promise<CreateSessionResponse> {
+      const validInput = createSessionRequestSchema.parse(input);
+      return requestJson(
+        fetchFn,
+        buildUrl(API_ROUTES.sessions),
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify(validInput),
+          signal,
+        },
+        createSessionResponseSchema,
+      );
+    },
+
     seedMockData(signal?: AbortSignal): Promise<DebugMockResponse> {
       return requestJson(
         fetchFn,
@@ -303,4 +365,29 @@ export function postSessionReply(
     baseUrl: options.baseUrl,
     fetch: options.fetch,
   }).postSessionReply(sessionId, request, options.signal);
+}
+
+/**
+ * Generates a handoff summary and spawns a new child session via the daemon.
+ */
+export function postSessionHandoff(
+  sessionId: string,
+  request: SessionHandoffRequest = {},
+  options: SessionActionRequestOptions = {},
+): Promise<SessionHandoffResponse> {
+  return createDaemonApiClient({
+    baseUrl: options.baseUrl,
+    fetch: options.fetch,
+  }).handoffSession(sessionId, request, options.signal);
+}
+
+/** Launches a new Antigravity CLI session via the daemon. */
+export function createSession(
+  request: CreateSessionRequest,
+  options: SessionActionRequestOptions = {},
+): Promise<CreateSessionResponse> {
+  return createDaemonApiClient({
+    baseUrl: options.baseUrl,
+    fetch: options.fetch,
+  }).createSession(request, options.signal);
 }

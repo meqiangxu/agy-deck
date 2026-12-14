@@ -260,27 +260,30 @@ describe('MissionControlView integration', () => {
     expect(screen.queryByTestId('session-card-s1')).not.toBeInTheDocument();
   });
 
-  it('opens and dismisses the handoff banner with blank title fallback', async () => {
+  it('opens handoffSessionId on Handoff click and suppresses AttentionQueue Enter shortcut', async () => {
     const user = userEvent.setup();
     const s1 = makeSession({ id: 's-handoff', title: '   ' });
+    const approval = makeApproval({ sessionId: 's-handoff' });
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
 
     act(() => {
       dashboardStore.getState().applyWsEvent({
         type: 'INIT_STATE',
-        payload: { sessions: [s1], approvals: [] },
+        payload: { sessions: [s1], approvals: [approval] },
       });
     });
 
     render(<MissionControlView />);
 
     await user.click(screen.getByRole('button', { name: 'Handoff' }));
-    const banner = screen.getByRole('status');
-    expect(banner).toHaveTextContent(
-      'Handoff requested for session s-handoff.',
-    );
+    expect(dashboardStore.getState().handoffSessionId).toBe('s-handoff');
 
-    await user.click(within(banner).getByRole('button', { name: 'Dismiss' }));
-    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    await user.keyboard('{Enter}');
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    act(() => {
+      dashboardStore.getState().closeHandoff();
+    });
     expect(dashboardStore.getState().handoffSessionId).toBeNull();
   });
 

@@ -112,6 +112,7 @@ export function createDaemonServer(
     });
 
     const app = createApp(store, activeApprovalQueue, {
+      launchSession: options.launchSession,
       gitDiffExecutor,
       agyExecutor,
       commandRunner: options.commandRunner,

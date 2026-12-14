@@ -1,3 +1,4 @@
+import { HandoffModal } from './components/HandoffModal.js';
 import { MainWorkspace } from './components/MainWorkspace.js';
 import { NewSessionModal } from './components/NewSessionModal.js';
 import { SidebarNav } from './components/SidebarNav.js';
@@ -31,6 +32,7 @@ export function App({
         <MainWorkspace />
       </div>
       <InspectorDrawer />
+      <HandoffModal />
       <NewSessionModal />
     </div>
   );

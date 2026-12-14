@@ -83,6 +83,8 @@ function InspectorDrawerContent({
   const isNewSessionModalOpen = useDashboardStore(
     (s) => s.isNewSessionModalOpen,
   );
+  const handoffSessionId = useDashboardStore((s) => s.handoffSessionId);
+  const openHandoff = useDashboardStore((s) => s.openHandoff);
   const selectSession = useDashboardStore((s) => s.selectSession);
   const setInspectorTab = useDashboardStore((s) => s.setInspectorTab);
   const closeInspector = useDashboardStore((s) => s.closeInspector);
@@ -93,7 +95,7 @@ function InspectorDrawerContent({
   >({});
 
   useEffect(() => {
-    if (isNewSessionModalOpen) {
+    if (isNewSessionModalOpen || handoffSessionId !== null) {
       return;
     }
 
@@ -112,7 +114,7 @@ function InspectorDrawerContent({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [isNewSessionModalOpen, closeInspector]);
+  }, [isNewSessionModalOpen, handoffSessionId, closeInspector]);
 
   const handleTabKeyDown = (
     event: KeyboardEvent<HTMLButtonElement>,
@@ -185,6 +187,7 @@ function InspectorDrawerContent({
             onSelectSession={(parentId) => {
               selectSession(parentId);
             }}
+            onHandoff={openHandoff}
             onClose={closeInspector}
           />
 

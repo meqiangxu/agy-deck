@@ -5,6 +5,7 @@ import {
   type ApiErrorResponse,
   type ApprovalDecideResponse,
   type ApprovalWaitResponse,
+  type CreateSessionResponse,
   type DebugMockResponse,
   type GetSessionsResponse,
   type IngestStatusResponse,
@@ -15,6 +16,7 @@ import {
   approvalDecideRequestSchema,
   approvalIdSchema,
   approvalWaitRequestSchema,
+  createSessionRequestSchema,
   ingestStatusRequestSchema,
   sessionHandoffRequestSchema,
   sessionIdSchema,
@@ -29,10 +31,16 @@ import {
 import { type CommandRunner } from './command-runner.js';
 import { isLoopbackOrigin } from './config.js';
 import { GitDiffError, GitDiffExecutor } from './git-diff.js';
+import {
+  SessionLaunchError,
+  type SessionLauncher,
+  createSessionLauncher,
+} from './session-launcher.js';
 import { type DaemonStore } from './store.js';
 
 /** Optional dependencies and lifecycle hooks for `createApp`. */
 export interface CreateAppOptions {
+  launchSession?: SessionLauncher;
   gitDiffExecutor?: GitDiffExecutor;
   agyExecutor?: AgyExecutor;
   commandRunner?: CommandRunner;
@@ -110,6 +118,7 @@ export function createApp(
   options: CreateAppOptions = {},
 ): Hono {
   const app = new Hono();
+  const launchSession = options.launchSession ?? createSessionLauncher();
   const gitDiffExecutor =
     options.gitDiffExecutor ??
     new GitDiffExecutor({ commandRunner: options.commandRunner });
@@ -294,6 +303,59 @@ export function createApp(
   app.get(API_ROUTES.sessions, (c) =>
     c.json<GetSessionsResponse>(store.getSnapshot(), 200),
   );
+
+  app.post(API_ROUTES.sessions, async (c) => {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json<ApiErrorResponse>(
+        {
+          error: 'Invalid JSON request body',
+          code: 'INVALID_JSON',
+        },
+        400,
+      );
+    }
+
+    const parsed = createSessionRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json<ApiErrorResponse>(
+        {
+          error: 'Invalid create session payload',
+          code: 'VALIDATION_ERROR',
+          details: parsed.error.flatten(),
+        },
+        400,
+      );
+    }
+
+    let launched: Awaited<ReturnType<SessionLauncher>>;
+    try {
+      launched = await launchSession(parsed.data);
+    } catch (error) {
+      if (error instanceof SessionLaunchError) {
+        return c.json<ApiErrorResponse>(
+          {
+            error: error.message,
+            code: error.code,
+          },
+          error.statusCode,
+        );
+      }
+      throw error;
+    }
+
+    const session = store.ingestStatus({
+      id: launched.sessionId,
+      cwd: launched.cwd,
+      title: launched.title,
+      status: 'running',
+      currentAction: 'Starting session...',
+    });
+
+    return c.json<CreateSessionResponse>({ ok: true, session }, 201);
+  });
 
   app.get(API_ROUTES.sessionDiff, async (c) => {
     const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
