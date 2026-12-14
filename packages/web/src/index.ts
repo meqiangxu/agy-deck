@@ -4,10 +4,13 @@ export {
   archiveSession,
   createDaemonApiClient,
   decideApproval,
+  fetchSessionDiff,
   fetchSessions,
+  postSessionReply,
   seedMockData,
   type DaemonApiClient,
   type DaemonApiClientOptions,
+  type SessionActionRequestOptions,
 } from './api/client.js';
 export {
   StatusBadge,
@@ -114,12 +117,6 @@ export {
   formatToolInputSummary,
   safeFormatToolInputJson,
 } from './lib/tool-input.js';
-export {
-  type SessionActionRequestOptions,
-  SessionEndpointError,
-  fetchSessionDiff,
-  postSessionReply,
-} from './lib/session-actions-api.js';
 export {
   createDashboardStore,
   dashboardStore,

@@ -15,10 +15,14 @@ export const DEFAULT_MAX_ACTIVITY_PER_SESSION = 200;
 /** Default maximum activity_log rows retained globally across all sessions. */
 export const DEFAULT_MAX_ACTIVITY_TOTAL = 5_000;
 
+/** Default maximum resolved approval rows retained in SQLite. */
+export const DEFAULT_MAX_RESOLVED_APPROVALS = 500;
+
 /** Options for configuring DaemonDatabase retention limits. */
 export interface DaemonDatabaseOptions {
   maxActivityPerSession?: number;
   maxActivityTotal?: number;
+  maxResolvedApprovals?: number;
 }
 
 /** Persisted activity audit entry stored in SQLite. */
@@ -56,6 +60,18 @@ interface ApprovalRow {
   status: string;
   reason: string | null;
   created_at: number;
+}
+
+interface MappedApprovalRow {
+  readonly rawId: string;
+  readonly rawSessionId: string;
+  readonly approval: ApprovalRequest;
+}
+
+interface CollectedApprovals {
+  readonly approvals: ApprovalRequest[];
+  readonly rawIdsToDelete: string[];
+  readonly winnersToUpsert: ApprovalRequest[];
 }
 
 interface ActivityRow {
@@ -103,6 +119,10 @@ CREATE INDEX IF NOT EXISTS idx_approvals_session_id
 
 CREATE INDEX IF NOT EXISTS idx_approvals_status
   ON approvals (status);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_resolved_created_id
+  ON approvals (created_at DESC, id ASC)
+  WHERE status != 'pending';
 
 CREATE TABLE IF NOT EXISTS activity_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -215,15 +235,94 @@ function mapApprovalRow(row: ApprovalRow): ApprovalRequest | undefined {
   return parsed.data;
 }
 
+function shouldPreferApprovalCandidate(
+  candidate: MappedApprovalRow,
+  current: MappedApprovalRow,
+): boolean {
+  const candidateResolved = candidate.approval.status !== 'pending';
+  const currentResolved = current.approval.status !== 'pending';
+  if (candidateResolved !== currentResolved) {
+    return candidateResolved;
+  }
+
+  if (candidate.approval.createdAt !== current.approval.createdAt) {
+    return candidate.approval.createdAt > current.approval.createdAt;
+  }
+
+  const candidateCanonicalId = candidate.rawId === candidate.approval.id;
+  const currentCanonicalId = current.rawId === current.approval.id;
+  if (candidateCanonicalId !== currentCanonicalId) {
+    return candidateCanonicalId;
+  }
+
+  const candidateCanonicalSessionId =
+    candidate.rawSessionId === candidate.approval.sessionId;
+  const currentCanonicalSessionId =
+    current.rawSessionId === current.approval.sessionId;
+  if (candidateCanonicalSessionId !== currentCanonicalSessionId) {
+    return candidateCanonicalSessionId;
+  }
+
+  return false;
+}
+
+function collectCanonicalApprovals(rows: ApprovalRow[]): CollectedApprovals {
+  const winnersById = new Map<string, MappedApprovalRow>();
+  const rawIdsToDelete: string[] = [];
+
+  for (const row of rows) {
+    const approval = mapApprovalRow(row);
+    if (!approval) {
+      continue;
+    }
+
+    const mapped: MappedApprovalRow = {
+      rawId: row.id,
+      rawSessionId: row.session_id,
+      approval,
+    };
+
+    if (row.id !== approval.id) {
+      rawIdsToDelete.push(row.id);
+    }
+
+    const existing = winnersById.get(approval.id);
+    if (!existing || shouldPreferApprovalCandidate(mapped, existing)) {
+      winnersById.set(approval.id, mapped);
+    }
+  }
+
+  const approvals: ApprovalRequest[] = [];
+  const winnersToUpsert: ApprovalRequest[] = [];
+  for (const winner of winnersById.values()) {
+    approvals.push(winner.approval);
+    if (
+      winner.rawId !== winner.approval.id ||
+      winner.rawSessionId !== winner.approval.sessionId
+    ) {
+      winnersToUpsert.push(winner.approval);
+    }
+  }
+
+  approvals.sort(
+    (a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id),
+  );
+
+  return { approvals, rawIdsToDelete, winnersToUpsert };
+}
+
 /** SQLite persistence layer for sessions, approvals, and activity logs. */
 export class DaemonDatabase {
   private readonly db: Database.Database;
   private readonly maxActivityPerSession: number;
   private readonly maxActivityTotal: number;
+  private readonly maxResolvedApprovals: number;
   private readonly upsertSessionStmt: Database.Statement;
   private readonly getSessionStmt: Database.Statement;
   private readonly listSessionsStmt: Database.Statement;
   private readonly upsertApprovalStmt: Database.Statement;
+  private readonly deleteApprovalByRawIdStmt: Database.Statement;
+  private readonly pruneResolvedApprovalsStmt: Database.Statement;
   private readonly listApprovalsStmt: Database.Statement;
   private readonly insertActivityStmt: Database.Statement;
   private readonly pruneSessionActivityStmt: Database.Statement;
@@ -238,6 +337,10 @@ export class DaemonDatabase {
     this.maxActivityTotal = validatePositiveInt(
       options.maxActivityTotal ?? DEFAULT_MAX_ACTIVITY_TOTAL,
       'maxActivityTotal',
+    );
+    this.maxResolvedApprovals = validatePositiveInt(
+      options.maxResolvedApprovals ?? DEFAULT_MAX_RESOLVED_APPROVALS,
+      'maxResolvedApprovals',
     );
 
     if (dbPath !== ':memory:') {
@@ -337,9 +440,25 @@ export class DaemonDatabase {
         created_at = excluded.created_at
     `);
 
+      this.deleteApprovalByRawIdStmt = this.db.prepare(
+        'DELETE FROM approvals WHERE id = ?',
+      );
+
       this.listApprovalsStmt = this.db.prepare(
         'SELECT * FROM approvals ORDER BY created_at DESC, id ASC',
       );
+
+      this.pruneResolvedApprovalsStmt = this.db.prepare(`
+      DELETE FROM approvals
+      WHERE id IN (
+        SELECT id
+        FROM approvals
+        WHERE status != 'pending'
+        ORDER BY created_at DESC, id ASC
+        LIMIT -1 OFFSET @limit
+      )
+      RETURNING id
+    `);
 
       this.insertActivityStmt = this.db.prepare(`
       INSERT INTO activity_log (session_id, event_type, payload, created_at)
@@ -427,8 +546,7 @@ export class DaemonDatabase {
     return sessions;
   }
 
-  /** Inserts or updates an approval record in SQLite. */
-  upsertApproval(approval: ApprovalRequest): void {
+  private writeApprovalRow(approval: ApprovalRequest): ApprovalRequest {
     const normalized = approvalRequestSchema.parse(approval);
     this.upsertApprovalStmt.run({
       id: normalized.id,
@@ -440,19 +558,59 @@ export class DaemonDatabase {
       reason: normalized.reason ?? null,
       created_at: normalized.createdAt,
     });
+    return normalized;
+  }
+
+  /**
+   * Inserts or updates an approval record in SQLite and prunes resolved
+   * approvals beyond the configured retention cap, returning any deleted IDs.
+   */
+  upsertApproval(approval: ApprovalRequest): string[] {
+    const normalized = this.writeApprovalRow(approval);
+    return normalized.status === 'pending' ? [] : this.pruneResolvedApprovals();
+  }
+
+  /**
+   * Deletes resolved approvals beyond the configured retention cap (newest
+   * first) while preserving all pending approvals, returning deleted IDs.
+   */
+  pruneResolvedApprovals(): string[] {
+    const rows = this.pruneResolvedApprovalsStmt.all({
+      limit: this.maxResolvedApprovals,
+    }) as Array<{ id: string }>;
+    return rows.map((row) => row.id.trim());
   }
 
   /** Lists all valid persisted approval requests sorted newest first. */
   listApprovals(): ApprovalRequest[] {
     const rows = this.listApprovalsStmt.all() as ApprovalRow[];
-    const approvals: ApprovalRequest[] = [];
-    for (const row of rows) {
-      const approval = mapApprovalRow(row);
-      if (approval) {
-        approvals.push(approval);
-      }
+    return collectCanonicalApprovals(rows).approvals;
+  }
+
+  /**
+   * Deduplicates and normalizes legacy untrimmed approval rows in SQLite,
+   * returning the canonical sorted list.
+   */
+  normalizeLegacyApprovals(): ApprovalRequest[] {
+    const rows = this.listApprovalsStmt.all() as ApprovalRow[];
+    const collected = collectCanonicalApprovals(rows);
+    if (
+      collected.rawIdsToDelete.length === 0 &&
+      collected.winnersToUpsert.length === 0
+    ) {
+      return collected.approvals;
     }
-    return approvals;
+
+    this.runInTransaction(() => {
+      for (const rawId of collected.rawIdsToDelete) {
+        this.deleteApprovalByRawIdStmt.run(rawId);
+      }
+      for (const winner of collected.winnersToUpsert) {
+        this.writeApprovalRow(winner);
+      }
+    });
+
+    return collected.approvals;
   }
 
   /** Appends an audit entry to the activity_log table. */

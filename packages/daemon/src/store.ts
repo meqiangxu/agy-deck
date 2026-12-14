@@ -111,9 +111,10 @@ export class DaemonStore {
   private readonly onSessionArchive?: (session: SessionState) => void;
   private readonly sessions = new Map<string, SessionState>();
   private readonly approvals = new Map<string, ApprovalRequest>();
+  private readonly pendingApprovalsBySession = new Map<string, Set<string>>();
   private readonly lastHeartbeatAt = new Map<string, number>();
   private readonly lastClientUpdatedAt = new Map<string, number>();
-  private readonly probedRepoRootCwds = new Map<string, string>();
+  private readonly probedGitCwds = new Map<string, string>();
   private projects = new Map<string, CachedProjectInfo>();
 
   constructor(options: DaemonStoreOptions) {
@@ -132,9 +133,10 @@ export class DaemonStore {
     this.projects = loadProjectsCache(projectsCachePath);
     this.sessions.clear();
     this.approvals.clear();
+    this.pendingApprovalsBySession.clear();
     this.lastHeartbeatAt.clear();
     this.lastClientUpdatedAt.clear();
-    this.probedRepoRootCwds.clear();
+    this.probedGitCwds.clear();
 
     const hydratedAt = this.now();
     const persistedSessions = this.db.listSessions();
@@ -182,6 +184,12 @@ export class DaemonStore {
       }
 
       this.sessions.set(enriched.id, enriched);
+      if (
+        enriched.status !== 'archived' &&
+        (session.isWorktree || session.repoRoot !== undefined)
+      ) {
+        this.probedGitCwds.set(enriched.id, path.resolve(enriched.cwd));
+      }
       if (enriched.status === 'running') {
         this.lastHeartbeatAt.set(
           enriched.id,
@@ -201,9 +209,18 @@ export class DaemonStore {
       });
     }
 
-    for (const approval of this.db.listApprovals()) {
-      if (!this.approvals.has(approval.id)) {
-        this.approvals.set(approval.id, approval);
+    const normalizedApprovals = this.db.normalizeLegacyApprovals();
+    const prunedApprovalIds = new Set(this.db.pruneResolvedApprovals());
+    for (const approval of normalizedApprovals) {
+      if (approval.status !== 'pending' && prunedApprovalIds.has(approval.id)) {
+        continue;
+      }
+      const existing = this.approvals.get(approval.id);
+      if (
+        existing === undefined ||
+        (existing.status === 'pending' && approval.status !== 'pending')
+      ) {
+        this.setApproval(approval);
       }
     }
   }
@@ -235,6 +252,46 @@ export class DaemonStore {
       return undefined;
     }
     return this.approvals.get(parsedId.data);
+  }
+
+  /** Returns true if the session currently has any pending approvals. */
+  hasPendingApproval(sessionId: string): boolean {
+    const parsedId = sessionIdSchema.safeParse(sessionId);
+    if (!parsedId.success) {
+      return false;
+    }
+    return (this.pendingApprovalsBySession.get(parsedId.data)?.size ?? 0) > 0;
+  }
+
+  /**
+   * Returns pending approvals sorted newest first, optionally filtered to a
+   * single session ID.
+   */
+  getPendingApprovals(sessionId?: string): ApprovalRequest[] {
+    let idSets: Iterable<Set<string>>;
+    if (sessionId !== undefined) {
+      const parsedId = sessionIdSchema.safeParse(sessionId);
+      if (!parsedId.success) {
+        return [];
+      }
+      const ids = this.pendingApprovalsBySession.get(parsedId.data);
+      idSets = ids ? [ids] : [];
+    } else {
+      idSets = this.pendingApprovalsBySession.values();
+    }
+
+    const pending: ApprovalRequest[] = [];
+    for (const ids of idSets) {
+      for (const approvalId of ids) {
+        const approval = this.approvals.get(approvalId);
+        if (approval?.status === 'pending') {
+          pending.push(approval);
+        }
+      }
+    }
+    return pending.sort(
+      (a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id),
+    );
   }
 
   /** Returns all project entries loaded from projects.json. */
@@ -316,12 +373,11 @@ export class DaemonStore {
       updatedAt,
     };
 
-    const hasProbedRepoRoot =
+    const hasProbedGitState =
       existing !== undefined &&
       !cwdChanged &&
-      existing.repoRoot !== undefined &&
-      this.probedRepoRootCwds.get(normalized.id) === resolvedCwd;
-    const repoRoot = hasProbedRepoRoot
+      this.probedGitCwds.get(normalized.id) === resolvedCwd;
+    const repoRoot = hasProbedGitState
       ? existing.repoRoot
       : (normalized.repoRoot ??
         (!cwdChanged ? existing?.repoRoot : undefined) ??
@@ -333,7 +389,7 @@ export class DaemonStore {
     const branch =
       normalized.branch ??
       (!cwdChanged ? existing?.branch : undefined) ??
-      cachedProject?.branch;
+      (!hasProbedGitState ? cachedProject?.branch : undefined);
     if (branch !== undefined) {
       session.branch = branch;
     }
@@ -391,8 +447,8 @@ export class DaemonStore {
     }
 
     this.sessions.set(session.id, session);
-    if (cwdChanged) {
-      this.probedRepoRootCwds.delete(session.id);
+    if (cwdChanged || session.status === 'archived') {
+      this.probedGitCwds.delete(session.id);
     }
     if (clientUpdatedAt !== undefined) {
       // Bound ordering key by daemon receipt time so future-skewed timestamps
@@ -443,7 +499,7 @@ export class DaemonStore {
     }
 
     const candidates = new Map<string, SessionState>();
-    const probedRepoRootUpdates: Array<[string, string | undefined]> = [];
+    const probedGitCwdUpdates: Array<[string, string]> = [];
     for (const [id, session] of this.sessions.entries()) {
       if (session.status === 'archived') {
         candidates.set(id, session);
@@ -452,46 +508,52 @@ export class DaemonStore {
 
       const resolvedCwd = path.resolve(session.cwd);
       const probe = resultsByCwd.get(resolvedCwd);
-      if (!probe || probe.kind === 'error') {
+      if (!probe) {
         candidates.set(id, session);
         continue;
       }
 
-      if (probe.kind === 'git') {
-        probedRepoRootUpdates.push([
-          id,
-          probe.repoRoot !== undefined ? resolvedCwd : undefined,
-        ]);
-        const next: SessionState = {
-          ...session,
-          isWorktree: probe.isWorktree,
-          dirtyFiles: [...probe.dirtyFiles],
-          conflictWithSessionIds: [...session.conflictWithSessionIds],
-        };
-        if (probe.repoRoot !== undefined) {
-          next.repoRoot = probe.repoRoot;
-        } else {
-          delete next.repoRoot;
+      switch (probe.kind) {
+        case 'error': {
+          candidates.set(id, session);
+          break;
         }
-        if (probe.branch !== undefined) {
-          next.branch = probe.branch;
-        } else {
-          delete next.branch;
+        case 'git': {
+          probedGitCwdUpdates.push([id, resolvedCwd]);
+          const next: SessionState = {
+            ...session,
+            isWorktree: probe.isWorktree,
+            dirtyFiles: [...probe.dirtyFiles],
+            conflictWithSessionIds: [...session.conflictWithSessionIds],
+          };
+          if (probe.repoRoot !== undefined) {
+            next.repoRoot = probe.repoRoot;
+          } else {
+            delete next.repoRoot;
+          }
+          if (probe.branch !== undefined) {
+            next.branch = probe.branch;
+          } else {
+            delete next.branch;
+          }
+          candidates.set(id, next);
+          break;
         }
-        candidates.set(id, next);
-        continue;
+        case 'not_git':
+        case 'invalid_cwd': {
+          probedGitCwdUpdates.push([id, resolvedCwd]);
+          const notGit: SessionState = {
+            ...session,
+            isWorktree: false,
+            dirtyFiles: [],
+            conflictWithSessionIds: [...session.conflictWithSessionIds],
+          };
+          delete notGit.repoRoot;
+          delete notGit.branch;
+          candidates.set(id, notGit);
+          break;
+        }
       }
-
-      probedRepoRootUpdates.push([id, undefined]);
-      const notGit: SessionState = {
-        ...session,
-        isWorktree: false,
-        dirtyFiles: [],
-        conflictWithSessionIds: [...session.conflictWithSessionIds],
-      };
-      delete notGit.repoRoot;
-      delete notGit.branch;
-      candidates.set(id, notGit);
     }
 
     const conflictsById = computeSessionConflicts(candidates.values());
@@ -523,18 +585,14 @@ export class DaemonStore {
       });
     }
 
-    const applyProbedRepoRootUpdates = (): void => {
-      for (const [id, probedCwd] of probedRepoRootUpdates) {
-        if (probedCwd !== undefined) {
-          this.probedRepoRootCwds.set(id, probedCwd);
-        } else {
-          this.probedRepoRootCwds.delete(id);
-        }
+    const applyProbedGitCwdUpdates = (): void => {
+      for (const [id, probedCwd] of probedGitCwdUpdates) {
+        this.probedGitCwds.set(id, probedCwd);
       }
     };
 
     if (changedSessions.length === 0) {
-      applyProbedRepoRootUpdates();
+      applyProbedGitCwdUpdates();
       return [];
     }
 
@@ -544,7 +602,7 @@ export class DaemonStore {
       }
     });
 
-    applyProbedRepoRootUpdates();
+    applyProbedGitCwdUpdates();
     for (const session of changedSessions) {
       this.sessions.set(session.id, session);
       this.emit({ type: 'SESSION_UPSERT', payload: session });
@@ -611,6 +669,7 @@ export class DaemonStore {
     this.sessions.set(archived.id, archived);
     this.lastHeartbeatAt.delete(archived.id);
     this.lastClientUpdatedAt.delete(archived.id);
+    this.probedGitCwds.delete(archived.id);
     this.emit({ type: 'SESSION_UPSERT', payload: archived });
     for (const peer of updatedPeers) {
       this.sessions.set(peer.id, peer);
@@ -710,7 +769,7 @@ export class DaemonStore {
       this.sessions.set(peer.id, peer);
     }
     this.lastHeartbeatAt.delete(session.id);
-    this.approvals.set(approval.id, approval);
+    this.setApproval(approval);
 
     this.emit({ type: 'SESSION_UPSERT', payload: session });
     for (const peer of updatedPeers) {
@@ -766,12 +825,18 @@ export class DaemonStore {
     }
 
     let nextPending: ApprovalRequest | undefined;
-    for (const candidate of this.approvals.values()) {
-      if (
-        candidate.id !== existing.id &&
-        candidate.sessionId === existing.sessionId &&
-        candidate.status === 'pending'
-      ) {
+    const sessionPendingIds = this.pendingApprovalsBySession.get(
+      existing.sessionId,
+    );
+    if (sessionPendingIds) {
+      for (const candidateId of sessionPendingIds) {
+        if (candidateId === existing.id) {
+          continue;
+        }
+        const candidate = this.approvals.get(candidateId);
+        if (candidate?.status !== 'pending') {
+          continue;
+        }
         if (
           nextPending === undefined ||
           candidate.createdAt < nextPending.createdAt
@@ -814,8 +879,9 @@ export class DaemonStore {
       activityPayload.reason = resolvedApproval.reason;
     }
 
+    let prunedApprovalIds: string[] = [];
     this.db.runInTransaction(() => {
-      this.db.upsertApproval(resolvedApproval);
+      prunedApprovalIds = this.db.upsertApproval(resolvedApproval);
       if (updatedSession) {
         this.db.upsertSession(updatedSession);
       }
@@ -827,7 +893,13 @@ export class DaemonStore {
       );
     });
 
-    this.approvals.set(resolvedApproval.id, resolvedApproval);
+    this.setApproval(resolvedApproval);
+    for (const prunedId of prunedApprovalIds) {
+      const candidate = this.approvals.get(prunedId);
+      if (candidate && candidate.status !== 'pending') {
+        this.approvals.delete(prunedId);
+      }
+    }
     if (updatedSession) {
       this.sessions.set(updatedSession.id, updatedSession);
       if (updatedSession.status === 'running') {
@@ -980,7 +1052,7 @@ export class DaemonStore {
     for (const session of mockSessions) {
       this.sessions.set(session.id, session);
       this.lastClientUpdatedAt.delete(session.id);
-      this.probedRepoRootCwds.delete(session.id);
+      this.probedGitCwds.delete(session.id);
       if (session.status === 'running') {
         this.lastHeartbeatAt.set(session.id, timestamp);
       } else {
@@ -989,7 +1061,7 @@ export class DaemonStore {
       this.emit({ type: 'SESSION_UPSERT', payload: session });
     }
 
-    this.approvals.set(mockApproval.id, mockApproval);
+    this.setApproval(mockApproval);
     this.emit({ type: 'APPROVAL_CREATED', payload: mockApproval });
 
     return {
@@ -999,13 +1071,38 @@ export class DaemonStore {
     };
   }
 
-  private hasPendingApproval(sessionId: string): boolean {
-    for (const approval of this.approvals.values()) {
-      if (approval.sessionId === sessionId && approval.status === 'pending') {
-        return true;
-      }
+  private setApproval(approval: ApprovalRequest): void {
+    const previous = this.approvals.get(approval.id);
+    if (previous?.status === 'pending') {
+      this.removePendingApprovalIndex(previous.sessionId, previous.id);
     }
-    return false;
+    this.approvals.set(approval.id, approval);
+    if (approval.status === 'pending') {
+      this.addPendingApprovalIndex(approval.sessionId, approval.id);
+    }
+  }
+
+  private addPendingApprovalIndex(sessionId: string, approvalId: string): void {
+    let sessionIds = this.pendingApprovalsBySession.get(sessionId);
+    if (!sessionIds) {
+      sessionIds = new Set<string>();
+      this.pendingApprovalsBySession.set(sessionId, sessionIds);
+    }
+    sessionIds.add(approvalId);
+  }
+
+  private removePendingApprovalIndex(
+    sessionId: string,
+    approvalId: string,
+  ): void {
+    const sessionIds = this.pendingApprovalsBySession.get(sessionId);
+    if (!sessionIds) {
+      return;
+    }
+    sessionIds.delete(approvalId);
+    if (sessionIds.size === 0) {
+      this.pendingApprovalsBySession.delete(sessionId);
+    }
   }
 
   private recomputeConflictsForSession(

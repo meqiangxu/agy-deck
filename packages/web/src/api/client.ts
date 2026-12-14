@@ -5,6 +5,9 @@ import {
   type DebugMockResponse,
   type GetSessionsResponse,
   type SessionArchiveResponse,
+  type SessionDiffResponse,
+  type SessionReplyRequest,
+  type SessionReplyResponse,
   apiErrorResponseSchema,
   approvalDecideRequestSchema,
   approvalDecideResponseSchema,
@@ -12,9 +15,14 @@ import {
   debugMockResponseSchema,
   getApprovalDecidePath,
   getSessionArchivePath,
+  getSessionDiffPath,
+  getSessionReplyPath,
   getSessionsResponseSchema,
   sessionArchiveResponseSchema,
+  sessionDiffResponseSchema,
   sessionIdSchema,
+  sessionReplyRequestSchema,
+  sessionReplyResponseSchema,
 } from '@agy-deck/shared';
 import { resolveApiBaseUrl } from '../config/endpoints.js';
 
@@ -30,6 +38,7 @@ export class DaemonApiError extends Error {
   readonly status: number;
   readonly code: string | undefined;
   readonly details: unknown;
+  readonly isUnavailable: boolean;
 
   constructor(
     message: string,
@@ -42,7 +51,15 @@ export class DaemonApiError extends Error {
     this.status = status;
     this.code = code;
     this.details = details;
+    this.isUnavailable = status === 404 || status === 501;
   }
+}
+
+/** Options for standalone session action HTTP calls. */
+export interface SessionActionRequestOptions {
+  readonly baseUrl?: string;
+  readonly signal?: AbortSignal;
+  readonly fetch?: typeof globalThis.fetch;
 }
 
 /** Configuration options for creating a daemon HTTP API client. */
@@ -63,6 +80,15 @@ export interface DaemonApiClient {
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<SessionArchiveResponse>;
+  getSessionDiff(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<SessionDiffResponse>;
+  postSessionReply(
+    sessionId: string,
+    input: SessionReplyRequest,
+    signal?: AbortSignal,
+  ): Promise<SessionReplyResponse>;
   seedMockData(signal?: AbortSignal): Promise<DebugMockResponse>;
 }
 
@@ -172,6 +198,46 @@ export function createDaemonApiClient(
       );
     },
 
+    async getSessionDiff(
+      sessionId: string,
+      signal?: AbortSignal,
+    ): Promise<SessionDiffResponse> {
+      const validId = sessionIdSchema.parse(sessionId);
+      return requestJson(
+        fetchFn,
+        buildUrl(getSessionDiffPath(validId)),
+        {
+          method: 'GET',
+          headers: { accept: 'application/json' },
+          signal,
+        },
+        sessionDiffResponseSchema,
+      );
+    },
+
+    async postSessionReply(
+      sessionId: string,
+      input: SessionReplyRequest,
+      signal?: AbortSignal,
+    ): Promise<SessionReplyResponse> {
+      const validId = sessionIdSchema.parse(sessionId);
+      const validInput = sessionReplyRequestSchema.parse(input);
+      return requestJson(
+        fetchFn,
+        buildUrl(getSessionReplyPath(validId)),
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            accept: 'application/json',
+          },
+          body: JSON.stringify(validInput),
+          signal,
+        },
+        sessionReplyResponseSchema,
+      );
+    },
+
     seedMockData(signal?: AbortSignal): Promise<DebugMockResponse> {
       return requestJson(
         fetchFn,
@@ -214,4 +280,27 @@ export function archiveSession(
 /** Seeds synthetic mock sessions and approvals in the daemon. */
 export function seedMockData(signal?: AbortSignal): Promise<DebugMockResponse> {
   return getDefaultClient().seedMockData(signal);
+}
+
+/** Fetches git diff and untracked files for a session from the daemon. */
+export function fetchSessionDiff(
+  sessionId: string,
+  options: SessionActionRequestOptions = {},
+): Promise<SessionDiffResponse> {
+  return createDaemonApiClient({
+    baseUrl: options.baseUrl,
+    fetch: options.fetch,
+  }).getSessionDiff(sessionId, options.signal);
+}
+
+/** Sends a quick reply prompt to an active or idle session via the daemon. */
+export function postSessionReply(
+  sessionId: string,
+  request: SessionReplyRequest,
+  options: SessionActionRequestOptions = {},
+): Promise<SessionReplyResponse> {
+  return createDaemonApiClient({
+    baseUrl: options.baseUrl,
+    fetch: options.fetch,
+  }).postSessionReply(sessionId, request, options.signal);
 }
