@@ -12,5 +12,6 @@ export default defineConfig({
   test: {
     name: '@agy-deck/web',
     environment: 'jsdom',
+    setupFiles: ['./src/test-setup.ts'],
   },
 });

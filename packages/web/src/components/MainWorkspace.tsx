@@ -1,6 +1,7 @@
 import { type SessionState } from '@agy-deck/shared';
-import { GitBranch, Layers } from 'lucide-react';
+import { GitBranch } from 'lucide-react';
 import { useMemo } from 'react';
+import { MissionControlView } from '../features/mission-control/MissionControlView.js';
 import { useDashboardStore } from '../store/dashboard-store.js';
 import {
   selectOrderedSessions,
@@ -49,11 +50,9 @@ function SessionPreviewRow({
   );
 }
 
-function MissionControlView() {
+function MissionControlWorkspaceView() {
   const sessions = useDashboardStore((state) => state.sessions);
   const approvals = useDashboardStore((state) => state.approvals);
-  const hasHydrated = useDashboardStore((state) => state.hasHydrated);
-  const selectSession = useDashboardStore((state) => state.selectSession);
 
   const orderedSessions = useMemo(
     () => selectOrderedSessions(sessions),
@@ -77,35 +76,7 @@ function MissionControlView() {
           </p>
         </div>
       </div>
-
-      {orderedSessions.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-center">
-          <Layers
-            className="mx-auto mb-2 h-6 w-6 text-zinc-500"
-            aria-hidden="true"
-          />
-          <p className="text-sm font-medium text-zinc-300">
-            {hasHydrated
-              ? 'No active sessions tracked yet.'
-              : 'Waiting for daemon state snapshot...'}
-          </p>
-          <p className="mt-1 text-xs text-zinc-500">
-            Start an agy session or seed mock data to populate Mission Control.
-          </p>
-        </div>
-      ) : (
-        <div className="space-y-2">
-          {orderedSessions.map((session) => (
-            <SessionPreviewRow
-              key={session.id}
-              session={session}
-              onSelect={(id) => {
-                selectSession(id);
-              }}
-            />
-          ))}
-        </div>
-      )}
+      <MissionControlView />
     </section>
   );
 }
@@ -201,7 +172,7 @@ export function MainWorkspace() {
   const renderView = () => {
     switch (activeView) {
       case 'mission-control':
-        return <MissionControlView />;
+        return <MissionControlWorkspaceView />;
       case 'review-inbox':
         return <ReviewInboxView />;
       case 'repos-worktrees':
