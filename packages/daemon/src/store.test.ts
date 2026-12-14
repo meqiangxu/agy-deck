@@ -2180,4 +2180,114 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
       store.getPendingApprovals('mock-session-billing').map((a) => a.id),
     ).toEqual([mockId]);
   });
+
+  it('recordSessionReply updates updatedAt, logs activity, and preserves blocked status', () => {
+    const { store, db, events, advanceTime } = createStore(10_000);
+
+    expect(
+      store.recordSessionReply('missing', { message: 'hi' }),
+    ).toBeUndefined();
+    expect(store.recordSessionReply('   ', { message: 'hi' })).toBeUndefined();
+
+    store.createPendingApproval({
+      id: '22222222-2222-4222-8222-222222222222',
+      sessionId: 'sess-blocked',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'ls' },
+    });
+
+    events.length = 0;
+    advanceTime(500);
+
+    const updated = store.recordSessionReply('sess-blocked', {
+      message: 'Please proceed after approval',
+      output: 'Queued',
+    });
+    expect(updated?.status).toBe('blocked');
+    expect(updated?.updatedAt).toBe(10_500);
+    expect(updated).toBeDefined();
+    if (updated) {
+      expect(events).toEqual([{ type: 'SESSION_UPSERT', payload: updated }]);
+    }
+
+    const activities = db.listActivity('sess-blocked');
+    expect(activities[0]?.eventType).toBe('SESSION_REPLY');
+  });
+
+  it('createHandoffChildSession links parentSessionId, avoids double prefix, and merges safely', () => {
+    const { db, events, advanceTime } = createStore(20_000);
+    const cwdChanges: string[] = [];
+    const storeWithHook = new DaemonStore({
+      db,
+      now: () => 25_000,
+      onEvent: (event) => {
+        events.push(event);
+      },
+      onSessionCwdChange: (session) => {
+        cwdChanges.push(session.id);
+      },
+    });
+    storeWithHook.hydrate(createTempProjectsCache());
+
+    storeWithHook.ingestStatus({
+      id: 'parent-1',
+      title: 'Auth refactor',
+      cwd: '/workspace/repo',
+      repoRoot: '/workspace/repo',
+      branch: 'feat/auth',
+      status: 'idle',
+    });
+
+    events.length = 0;
+    advanceTime(1_000);
+
+    const child1 = storeWithHook.createHandoffChildSession({
+      id: 'child-1',
+      parentSessionId: 'parent-1',
+      cwd: '/workspace/repo',
+      summary: 'Step 1 done',
+    });
+    expect(child1.title).toBe('Handoff: Auth refactor');
+    expect(child1.parentSessionId).toBe('parent-1');
+    expect(child1.repoRoot).toBe('/workspace/repo');
+    expect(child1.branch).toBe('feat/auth');
+    expect(cwdChanges).toContain('child-1');
+    expect(events).toContainEqual({ type: 'SESSION_UPSERT', payload: child1 });
+
+    // Avoids double "Handoff:" prefix when handing off from a handoff child.
+    const grandchild = storeWithHook.createHandoffChildSession({
+      id: 'child-2',
+      parentSessionId: 'child-1',
+      cwd: '/workspace/repo',
+      summary: 'Step 2 done',
+    });
+    expect(grandchild.title).toBe('Handoff: Auth refactor');
+
+    // Merges safely when status-reporter already ingested child heartbeat.
+    storeWithHook.ingestStatus({
+      id: 'child-preexisting',
+      title: 'Live Child Title',
+      cwd: '/workspace/other',
+      status: 'running',
+      currentAction: 'Running tests',
+    });
+    const merged = storeWithHook.createHandoffChildSession({
+      id: 'child-preexisting',
+      parentSessionId: 'parent-1',
+      cwd: '/workspace/other',
+      summary: 'Merged summary',
+    });
+    expect(merged.title).toBe('Live Child Title');
+    expect(merged.status).toBe('running');
+    expect(merged.currentAction).toBe('Running tests');
+    expect(merged.parentSessionId).toBe('parent-1');
+
+    const parentActivities = db.listActivity('parent-1');
+    expect(parentActivities[0]?.eventType).toBe('SESSION_HANDOFF');
+    const childActivities = db.listActivity('child-1');
+    expect(childActivities.map((activity) => activity.eventType)).toContain(
+      'SESSION_HANDOFF_CREATED',
+    );
+  });
 });

@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { type Context, Hono } from 'hono';
 import { cors } from 'hono/cors';
 import {
   API_ROUTES,
@@ -9,19 +9,96 @@ import {
   type GetSessionsResponse,
   type IngestStatusResponse,
   type SessionArchiveResponse,
+  type SessionDiffResponse,
+  type SessionHandoffResponse,
+  type SessionReplyResponse,
   approvalDecideRequestSchema,
   approvalIdSchema,
   approvalWaitRequestSchema,
   ingestStatusRequestSchema,
+  sessionHandoffRequestSchema,
   sessionIdSchema,
+  sessionReplyRequestSchema,
 } from '@agy-deck/shared';
+import { AgyExecutor, AgyExecutorError } from './agy-executor.js';
 import {
   ApprovalAbortedError,
   ApprovalQueue,
   ApprovalQueueClosedError,
 } from './approval-queue.js';
-import { type DaemonStore } from './store.js';
+import { type CommandRunner } from './command-runner.js';
 import { isLoopbackOrigin } from './config.js';
+import { GitDiffError, GitDiffExecutor } from './git-diff.js';
+import { type DaemonStore } from './store.js';
+
+/** Optional dependencies and lifecycle hooks for `createApp`. */
+export interface CreateAppOptions {
+  gitDiffExecutor?: GitDiffExecutor;
+  agyExecutor?: AgyExecutor;
+  commandRunner?: CommandRunner;
+  shutdownSignal?: AbortSignal;
+}
+
+function combineSignals(
+  reqSignal?: AbortSignal,
+  shutdownSignal?: AbortSignal,
+): AbortSignal | undefined {
+  if (reqSignal && shutdownSignal) {
+    return AbortSignal.any([reqSignal, shutdownSignal]);
+  }
+  return reqSignal ?? shutdownSignal;
+}
+
+function mapGitDiffErrorToStatus(
+  code: GitDiffError['code'],
+): 408 | 413 | 422 | 502 | 504 {
+  switch (code) {
+    case 'INVALID_CWD':
+    case 'NOT_A_GIT_REPO':
+      return 422;
+    case 'REQUEST_ABORTED':
+      return 408;
+    case 'COMMAND_TIMEOUT':
+      return 504;
+    case 'DIFF_TOO_LARGE':
+      return 413;
+    case 'GIT_EXEC_ERROR':
+      return 502;
+  }
+}
+
+function mapAgyErrorToStatus(
+  code: AgyExecutorError['code'],
+): 408 | 422 | 502 | 503 | 504 {
+  switch (code) {
+    case 'INVALID_CWD':
+      return 422;
+    case 'REQUEST_ABORTED':
+      return 408;
+    case 'COMMAND_TIMEOUT':
+      return 504;
+    case 'AGY_NOT_FOUND':
+      return 503;
+    case 'OUTPUT_TOO_LARGE':
+    case 'AGY_EXEC_ERROR':
+    case 'INVALID_HANDOFF_OUTPUT':
+      return 502;
+  }
+}
+
+function jsonError(
+  c: Context,
+  status: 400 | 404 | 408 | 413 | 422 | 502 | 503 | 504,
+  error: string,
+  code: string,
+  details?: unknown,
+): Response {
+  const payload: ApiErrorResponse = { error, code };
+  if (details !== undefined) {
+    payload.details = details;
+  }
+  return c.json<ApiErrorResponse>(payload, status);
+}
 
 /**
  * Creates the Hono HTTP application wired to the given DaemonStore and
@@ -30,8 +107,15 @@ import { isLoopbackOrigin } from './config.js';
 export function createApp(
   store: DaemonStore,
   approvalQueue: ApprovalQueue = new ApprovalQueue({ store }),
+  options: CreateAppOptions = {},
 ): Hono {
   const app = new Hono();
+  const gitDiffExecutor =
+    options.gitDiffExecutor ??
+    new GitDiffExecutor({ commandRunner: options.commandRunner });
+  const agyExecutor =
+    options.agyExecutor ??
+    new AgyExecutor({ commandRunner: options.commandRunner });
 
   app.use('*', async (c, next) => {
     const origin = c.req.header('origin');
@@ -210,6 +294,199 @@ export function createApp(
   app.get(API_ROUTES.sessions, (c) =>
     c.json<GetSessionsResponse>(store.getSnapshot(), 200),
   );
+
+  app.get(API_ROUTES.sessionDiff, async (c) => {
+    const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
+    if (!parsedId.success) {
+      return jsonError(
+        c,
+        400,
+        'Session ID must not be empty',
+        'VALIDATION_ERROR',
+      );
+    }
+
+    const session = store.getSession(parsedId.data);
+    if (!session) {
+      return jsonError(
+        c,
+        404,
+        `Session "${parsedId.data}" not found`,
+        'NOT_FOUND',
+      );
+    }
+
+    const signal = combineSignals(c.req.raw.signal, options.shutdownSignal);
+    try {
+      const diff = await gitDiffExecutor.getSessionDiff(
+        session.id,
+        session.cwd,
+        { signal },
+      );
+      return c.json<SessionDiffResponse>(diff, 200);
+    } catch (error) {
+      if (error instanceof GitDiffError) {
+        return jsonError(
+          c,
+          mapGitDiffErrorToStatus(error.code),
+          error.message,
+          error.code,
+        );
+      }
+      throw error;
+    }
+  });
+
+  app.post(API_ROUTES.sessionReply, async (c) => {
+    const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
+    if (!parsedId.success) {
+      return jsonError(
+        c,
+        400,
+        'Session ID must not be empty',
+        'VALIDATION_ERROR',
+      );
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return jsonError(c, 400, 'Invalid JSON request body', 'INVALID_JSON');
+    }
+
+    const parsedBody = sessionReplyRequestSchema.safeParse(rawBody);
+    if (!parsedBody.success) {
+      return jsonError(
+        c,
+        400,
+        'Invalid session reply payload',
+        'VALIDATION_ERROR',
+        parsedBody.error.flatten(),
+      );
+    }
+
+    const session = store.getSession(parsedId.data);
+    if (!session) {
+      return jsonError(
+        c,
+        404,
+        `Session "${parsedId.data}" not found`,
+        'NOT_FOUND',
+      );
+    }
+
+    const signal = combineSignals(c.req.raw.signal, options.shutdownSignal);
+    try {
+      const result = await agyExecutor.reply({
+        sessionId: session.id,
+        cwd: session.cwd,
+        message: parsedBody.data.message,
+        signal,
+      });
+      const updated = store.recordSessionReply(session.id, {
+        message: parsedBody.data.message,
+        output: result.output,
+      });
+      const response: SessionReplyResponse = {
+        ok: true,
+        sessionId: session.id,
+        repliedAt: updated?.updatedAt ?? Date.now(),
+      };
+      if (result.output !== undefined) {
+        response.output = result.output;
+      }
+      return c.json<SessionReplyResponse>(response, 200);
+    } catch (error) {
+      if (error instanceof AgyExecutorError) {
+        return jsonError(
+          c,
+          mapAgyErrorToStatus(error.code),
+          error.message,
+          error.code,
+        );
+      }
+      throw error;
+    }
+  });
+
+  app.post(API_ROUTES.sessionHandoff, async (c) => {
+    const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
+    if (!parsedId.success) {
+      return jsonError(
+        c,
+        400,
+        'Session ID must not be empty',
+        'VALIDATION_ERROR',
+      );
+    }
+
+    let rawBody: unknown = {};
+    const rawText = await c.req.text();
+    if (rawText.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(rawText) as unknown;
+      } catch {
+        return jsonError(c, 400, 'Invalid JSON request body', 'INVALID_JSON');
+      }
+    }
+
+    const parsedBody = sessionHandoffRequestSchema.safeParse(rawBody);
+    if (!parsedBody.success) {
+      return jsonError(
+        c,
+        400,
+        'Invalid session handoff payload',
+        'VALIDATION_ERROR',
+        parsedBody.error.flatten(),
+      );
+    }
+
+    const session = store.getSession(parsedId.data);
+    if (!session) {
+      return jsonError(
+        c,
+        404,
+        `Session "${parsedId.data}" not found`,
+        'NOT_FOUND',
+      );
+    }
+
+    const signal = combineSignals(c.req.raw.signal, options.shutdownSignal);
+    try {
+      const result = await agyExecutor.handoff({
+        parentSession: session,
+        targetCwd: parsedBody.data.targetCwd,
+        prompt: parsedBody.data.prompt,
+        signal,
+      });
+      const childSession = store.createHandoffChildSession({
+        id: result.childSessionId,
+        parentSessionId: session.id,
+        cwd: result.targetCwd,
+        summary: result.summary,
+      });
+      return c.json<SessionHandoffResponse>(
+        {
+          ok: true,
+          parentSessionId: session.id,
+          childSession,
+          summary: result.summary,
+        },
+        200,
+      );
+    } catch (error) {
+      if (error instanceof AgyExecutorError) {
+        return jsonError(
+          c,
+          mapAgyErrorToStatus(error.code),
+          error.message,
+          error.code,
+        );
+      }
+      throw error;
+    }
+  });
 
   app.post(API_ROUTES.sessionArchive, (c) => {
     const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
