@@ -458,4 +458,125 @@ describe('ReviewInboxView', () => {
 
     expect(onRender.mock.calls.length).toBe(rendersAfterLoad);
   });
+
+  it('auto-refreshes diff after Send Back to Agent without refetching unrelated sessions', async () => {
+    const user = userEvent.setup();
+    const s1 = makeSession({ id: 's1', title: 'S1', dirtyFiles: ['a.ts'] });
+    const s2 = makeSession({ id: 's2', title: 'S2', dirtyFiles: ['b.ts'] });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1, s2], approvals: [] },
+    });
+
+    let s1Calls = 0;
+    let s2Calls = 0;
+    const diffFetcher = vi.fn((sessionId: string) => {
+      if (sessionId === 's1') {
+        s1Calls += 1;
+        return Promise.resolve({
+          ...makeDiff('s1', 'a.ts'),
+          diff:
+            s1Calls === 1
+              ? 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-v1\n+v1-edited'
+              : 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-v1\n+v2-after-reply',
+        });
+      }
+      s2Calls += 1;
+      return Promise.resolve(makeDiff('s2'));
+    });
+
+    let resolveS1Reply!: (value: SessionReplyResponse) => void;
+    const onSendReply = vi.fn(
+      () =>
+        new Promise<SessionReplyResponse>((resolve) => {
+          resolveS1Reply = resolve;
+        }),
+    );
+
+    render(
+      <ReviewInboxView diffFetcher={diffFetcher} onSendReply={onSendReply} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('+v1-edited')).toBeInTheDocument();
+    });
+
+    await user.type(screen.getByLabelText('Review feedback'), 'Update v2');
+    await user.click(
+      screen.getByRole('button', { name: 'Send Back to Agent' }),
+    );
+
+    await act(async () => {
+      resolveS1Reply({
+        ok: true,
+        sessionId: 's1',
+        repliedAt: 1_700_000_030_000,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('+v2-after-reply')).toBeInTheDocument();
+    });
+    expect(s1Calls).toBe(2);
+
+    // Reply completing for background session s1 while viewing s2 does not
+    // re-fetch s2
+    await user.click(screen.getByRole('button', { name: /S2/i }));
+    await waitFor(() => {
+      expect(s2Calls).toBe(1);
+    });
+
+    act(() => {
+      dashboardStore
+        .getState()
+        .recordQuickReply('s1', 'Background reply', 1_700_000_040_000);
+    });
+    await Promise.resolve();
+    expect(s2Calls).toBe(1);
+  });
+
+  it('shows session error instead of unavailable for daemon 404 NOT_FOUND in diff and feedback bar', async () => {
+    const user = userEvent.setup();
+    const s1 = makeSession({ id: 's1', title: 'S1', dirtyFiles: ['a.ts'] });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1], approvals: [] },
+    });
+
+    const diffFetcher = vi
+      .fn()
+      .mockRejectedValue(
+        new DaemonApiError('Session "s1" not found', 404, 'NOT_FOUND'),
+      );
+    const onSendReply = vi
+      .fn()
+      .mockRejectedValue(
+        new DaemonApiError('Session "s1" not found', 404, 'NOT_FOUND'),
+      );
+
+    render(
+      <ReviewInboxView diffFetcher={diffFetcher} onSendReply={onSendReply} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Session "s1" not found',
+      );
+    });
+    expect(
+      screen.queryByText('Diff preview unavailable'),
+    ).not.toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('Review feedback'), 'Check');
+    await user.click(
+      screen.getByRole('button', { name: 'Send Back to Agent' }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('review-toast')).toHaveTextContent(
+        'Session "s1" not found',
+      );
+    });
+  });
 });

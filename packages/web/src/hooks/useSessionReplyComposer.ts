@@ -4,7 +4,7 @@ import {
   type SessionState,
 } from '@agy-deck/shared';
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { DaemonApiError, postSessionReply } from '../api/client.js';
+import { isRouteUnavailableError, postSessionReply } from '../api/client.js';
 
 /** Signature for sending a quick reply (injectable for tests / #12). */
 export type SessionReplySender = (
@@ -60,11 +60,7 @@ export function formatSessionReplyError(
   error: unknown,
   fallbackMessage = 'Failed to send reply.',
 ): string {
-  const isUnavailableError =
-    error instanceof DaemonApiError &&
-    error.isUnavailable &&
-    !(error.status === 404 && error.code === 'SESSION_NOT_FOUND');
-  if (isUnavailableError) {
+  if (isRouteUnavailableError(error)) {
     return 'Quick Reply endpoint is not available yet on the daemon.';
   }
   return error instanceof Error ? error.message : fallbackMessage;

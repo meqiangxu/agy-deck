@@ -7,6 +7,7 @@ export {
   decideApproval,
   fetchSessionDiff,
   fetchSessions,
+  isRouteUnavailableError,
   postSessionHandoff,
   postSessionReply,
   seedMockData,
@@ -31,8 +32,13 @@ export {
 } from './components/common/StatusBadge.js';
 export {
   type DiffViewerTone,
+  MAX_INITIAL_EXPANDED_FILES,
+  MAX_INITIAL_EXPANDED_LINES,
   UnifiedDiffViewer,
   type UnifiedDiffViewerProps,
+  computeInitialCollapsedFiles,
+  truncatePreviewText,
+  truncateUnifiedDiffText,
 } from './components/diff/UnifiedDiffViewer.js';
 export {
   type DiffLoadState,

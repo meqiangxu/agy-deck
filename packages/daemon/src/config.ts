@@ -16,6 +16,7 @@ export const DEFAULT_WATCHDOG_INTERVAL_MS = 1_000;
 export const DEFAULT_GIT_PROBE_TIMEOUT_MS = 3_000;
 export const DEFAULT_GIT_PROBE_DEBOUNCE_MS = 100;
 export const DEFAULT_GIT_PROBE_CONCURRENCY = 4;
+export const DEFAULT_GIT_DIFF_CONCURRENCY = 4;
 export const DEFAULT_GIT_DIFF_TIMEOUT_MS = 10_000;
 export const DEFAULT_GIT_DIFF_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_UNTRACKED_MAX_FILE_BYTES = 64 * 1024;
@@ -67,6 +68,7 @@ export interface DaemonConfig {
   gitProbeTimeoutMs: number;
   gitProbeDebounceMs: number;
   gitProbeConcurrency: number;
+  gitDiffConcurrency: number;
   gitDiffTimeoutMs: number;
   agyBin: string;
   agyCommandTimeoutMs: number;
@@ -85,6 +87,7 @@ export interface DaemonServerOptions {
   gitProbeTimeoutMs?: number;
   gitProbeDebounceMs?: number;
   gitProbeConcurrency?: number;
+  gitDiffConcurrency?: number;
   gitDiffTimeoutMs?: number;
   agyBin?: string;
   agyCommandTimeoutMs?: number;
@@ -275,6 +278,17 @@ export function resolveDaemonConfig(
           Number.MAX_SAFE_INTEGER,
         );
 
+  const gitDiffConcurrency =
+    options.gitDiffConcurrency !== undefined
+      ? validatePositiveInt(options.gitDiffConcurrency, 'gitDiffConcurrency')
+      : parseIntegerOption(
+          env.AGY_DECK_GIT_DIFF_CONCURRENCY,
+          DEFAULT_GIT_DIFF_CONCURRENCY,
+          'AGY_DECK_GIT_DIFF_CONCURRENCY',
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+
   const gitDiffTimeoutMs =
     options.gitDiffTimeoutMs !== undefined
       ? validatePositiveInt(options.gitDiffTimeoutMs, 'gitDiffTimeoutMs')
@@ -334,6 +348,7 @@ export function resolveDaemonConfig(
     gitProbeTimeoutMs,
     gitProbeDebounceMs,
     gitProbeConcurrency,
+    gitDiffConcurrency,
     gitDiffTimeoutMs,
     agyBin,
     agyCommandTimeoutMs,

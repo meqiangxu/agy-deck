@@ -5,6 +5,8 @@ import { memo, useMemo, useState } from 'react';
 
 export const MAX_DIFF_PREVIEW_CHARS = 100_000;
 export const MAX_UNTRACKED_PREVIEW_CHARS = 50_000;
+export const MAX_INITIAL_EXPANDED_FILES = 10;
+export const MAX_INITIAL_EXPANDED_LINES = 300;
 
 /** Neutral palette tone for {@link UnifiedDiffViewer}. */
 export type DiffViewerTone = 'slate' | 'zinc';
@@ -98,6 +100,141 @@ export function truncatePreviewText(
   };
 }
 
+function stripTrailingCr(content: string, index: number): number {
+  if (index > 0 && content.charCodeAt(index - 1) === 0x0d) {
+    return index - 1;
+  }
+  return index;
+}
+
+function isCompleteFileSegment(segment: string): boolean {
+  const lines = segment.split(/\r?\n/);
+  let seenHunkHeader = false;
+  for (const line of lines) {
+    if (/^Binary files .* differ$/.test(line) || line === 'GIT binary patch') {
+      return true;
+    }
+    if (line.startsWith('@@ ')) {
+      seenHunkHeader = true;
+      continue;
+    }
+    if (
+      seenHunkHeader &&
+      (line.startsWith('+') ||
+        line.startsWith('-') ||
+        line.startsWith(' ') ||
+        line.startsWith('\\'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isDanglingHeaderLine(line: string): boolean {
+  return (
+    line.startsWith('@@ ') || line.startsWith('--- ') || line.startsWith('+++ ')
+  );
+}
+
+/**
+ * Truncates unified diff text to at most `maxChars` on a newline boundary and
+ * drops incomplete trailing file or hunk headers so `diff2html` never renders
+ * corrupted trailing cards. Falls back to surrogate-safe character slicing when
+ * no newline exists before the limit.
+ */
+export function truncateUnifiedDiffText(
+  content: string,
+  maxChars: number,
+): TruncatedPreview {
+  if (content.length <= maxChars) {
+    return { text: content, truncated: false, omittedChars: 0 };
+  }
+
+  let limit = maxChars;
+  if (limit > 0) {
+    const code = content.charCodeAt(limit - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      limit -= 1;
+    }
+  }
+
+  let end = limit;
+  let snappedToNewline = false;
+  if (content.charCodeAt(limit) === 0x0a) {
+    end = stripTrailingCr(content, limit);
+    snappedToNewline = true;
+  } else {
+    const lastNewline = content.lastIndexOf('\n', limit - 1);
+    if (lastNewline > 0) {
+      end = stripTrailingCr(content, lastNewline);
+      snappedToNewline = true;
+    }
+  }
+
+  if (snappedToNewline) {
+    const startsNextFile =
+      content.startsWith('\ndiff --git ', end) ||
+      content.startsWith('\r\ndiff --git ', end);
+
+    if (!startsNextFile) {
+      const lastFileStart = content.lastIndexOf('\ndiff --git ', end - 1);
+      if (lastFileStart > 0) {
+        const trailingSegment = content.slice(lastFileStart + 1, end);
+        if (!isCompleteFileSegment(trailingSegment)) {
+          end = stripTrailingCr(content, lastFileStart);
+        }
+      }
+    }
+
+    while (end > 0) {
+      const prevNewline = content.lastIndexOf('\n', end - 1);
+      if (prevNewline <= 0) {
+        break;
+      }
+      const lastLine = content.slice(prevNewline + 1, end);
+      if (!isDanglingHeaderLine(lastLine)) {
+        break;
+      }
+      end = stripTrailingCr(content, prevNewline);
+    }
+  }
+
+  return {
+    text: content.slice(0, end),
+    truncated: true,
+    omittedChars: content.length - end,
+  };
+}
+
+/**
+ * Computes initial per-file collapsed state so at most `maxExpandedFiles`
+ * files and `maxExpandedLines` diff lines are expanded on first render.
+ */
+export function computeInitialCollapsedFiles(
+  files: readonly ParsedDiffFile[],
+  maxExpandedFiles = MAX_INITIAL_EXPANDED_FILES,
+  maxExpandedLines = MAX_INITIAL_EXPANDED_LINES,
+): boolean[] {
+  let expandedFiles = 0;
+  let expandedLines = 0;
+  return files.map((file) => {
+    let lineCount = 0;
+    for (const block of file.blocks) {
+      lineCount += block.lines.length;
+    }
+    if (
+      expandedFiles < maxExpandedFiles &&
+      expandedLines + lineCount <= maxExpandedLines
+    ) {
+      expandedFiles += 1;
+      expandedLines += lineCount;
+      return false;
+    }
+    return true;
+  });
+}
+
 function getDisplayFileName(file: ParsedDiffFile): string {
   if (file.isRename && file.oldName !== file.newName) {
     return `${file.oldName} → ${file.newName}`;
@@ -162,10 +299,17 @@ interface DiffFileCardProps {
   readonly file: ParsedDiffFile;
   readonly fileKey: string;
   readonly toneClasses: DiffToneClasses;
+  readonly collapsed: boolean;
+  readonly onToggle: () => void;
 }
 
-function DiffFileCard({ file, fileKey, toneClasses }: DiffFileCardProps) {
-  const [collapsed, setCollapsed] = useState(false);
+function DiffFileCard({
+  file,
+  fileKey,
+  toneClasses,
+  collapsed,
+  onToggle,
+}: DiffFileCardProps) {
   const displayName = getDisplayFileName(file);
   const statusLabel = getFileStatusLabel(file);
 
@@ -176,9 +320,7 @@ function DiffFileCard({ file, fileKey, toneClasses }: DiffFileCardProps) {
     >
       <button
         type="button"
-        onClick={() => {
-          setCollapsed((prev) => !prev);
-        }}
+        onClick={onToggle}
         aria-expanded={!collapsed}
         className={`flex w-full items-center justify-between gap-3 border-b px-3 py-2 text-left transition ${toneClasses.cardHeader}`}
       >
@@ -292,13 +434,29 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
   const hasDiffContent = diff.trim().length > 0;
 
   const truncatedDiff = useMemo(
-    () => truncatePreviewText(diff, MAX_DIFF_PREVIEW_CHARS),
+    () => truncateUnifiedDiffText(diff, MAX_DIFF_PREVIEW_CHARS),
     [diff],
   );
 
   const parsedFiles = useMemo(
     () => safeParseUnifiedDiff(truncatedDiff.text),
     [truncatedDiff.text],
+  );
+
+  const initialCollapsed = useMemo(
+    () => computeInitialCollapsedFiles(parsedFiles),
+    [parsedFiles],
+  );
+
+  const [toggleState, setToggleState] = useState<{
+    readonly diff: string;
+    readonly overrides: Readonly<Record<string, boolean>>;
+  }>({ diff, overrides: {} });
+  const overrides = toggleState.diff === diff ? toggleState.overrides : {};
+
+  const autoCollapsedCount = useMemo(
+    () => initialCollapsed.filter(Boolean).length,
+    [initialCollapsed],
   );
 
   const untrackedPreviews = useMemo(
@@ -333,12 +491,30 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
                 const fileKey = `${file.oldName}->${file.newName}#${String(
                   index,
                 )}`;
+                const defaultCollapsed = initialCollapsed[index] ?? false;
+                const isCollapsed = overrides[fileKey] ?? defaultCollapsed;
                 return (
                   <DiffFileCard
                     key={fileKey}
                     file={file}
                     fileKey={fileKey}
                     toneClasses={toneClasses}
+                    collapsed={isCollapsed}
+                    onToggle={() => {
+                      setToggleState((prev) => {
+                        const baseOverrides =
+                          prev.diff === diff ? prev.overrides : {};
+                        const current =
+                          baseOverrides[fileKey] ?? defaultCollapsed;
+                        return {
+                          diff,
+                          overrides: {
+                            ...baseOverrides,
+                            [fileKey]: !current,
+                          },
+                        };
+                      });
+                    }}
                   />
                 );
               })}
@@ -351,6 +527,15 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
             >
               {truncatedDiff.text}
             </pre>
+          )}
+          {autoCollapsedCount > 0 && (
+            <p
+              data-testid="diff-auto-collapsed-notice"
+              className="text-xs text-slate-400"
+            >
+              {autoCollapsedCount} file(s) auto-collapsed to keep rendering
+              fast. Click any file header to expand.
+            </p>
           )}
           {truncatedDiff.truncated && (
             <p

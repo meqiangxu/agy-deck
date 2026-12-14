@@ -499,4 +499,42 @@ describe('HandoffModal', () => {
       'Failed to hand off session.',
     );
   });
+
+  it('classifies 404 SESSION_NOT_FOUND, 404 NOT_FOUND session error, and 501 route-unavailable consistently', async () => {
+    const user = userEvent.setup();
+    const parent = makeSession({ id: 's-err' });
+
+    const onHandoff = vi
+      .fn<SessionHandoffSender>()
+      .mockRejectedValueOnce(
+        new DaemonApiError('Not found', 404, 'SESSION_NOT_FOUND'),
+      )
+      .mockRejectedValueOnce(
+        new DaemonApiError('Session "s-err" not found', 404, 'NOT_FOUND'),
+      )
+      .mockRejectedValueOnce(new DaemonApiError('Not Implemented', 501));
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [parent], approvals: [] },
+      });
+      dashboardStore.getState().openHandoff('s-err');
+    });
+
+    render(<HandoffModal onHandoff={onHandoff} />);
+
+    await user.click(screen.getByRole('button', { name: 'Confirm Handoff' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Not found');
+
+    await user.click(screen.getByRole('button', { name: 'Confirm Handoff' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Session "s-err" not found',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Confirm Handoff' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Handoff endpoint is not available yet on the daemon.',
+    );
+  });
 });
