@@ -141,7 +141,7 @@ describe('parseStatusInput', () => {
       tokenCount: 12345,
       dirtyFiles: ['packages/hooks/src/status-reporter.ts'],
       parentSessionId: 'parent-0',
-      updatedAt: 1700000000,
+      updatedAt: 1_700_000_000_000,
     });
 
     const parsed = parseStatusInput(raw, '/tmp/fallback');
@@ -160,7 +160,7 @@ describe('parseStatusInput', () => {
       tokenCount: 12345,
       dirtyFiles: ['packages/hooks/src/status-reporter.ts'],
       parentSessionId: 'parent-0',
-      updatedAt: 1700000000,
+      updatedAt: 1_700_000_000_000,
     });
     expect(parsed.display).toEqual({
       projectName: 'agy-deck',
@@ -213,7 +213,7 @@ describe('parseStatusInput', () => {
       tokenCount: 9001,
       dirtyFiles: ['src/index.ts'],
       parentSessionId: 'root-1',
-      updatedAt: 1700000100,
+      updatedAt: 1_700_000_100_000,
     });
     expect(validated.title).toBeUndefined();
     expect(
@@ -332,6 +332,35 @@ describe('parseStatusInput', () => {
 
     const parsed = parseStatusInput(raw);
     expect(parsed.ingestPayload?.contextUsagePct).toBe(25);
+  });
+
+  it('normalizes seconds-unit updatedAt and preserves ms and zero', () => {
+    const secondsParsed = parseStatusInput(
+      JSON.stringify({
+        id: 'sess-sec',
+        cwd: '/tmp/demo',
+        updatedAt: 1_700_000_000,
+      }),
+    );
+    expect(secondsParsed.ingestPayload?.updatedAt).toBe(1_700_000_000_000);
+
+    const msParsed = parseStatusInput(
+      JSON.stringify({
+        id: 'sess-ms',
+        cwd: '/tmp/demo',
+        updated_at: 1_700_000_000_123,
+      }),
+    );
+    expect(msParsed.ingestPayload?.updatedAt).toBe(1_700_000_000_123);
+
+    const zeroParsed = parseStatusInput(
+      JSON.stringify({
+        id: 'sess-zero',
+        cwd: '/tmp/demo',
+        updatedAt: 0,
+      }),
+    );
+    expect(zeroParsed.ingestPayload?.updatedAt).toBe(0);
   });
 
   it('clamps out-of-range fields and omits invalid status/numbers', () => {

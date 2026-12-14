@@ -37,6 +37,7 @@ import {
   ingestStatusRequestSchema,
   ingestStatusResponseSchema,
   nonEmptyStringSchema,
+  normalizeTimestampMs,
   resolvedApprovalStatusSchema,
   sessionArchiveResponseSchema,
   sessionDiffResponseSchema,
@@ -68,6 +69,7 @@ describe('@agy-deck/shared barrel exports', () => {
     expect(getSessionReplyPath('s1')).toBe('/api/sessions/s1/reply');
     expect(getSessionHandoffPath('s1')).toBe('/api/sessions/s1/handoff');
     expect(getSessionArchivePath('s1')).toBe('/api/sessions/s1/archive');
+    expect(normalizeTimestampMs(1_700_000_000)).toBe(1_700_000_000_000);
   });
 
   it('re-exports model, API, and WS constants and Zod schemas', () => {

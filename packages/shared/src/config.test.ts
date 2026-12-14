@@ -15,6 +15,7 @@ import {
   getSessionDiffPath,
   getSessionHandoffPath,
   getSessionReplyPath,
+  normalizeTimestampMs,
 } from './config.js';
 
 describe('daemon config constants', () => {
@@ -147,5 +148,22 @@ describe('route path builders', () => {
     expect(() => getSessionReplyPath('')).toThrow(RangeError);
     expect(() => getSessionHandoffPath('  ')).toThrow(RangeError);
     expect(() => getSessionArchivePath('')).toThrow(RangeError);
+  });
+});
+
+describe('normalizeTimestampMs', () => {
+  it('converts Unix-seconds timestamps in [1e9, 1e11) to milliseconds', () => {
+    expect(normalizeTimestampMs(1_000_000_000)).toBe(1_000_000_000_000);
+    expect(normalizeTimestampMs(1_700_000_000)).toBe(1_700_000_000_000);
+    expect(normalizeTimestampMs(9_999_999_999)).toBe(9_999_999_999_000);
+    expect(normalizeTimestampMs(99_999_999_999)).toBe(99_999_999_999_000);
+  });
+
+  it('preserves millisecond timestamps and small synthetic values', () => {
+    expect(normalizeTimestampMs(0)).toBe(0);
+    expect(normalizeTimestampMs(100_000)).toBe(100_000);
+    expect(normalizeTimestampMs(999_999_999)).toBe(999_999_999);
+    expect(normalizeTimestampMs(100_000_000_000)).toBe(100_000_000_000);
+    expect(normalizeTimestampMs(1_700_000_000_000)).toBe(1_700_000_000_000);
   });
 });

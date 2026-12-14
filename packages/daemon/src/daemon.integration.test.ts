@@ -567,6 +567,104 @@ describe('daemon integration', () => {
     });
   });
 
+  it('hardens watchdog and ingestStatus against skewed or out-of-order updatedAt', async () => {
+    const dir = createTempDir();
+    let currentNow = 1_700_000_005_000;
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+      heartbeatIdleTimeoutMs: 15_000,
+      watchdogIntervalMs: 25,
+      now: () => currentNow,
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((e) => e.type === 'INIT_STATE');
+
+    // 1. Seconds-unit updatedAt stays running on initial watchdog ticks.
+    const secRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'int-sec',
+        cwd: '/workspace/sec',
+        status: 'running',
+        currentAction: 'Active',
+        updatedAt: 1_700_000_000,
+      }),
+    });
+    expect(secRes.status).toBe(200);
+    const secBody = ingestStatusResponseSchema.parse(await secRes.json());
+    expect(secBody.session.updatedAt).toBe(currentNow);
+    await nextEvent(
+      (e) => e.type === 'SESSION_UPSERT' && e.payload.id === 'int-sec',
+    );
+
+    // 2. Future-skewed updatedAt also uses daemon receipt time.
+    const futRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'int-future',
+        cwd: '/workspace/future',
+        status: 'running',
+        currentAction: 'Newer action',
+        updatedAt: currentNow + 600_000,
+      }),
+    });
+    expect(futRes.status).toBe(200);
+    const futBody = ingestStatusResponseSchema.parse(await futRes.json());
+    expect(futBody.session.updatedAt).toBe(currentNow);
+    await nextEvent(
+      (e) => e.type === 'SESSION_UPSERT' && e.payload.id === 'int-future',
+    );
+
+    // 3. Out-of-order ingest returns 200 with existing session and no WS event.
+    const oooRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'int-future',
+        cwd: '/workspace/future',
+        status: 'blocked',
+        currentAction: 'Stale action',
+        updatedAt: currentNow - 10_000,
+      }),
+    });
+    expect(oooRes.status).toBe(200);
+    const oooBody = ingestStatusResponseSchema.parse(await oooRes.json());
+    expect(oooBody.session.currentAction).toBe('Newer action');
+    expect(oooBody.session.status).toBe('running');
+
+    // Advance 1s: both sessions remain running.
+    currentNow += 1_000;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(server.store.getSession('int-sec')?.status).toBe('running');
+    expect(server.store.getSession('int-future')?.status).toBe('running');
+
+    // Advance past 15s idleTimeoutMs: watchdog downgrades both and broadcasts.
+    currentNow += 14_000;
+    const secIdle = await nextEvent(
+      (e) =>
+        e.type === 'SESSION_UPSERT' &&
+        e.payload.id === 'int-sec' &&
+        e.payload.status === 'idle',
+    );
+    expect(sessionUpsertEventSchema.parse(secIdle).payload.status).toBe('idle');
+
+    const futIdle = await nextEvent(
+      (e) =>
+        e.type === 'SESSION_UPSERT' &&
+        e.payload.id === 'int-future' &&
+        e.payload.status === 'idle',
+    );
+    expect(sessionUpsertEventSchema.parse(futIdle).payload.status).toBe('idle');
+  });
+
   it('normalizes outer whitespace on session IDs across ingest, list, and archive', async () => {
     const dir = createTempDir();
     const server = createDaemonServer({

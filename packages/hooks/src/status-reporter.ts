@@ -9,6 +9,7 @@ import {
   getDaemonBaseUrl,
   type IngestStatusRequest,
   type SessionStatus,
+  normalizeTimestampMs,
 } from '@agy-deck/shared';
 import { resolveDaemonEndpoint } from './index.js';
 
@@ -344,10 +345,12 @@ export function parseStatusInput(
     parsedJson.parentSessionId,
     parsedJson.parent_session_id,
   );
-  const updatedAt = pickNonNegativeInt(
+  const rawUpdatedAt = pickNonNegativeInt(
     parsedJson.updatedAt,
     parsedJson.updated_at,
   );
+  const updatedAt =
+    rawUpdatedAt !== undefined ? normalizeTimestampMs(rawUpdatedAt) : undefined;
 
   const display: StatusDisplayInfo = {
     projectName: deriveProjectName(repoRoot ?? cwd),

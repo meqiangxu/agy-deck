@@ -15,6 +15,7 @@ export {
   getSessionDiffPath,
   getSessionHandoffPath,
   getSessionReplyPath,
+  normalizeTimestampMs,
 } from './config.js';
 export {
   APPROVAL_DECISIONS,

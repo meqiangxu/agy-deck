@@ -8,6 +8,7 @@ import {
   type WsEvent,
   approvalRequestSchema,
   ingestStatusRequestSchema,
+  normalizeTimestampMs,
   sessionIdSchema,
   sessionStateSchema,
 } from '@agy-deck/shared';
@@ -37,6 +38,8 @@ export class DaemonStore {
   private readonly onEvent?: (event: WsEvent) => void;
   private readonly sessions = new Map<string, SessionState>();
   private readonly approvals = new Map<string, ApprovalRequest>();
+  private readonly lastHeartbeatAt = new Map<string, number>();
+  private readonly lastClientUpdatedAt = new Map<string, number>();
   private projects = new Map<string, CachedProjectInfo>();
 
   constructor(options: DaemonStoreOptions) {
@@ -53,7 +56,10 @@ export class DaemonStore {
     this.projects = loadProjectsCache(projectsCachePath);
     this.sessions.clear();
     this.approvals.clear();
+    this.lastHeartbeatAt.clear();
+    this.lastClientUpdatedAt.clear();
 
+    const hydratedAt = this.now();
     const persistedSessions = this.db.listSessions();
     const enrichedToPersist: SessionState[] = [];
 
@@ -97,6 +103,12 @@ export class DaemonStore {
       }
 
       this.sessions.set(enriched.id, enriched);
+      if (enriched.status === 'running') {
+        this.lastHeartbeatAt.set(
+          enriched.id,
+          Math.min(normalizeTimestampMs(enriched.updatedAt), hydratedAt),
+        );
+      }
       if (changed) {
         enrichedToPersist.push(enriched);
       }
@@ -147,8 +159,24 @@ export class DaemonStore {
    * to SQLite, and broadcasts a SESSION_UPSERT event.
    */
   ingestStatus(input: IngestStatusRequest): SessionState {
+    const receivedAt = this.now();
     const normalized = ingestStatusRequestSchema.parse(input);
     const existing = this.sessions.get(normalized.id);
+    const clientUpdatedAt =
+      normalized.updatedAt !== undefined
+        ? normalizeTimestampMs(normalized.updatedAt)
+        : undefined;
+
+    if (existing !== undefined && clientUpdatedAt !== undefined) {
+      const prevClientUpdatedAt = this.lastClientUpdatedAt.get(normalized.id);
+      if (
+        prevClientUpdatedAt !== undefined &&
+        clientUpdatedAt < prevClientUpdatedAt
+      ) {
+        return existing;
+      }
+    }
+
     const cachedProject = findMatchingProject(normalized.cwd, this.projects);
 
     const resolvedTitle =
@@ -163,7 +191,7 @@ export class DaemonStore {
       normalized.status ??
       (existing?.status === 'blocked' ? 'blocked' : 'running');
 
-    const updatedAt = normalized.updatedAt ?? this.now();
+    const updatedAt = receivedAt;
 
     const candidate: Record<string, unknown> = {
       id: normalized.id,
@@ -218,6 +246,19 @@ export class DaemonStore {
     });
 
     this.sessions.set(session.id, session);
+    if (clientUpdatedAt !== undefined) {
+      // Bound ordering key by daemon receipt time so future-skewed timestamps
+      // cannot poison the out-of-order guard for subsequent real heartbeats.
+      this.lastClientUpdatedAt.set(
+        session.id,
+        Math.min(clientUpdatedAt, receivedAt),
+      );
+    }
+    if (session.status === 'running') {
+      this.lastHeartbeatAt.set(session.id, receivedAt);
+    } else {
+      this.lastHeartbeatAt.delete(session.id);
+    }
     this.emit({ type: 'SESSION_UPSERT', payload: session });
     return session;
   }
@@ -276,6 +317,8 @@ export class DaemonStore {
     });
 
     this.sessions.set(archived.id, archived);
+    this.lastHeartbeatAt.delete(archived.id);
+    this.lastClientUpdatedAt.delete(archived.id);
     this.emit({ type: 'SESSION_UPSERT', payload: archived });
     for (const peer of updatedPeers) {
       this.sessions.set(peer.id, peer);
@@ -294,17 +337,19 @@ export class DaemonStore {
     const downgraded: SessionState[] = [];
 
     for (const session of this.sessions.values()) {
-      if (
-        session.status === 'running' &&
-        timestamp - session.updatedAt >= idleTimeoutMs
-      ) {
-        downgraded.push(
-          sessionStateSchema.parse({
-            ...session,
-            status: 'idle',
-            updatedAt: timestamp,
-          }),
-        );
+      if (session.status === 'running') {
+        const lastSeenAt =
+          this.lastHeartbeatAt.get(session.id) ??
+          Math.min(normalizeTimestampMs(session.updatedAt), timestamp);
+        if (timestamp - lastSeenAt >= idleTimeoutMs) {
+          downgraded.push(
+            sessionStateSchema.parse({
+              ...session,
+              status: 'idle',
+              updatedAt: timestamp,
+            }),
+          );
+        }
       }
     }
 
@@ -326,6 +371,8 @@ export class DaemonStore {
 
     for (const session of downgraded) {
       this.sessions.set(session.id, session);
+      this.lastHeartbeatAt.delete(session.id);
+      this.lastClientUpdatedAt.delete(session.id);
       this.emit({ type: 'SESSION_UPSERT', payload: session });
     }
 
@@ -413,6 +460,12 @@ export class DaemonStore {
 
     for (const session of mockSessions) {
       this.sessions.set(session.id, session);
+      this.lastClientUpdatedAt.delete(session.id);
+      if (session.status === 'running') {
+        this.lastHeartbeatAt.set(session.id, timestamp);
+      } else {
+        this.lastHeartbeatAt.delete(session.id);
+      }
       this.emit({ type: 'SESSION_UPSERT', payload: session });
     }
 
