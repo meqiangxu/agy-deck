@@ -103,12 +103,15 @@ export function QuickReplyTab({
       }));
       onReplyRecorded?.(targetSessionId, messageToSend, response.repliedAt);
     } catch (error: unknown) {
-      const message =
-        error instanceof DaemonApiError && error.isUnavailable
-          ? 'Quick Reply endpoint is not available yet on the daemon.'
-          : error instanceof Error
-            ? error.message
-            : 'Failed to send reply.';
+      const isUnavailableError =
+        error instanceof DaemonApiError &&
+        error.isUnavailable &&
+        !(error.status === 404 && error.code === 'SESSION_NOT_FOUND');
+      const message = isUnavailableError
+        ? 'Quick Reply endpoint is not available yet on the daemon.'
+        : error instanceof Error
+          ? error.message
+          : 'Failed to send reply.';
       setSubmitStateBySession((prev) => ({
         ...prev,
         [targetSessionId]: { status: 'error', message },
