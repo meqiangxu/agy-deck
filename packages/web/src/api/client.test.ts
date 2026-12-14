@@ -1,5 +1,10 @@
-import { describe, expect, it, vi } from 'vitest';
-import { type DaemonApiError, createDaemonApiClient } from './client.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DaemonApiError,
+  createDaemonApiClient,
+  fetchSessionDiff,
+  postSessionReply,
+} from './client.js';
 
 const APPROVAL_UUID = '11111111-1111-4111-8111-111111111111';
 
@@ -11,6 +16,11 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe('createDaemonApiClient', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
   it('fetches sessions and validates response schema', async () => {
     const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
       jsonResponse({
@@ -149,5 +159,272 @@ describe('createDaemonApiClient', () => {
       client.decideApproval('not-a-uuid', { decision: 'allow' }),
     ).rejects.toThrow();
     await expect(client.archiveSession('   ')).rejects.toThrow();
+  });
+
+  it('fetches session diff and posts session reply with trimmed IDs and signal', async () => {
+    const controller = new AbortController();
+    const diffPayload = {
+      sessionId: 'sess/1',
+      diff: 'diff --git a/a.ts b/a.ts\n+console.log(1);',
+      dirtyFiles: ['a.ts'],
+      untrackedFiles: [{ path: 'b.ts', content: 'export const x = 1;' }],
+    };
+    const replyPayload = {
+      ok: true,
+      sessionId: 'sess/1',
+      repliedAt: 1_700_000_000_000,
+    };
+
+    const fetchMock = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(jsonResponse(diffPayload))
+      .mockResolvedValueOnce(jsonResponse(replyPayload));
+
+    const client = createDaemonApiClient({
+      baseUrl: 'http://127.0.0.1:4099',
+      fetch: fetchMock,
+    });
+
+    const diff = await client.getSessionDiff('  sess/1  ', controller.signal);
+    expect(diff).toEqual(diffPayload);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'http://127.0.0.1:4099/api/sessions/sess%2F1/diff',
+      expect.objectContaining({
+        method: 'GET',
+        headers: { accept: 'application/json' },
+        signal: controller.signal,
+      }),
+    );
+
+    const reply = await client.postSessionReply(
+      '  sess/1  ',
+      { message: 'Fix the failing test' },
+      controller.signal,
+    );
+    expect(reply).toEqual(replyPayload);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'http://127.0.0.1:4099/api/sessions/sess%2F1/reply',
+      expect.objectContaining({
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: JSON.stringify({ message: 'Fix the failing test' }),
+        signal: controller.signal,
+      }),
+    );
+  });
+
+  it('rejects invalid session IDs and reply inputs before fetching', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>();
+    const client = createDaemonApiClient({
+      baseUrl: 'http://127.0.0.1:4099',
+      fetch: fetchMock,
+    });
+
+    await expect(client.getSessionDiff('   ')).rejects.toThrow();
+    await expect(
+      client.postSessionReply('   ', { message: 'hello' }),
+    ).rejects.toThrow();
+    await expect(
+      client.postSessionReply('sess-1', { message: '   ' }),
+    ).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('classifies 404/501 as DaemonApiError.isUnavailable for JSON and non-JSON', async () => {
+    const fetchMock = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({ error: 'Not found', code: 'NOT_FOUND' }, 404),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ error: 'Not implemented', code: 'NYI' }, 501),
+      )
+      .mockResolvedValueOnce(
+        new Response('<html>Not Found</html>', {
+          status: 404,
+          statusText: 'Not Found',
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response('Gateway error', {
+          status: 502,
+          statusText: 'Bad Gateway',
+        }),
+      );
+
+    const client = createDaemonApiClient({
+      baseUrl: 'http://127.0.0.1:4099',
+      fetch: fetchMock,
+    });
+
+    await expect(client.getSessionDiff('s-1')).rejects.toMatchObject({
+      name: 'DaemonApiError',
+      status: 404,
+      code: 'NOT_FOUND',
+      message: 'Not found',
+      isUnavailable: true,
+    } satisfies Partial<DaemonApiError>);
+
+    await expect(
+      client.postSessionReply('s-1', { message: 'hello' }),
+    ).rejects.toMatchObject({
+      name: 'DaemonApiError',
+      status: 501,
+      code: 'NYI',
+      message: 'Not implemented',
+      isUnavailable: true,
+    } satisfies Partial<DaemonApiError>);
+
+    await expect(client.getSessionDiff('s-1')).rejects.toMatchObject({
+      name: 'DaemonApiError',
+      status: 404,
+      message: 'Not Found',
+      isUnavailable: true,
+    } satisfies Partial<DaemonApiError>);
+
+    await expect(client.getSessionDiff('s-1')).rejects.toMatchObject({
+      name: 'DaemonApiError',
+      status: 502,
+      message: 'Bad Gateway',
+      isUnavailable: false,
+    } satisfies Partial<DaemonApiError>);
+
+    expect(new DaemonApiError('err', 500).isUnavailable).toBe(false);
+  });
+
+  it('throws requestJson errors for empty, non-JSON, and invalid 2xx bodies', async () => {
+    const fetchMock = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response('', { status: 200 }))
+      .mockResolvedValueOnce(new Response('not-json', { status: 200 }))
+      .mockResolvedValueOnce(jsonResponse({ unexpected: true }));
+
+    const client = createDaemonApiClient({
+      baseUrl: 'http://127.0.0.1:4099',
+      fetch: fetchMock,
+    });
+
+    await expect(client.getSessionDiff('s-1')).rejects.toThrow(
+      /Empty response body/,
+    );
+    await expect(
+      client.postSessionReply('s-1', { message: 'hi' }),
+    ).rejects.toThrow(/Invalid JSON response/);
+    await expect(client.getSessionDiff('s-1')).rejects.toThrow(
+      /Invalid daemon response schema/,
+    );
+  });
+});
+
+describe('standalone session action helpers', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('uses VITE_DAEMON_BASE_URL when options.baseUrl is omitted', async () => {
+    vi.stubEnv('VITE_DAEMON_BASE_URL', 'http://127.0.0.1:5199/');
+    const fetchMock = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          sessionId: 's-1',
+          diff: '',
+          dirtyFiles: [],
+          untrackedFiles: [],
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          sessionId: 's-1',
+          repliedAt: 1_700_000_000_000,
+        }),
+      );
+
+    await fetchSessionDiff('s-1', { fetch: fetchMock });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'http://127.0.0.1:5199/api/sessions/s-1/diff',
+      expect.objectContaining({ method: 'GET' }),
+    );
+
+    await postSessionReply(
+      's-1',
+      { message: 'Run tests' },
+      { fetch: fetchMock },
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'http://127.0.0.1:5199/api/sessions/s-1/reply',
+      expect.objectContaining({ method: 'POST' }),
+    );
+  });
+
+  it('prefers explicit options.baseUrl over VITE_DAEMON_BASE_URL', async () => {
+    vi.stubEnv('VITE_DAEMON_BASE_URL', 'http://127.0.0.1:5199');
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+      jsonResponse({
+        sessionId: 's-1',
+        diff: '',
+        dirtyFiles: [],
+        untrackedFiles: [],
+      }),
+    );
+
+    await fetchSessionDiff('s-1', {
+      baseUrl: 'http://127.0.0.1:6200/',
+      fetch: fetchMock,
+    });
+    expect(fetchMock).toHaveBeenCalledWith(
+      'http://127.0.0.1:6200/api/sessions/s-1/diff',
+      expect.objectContaining({ method: 'GET' }),
+    );
+  });
+
+  it('falls back to same-origin relative URL in browser and 127.0.0.1:4099 in Node', async () => {
+    vi.stubEnv('VITE_DAEMON_BASE_URL', '');
+    const fetchMock = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          sessionId: 's-1',
+          repliedAt: 1_700_000_000_000,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          sessionId: 's-1',
+          diff: '',
+          dirtyFiles: [],
+          untrackedFiles: [],
+        }),
+      );
+
+    await postSessionReply(
+      's-1',
+      { message: 'Browser same-origin' },
+      { fetch: fetchMock },
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/sessions/s-1/reply',
+      expect.objectContaining({ method: 'POST' }),
+    );
+
+    vi.stubGlobal('window', undefined);
+    await fetchSessionDiff('s-1', { fetch: fetchMock });
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'http://127.0.0.1:4099/api/sessions/s-1/diff',
+      expect.objectContaining({ method: 'GET' }),
+    );
   });
 });

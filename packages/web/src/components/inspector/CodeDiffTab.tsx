@@ -7,14 +7,11 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DaemonApiError, fetchSessionDiff } from '../../api/client.js';
 import {
   getSessionConflictingFiles,
   normalizeSessionDirtyFileKey,
 } from '../../lib/repo-grouping.js';
-import {
-  SessionEndpointError,
-  fetchSessionDiff,
-} from '../../lib/session-actions-api.js';
 
 export const MAX_DIFF_PREVIEW_CHARS = 100_000;
 export const MAX_UNTRACKED_PREVIEW_CHARS = 50_000;
@@ -61,10 +58,22 @@ export interface CodeDiffTabProps {
 
 type DiffLoadState =
   | { readonly status: 'idle' }
-  | { readonly status: 'loading' }
-  | { readonly status: 'loaded'; readonly data: SessionDiffResponse }
-  | { readonly status: 'unavailable'; readonly message: string }
-  | { readonly status: 'error'; readonly message: string };
+  | { readonly status: 'loading'; readonly sessionId: string }
+  | {
+      readonly status: 'loaded';
+      readonly sessionId: string;
+      readonly data: SessionDiffResponse;
+    }
+  | {
+      readonly status: 'unavailable';
+      readonly sessionId: string;
+      readonly message: string;
+    }
+  | {
+      readonly status: 'error';
+      readonly sessionId: string;
+      readonly message: string;
+    };
 
 /**
  * Displays dirty files with cross-session conflict markers and a diff preview
@@ -80,6 +89,19 @@ export function CodeDiffTab({
   });
   const abortRef = useRef<AbortController | null>(null);
 
+  const effectiveDiffState: DiffLoadState = useMemo(() => {
+    if (diffState.status === 'idle' || diffState.sessionId !== session.id) {
+      return { status: 'idle' };
+    }
+    if (
+      diffState.status === 'loaded' &&
+      diffState.data.sessionId !== session.id
+    ) {
+      return { status: 'idle' };
+    }
+    return diffState;
+  }, [diffState, session.id]);
+
   const sessionDirtyFiles = useMemo(
     () => session.dirtyFiles.filter((f) => f.trim().length > 0),
     [session.dirtyFiles],
@@ -87,11 +109,13 @@ export function CodeDiffTab({
   const dirtyFilesKey = sessionDirtyFiles.join('\0');
 
   const displayedDirtyFiles = useMemo(() => {
-    if (diffState.status === 'loaded' && diffState.data.dirtyFiles.length > 0) {
-      return diffState.data.dirtyFiles.filter((f) => f.trim().length > 0);
+    if (effectiveDiffState.status === 'loaded') {
+      return effectiveDiffState.data.dirtyFiles.filter(
+        (f) => f.trim().length > 0,
+      );
     }
     return sessionDirtyFiles;
-  }, [diffState, sessionDirtyFiles]);
+  }, [effectiveDiffState, sessionDirtyFiles]);
 
   const conflictingKeys = useMemo(
     () =>
@@ -107,7 +131,7 @@ export function CodeDiffTab({
     const controller = new AbortController();
     abortRef.current = controller;
 
-    setDiffState({ status: 'loading' });
+    setDiffState({ status: 'loading', sessionId: session.id });
 
     try {
       const data = await diffFetcher(session.id, {
@@ -116,21 +140,22 @@ export function CodeDiffTab({
       if (controller.signal.aborted) {
         return;
       }
-      setDiffState({ status: 'loaded', data });
+      setDiffState({ status: 'loaded', sessionId: session.id, data });
     } catch (error: unknown) {
       if (controller.signal.aborted) {
         return;
       }
-      if (error instanceof SessionEndpointError && error.isUnavailable) {
+      if (error instanceof DaemonApiError && error.isUnavailable) {
         setDiffState({
           status: 'unavailable',
+          sessionId: session.id,
           message: 'Diff preview endpoint is not available yet on the daemon.',
         });
         return;
       }
       const message =
         error instanceof Error ? error.message : 'Failed to load diff.';
-      setDiffState({ status: 'error', message });
+      setDiffState({ status: 'error', sessionId: session.id, message });
     }
   }, [diffFetcher, session.id]);
 
@@ -150,10 +175,10 @@ export function CodeDiffTab({
   }, [session.id, dirtyFilesKey, loadDiff]);
 
   const diffPreview = useMemo(() => {
-    if (diffState.status !== 'loaded') {
+    if (effectiveDiffState.status !== 'loaded') {
       return null;
     }
-    const { diff, untrackedFiles } = diffState.data;
+    const { diff, untrackedFiles } = effectiveDiffState.data;
     return {
       hasDiffContent: diff.trim().length > 0,
       diff: truncatePreviewText(diff, MAX_DIFF_PREVIEW_CHARS),
@@ -168,14 +193,14 @@ export function CodeDiffTab({
             : null,
       })),
     };
-  }, [diffState]);
+  }, [effectiveDiffState]);
 
   const showCleanBanner =
     displayedDirtyFiles.length === 0 &&
-    (diffState.status === 'idle' ||
-      (diffState.status === 'loaded' &&
-        diffState.data.diff.trim().length === 0 &&
-        diffState.data.untrackedFiles.length === 0));
+    (effectiveDiffState.status === 'idle' ||
+      (effectiveDiffState.status === 'loaded' &&
+        effectiveDiffState.data.diff.trim().length === 0 &&
+        effectiveDiffState.data.untrackedFiles.length === 0));
 
   return (
     <div className="flex h-full flex-col gap-4">
@@ -188,11 +213,11 @@ export function CodeDiffTab({
           onClick={() => {
             void loadDiff();
           }}
-          disabled={diffState.status === 'loading'}
+          disabled={effectiveDiffState.status === 'loading'}
           className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50"
         >
           <RefreshCw
-            className={`h-3.5 w-3.5 ${diffState.status === 'loading' ? 'animate-spin' : ''}`}
+            className={`h-3.5 w-3.5 ${effectiveDiffState.status === 'loading' ? 'animate-spin' : ''}`}
             aria-hidden="true"
           />
           Refresh
@@ -242,7 +267,7 @@ export function CodeDiffTab({
         </ul>
       )}
 
-      {diffState.status === 'loading' && (
+      {effectiveDiffState.status === 'loading' && (
         <div
           className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-4 text-sm text-slate-300"
           role="status"
@@ -255,20 +280,24 @@ export function CodeDiffTab({
         </div>
       )}
 
-      {diffState.status === 'unavailable' && (
+      {effectiveDiffState.status === 'unavailable' && (
         <div className="rounded-lg border border-amber-500/30 bg-amber-950/20 p-4 text-sm text-amber-200">
           <p className="font-medium">Diff preview unavailable</p>
-          <p className="mt-1 text-xs text-amber-300/80">{diffState.message}</p>
+          <p className="mt-1 text-xs text-amber-300/80">
+            {effectiveDiffState.message}
+          </p>
         </div>
       )}
 
-      {diffState.status === 'error' && (
+      {effectiveDiffState.status === 'error' && (
         <div
           className="rounded-lg border border-rose-500/40 bg-rose-950/30 p-4 text-sm text-rose-200"
           role="alert"
         >
           <p className="font-medium">Failed to load diff</p>
-          <p className="mt-1 text-xs text-rose-300/80">{diffState.message}</p>
+          <p className="mt-1 text-xs text-rose-300/80">
+            {effectiveDiffState.message}
+          </p>
         </div>
       )}
 

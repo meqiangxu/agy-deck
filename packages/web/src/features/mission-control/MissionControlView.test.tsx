@@ -295,4 +295,108 @@ describe('MissionControlView integration', () => {
     ).not.toBeInTheDocument();
     expect(groupSpy).toHaveBeenCalledTimes(callsAfterMount);
   });
+
+  it('excludes hidden archived sessions from SessionBoard badge and shows All sessions are archived in both modes', async () => {
+    const user = userEvent.setup();
+    const s1 = makeSession({
+      id: 'arch-1',
+      title: 'Archived One',
+      status: 'archived',
+    });
+    const s2 = makeSession({
+      id: 'arch-2',
+      title: 'Archived Two',
+      status: 'archived',
+    });
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [s1, s2], approvals: [] },
+      });
+    });
+
+    render(<MissionControlView />);
+
+    const boardHeader = screen.getByRole('heading', {
+      name: 'Session Board',
+    }).parentElement;
+    expect(boardHeader).not.toBeNull();
+    if (boardHeader) {
+      expect(within(boardHeader).getByText('0')).toBeInTheDocument();
+    }
+    expect(screen.getByText('All sessions are archived')).toBeInTheDocument();
+    expect(screen.queryByTestId('lane-running')).not.toBeInTheDocument();
+
+    // Repo mode also displays All sessions are archived when showArchived is
+    // false.
+    await user.click(screen.getByRole('button', { name: 'Repo' }));
+    expect(screen.getByText('All sessions are archived')).toBeInTheDocument();
+
+    // Toggling Show Archived reveals archived sessions and updates badge count.
+    await user.click(screen.getByRole('button', { name: 'Show Archived (2)' }));
+    if (boardHeader) {
+      expect(within(boardHeader).getByText('2')).toBeInTheDocument();
+    }
+    expect(screen.getByTestId('session-card-arch-1')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Status' }));
+    expect(screen.getByTestId('lane-archived')).toBeInTheDocument();
+    expect(screen.getByTestId('session-card-arch-1')).toBeInTheDocument();
+  });
+
+  it('suppresses Enter-to-approve when isNewSessionModalOpen is true', async () => {
+    const s1 = makeSession({
+      id: 's1',
+      title: 'Blocked Session',
+      status: 'blocked',
+    });
+    const approval = makeApproval({ sessionId: 's1' });
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [s1], approvals: [approval] },
+      });
+      dashboardStore.getState().setNewSessionModalOpen(true);
+    });
+
+    render(<MissionControlView />);
+
+    expect(
+      screen.queryByText(/to approve top request/i),
+    ).not.toBeInTheDocument();
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Closing modal restores Enter-to-approve even while InspectorDrawer is
+    // selected.
+    act(() => {
+      dashboardStore.getState().setNewSessionModalOpen(false);
+      dashboardStore.getState().selectSession('s1');
+    });
+
+    expect(screen.getByText(/to approve top request/i)).toBeInTheDocument();
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    );
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringMatching(
+          new RegExp(`/api/approvals/${approval.id}/decide$`),
+        ),
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+  });
 });

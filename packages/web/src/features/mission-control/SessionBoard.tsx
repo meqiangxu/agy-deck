@@ -47,6 +47,8 @@ export const SessionBoard = memo(function SessionBoard({
     () => sessions.filter((session) => session.status === 'archived').length,
     [sessions],
   );
+  const activeCount = sessions.length - archivedCount;
+  const visibleCount = showArchived ? sessions.length : activeCount;
   const groups: SessionGroup[] = useMemo(
     () =>
       groupBy === 'status'
@@ -117,7 +119,7 @@ export const SessionBoard = memo(function SessionBoard({
             Session Board
           </h2>
           <span className="rounded-full bg-slate-800 px-2 py-0.5 text-xs text-slate-300">
-            {sessions.length}
+            {visibleCount}
           </span>
         </div>
 
@@ -183,6 +185,15 @@ export const SessionBoard = memo(function SessionBoard({
             Start an agy CLI session or spawn one to see live status here.
           </p>
         </div>
+      ) : visibleCount === 0 ? (
+        <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-8 text-center">
+          <p className="text-sm font-medium text-slate-300">
+            All sessions are archived
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Enable Show Archived to inspect archived sessions.
+          </p>
+        </div>
       ) : groupBy === 'status' ? (
         <div className="space-y-6">
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -221,15 +232,6 @@ export const SessionBoard = memo(function SessionBoard({
               {renderGroupCardList(archivedGroup)}
             </div>
           ) : null}
-        </div>
-      ) : groups.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-8 text-center">
-          <p className="text-sm font-medium text-slate-300">
-            All sessions are archived
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            Enable Show Archived to inspect archived sessions by repository.
-          </p>
         </div>
       ) : (
         <div className="space-y-4">

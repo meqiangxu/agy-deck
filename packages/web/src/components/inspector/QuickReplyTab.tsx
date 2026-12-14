@@ -5,10 +5,7 @@ import {
 } from '@agy-deck/shared';
 import { AlertCircle, CheckCircle2, Loader2, Send } from 'lucide-react';
 import { type KeyboardEvent, useState } from 'react';
-import {
-  SessionEndpointError,
-  postSessionReply,
-} from '../../lib/session-actions-api.js';
+import { DaemonApiError, postSessionReply } from '../../api/client.js';
 
 /** Signature for sending a quick reply (injectable for tests / #12). */
 export type SessionReplySender = (
@@ -107,7 +104,7 @@ export function QuickReplyTab({
       onReplyRecorded?.(targetSessionId, messageToSend, response.repliedAt);
     } catch (error: unknown) {
       const message =
-        error instanceof SessionEndpointError && error.isUnavailable
+        error instanceof DaemonApiError && error.isUnavailable
           ? 'Quick Reply endpoint is not available yet on the daemon.'
           : error instanceof Error
             ? error.message

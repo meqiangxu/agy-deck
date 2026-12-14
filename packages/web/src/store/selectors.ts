@@ -25,13 +25,23 @@ export function selectOrderedApprovals(
   });
 }
 
-/** Returns pending approvals sorted newest-first. */
-export function selectPendingApprovals(
-  approvals: Record<string, ApprovalRequest>,
+/** Filters pending approvals and sorts them oldest-first (FIFO). */
+export function getPendingApprovals(
+  approvals: readonly ApprovalRequest[],
 ): ApprovalRequest[] {
-  return selectOrderedApprovals(approvals).filter(
-    (approval) => approval.status === 'pending',
-  );
+  return approvals
+    .filter((approval) => approval.status === 'pending')
+    .sort(
+      (left, right) =>
+        left.createdAt - right.createdAt || left.id.localeCompare(right.id),
+    );
+}
+
+/** Returns pending approvals sorted oldest-first (FIFO). */
+export function selectPendingApprovals(
+  approvals: Readonly<Record<string, ApprovalRequest>>,
+): ApprovalRequest[] {
+  return getPendingApprovals(Object.values(approvals));
 }
 
 /** Returns non-archived sessions with one or more dirty files. */

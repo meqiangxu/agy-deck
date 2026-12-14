@@ -6,7 +6,6 @@ import { useDashboardStore } from '../store/dashboard-store.js';
 import {
   selectPendingApprovalCount,
   selectReviewSessions,
-  selectSessionCount,
 } from '../store/selectors.js';
 import { ReposWorktreesView } from './repos/ReposWorktreesView.js';
 
@@ -52,8 +51,11 @@ function SessionPreviewRow({
 }
 
 function MissionControlWorkspaceView() {
-  const sessionCount = useDashboardStore((state) =>
-    selectSessionCount(state.sessions),
+  const activeSessionCount = useDashboardStore(
+    (state) =>
+      Object.values(state.sessions).filter(
+        (session) => session.status !== 'archived',
+      ).length,
   );
   const pendingApprovalCount = useDashboardStore((state) =>
     selectPendingApprovalCount(state.approvals),
@@ -67,8 +69,8 @@ function MissionControlWorkspaceView() {
             Mission Control
           </h1>
           <p className="text-sm text-zinc-400">
-            {sessionCount} active session(s) · {pendingApprovalCount} pending
-            approval(s)
+            {activeSessionCount} active session(s) · {pendingApprovalCount}{' '}
+            pending approval(s)
           </p>
         </div>
       </div>

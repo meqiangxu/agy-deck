@@ -22,7 +22,7 @@ export function InspectorHeader({
 }: InspectorHeaderProps) {
   const displayTitle =
     session.title.trim().length > 0 ? session.title : session.id;
-  const conflictCount = session.conflictWithSessionIds.length;
+  const conflictCount = new Set(session.conflictWithSessionIds).size;
   const parentId = session.parentSessionId;
   const canNavigateToParent =
     parentId !== undefined &&

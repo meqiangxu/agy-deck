@@ -1,4 +1,4 @@
-import { type SessionState } from '@agy-deck/shared';
+import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
 import {
   act,
   cleanup,
@@ -6,6 +6,7 @@ import {
   render,
   screen,
 } from '@testing-library/react';
+import { userEvent } from '@testing-library/user-event';
 import { Profiler } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App.js';
@@ -188,10 +189,11 @@ describe('App 4-zone layout', () => {
     );
 
     expect(orderedSessionsSpy).not.toHaveBeenCalled();
-    expect(pendingApprovalsSpy).not.toHaveBeenCalled();
+    expect(pendingApprovalsSpy).toHaveBeenCalledTimes(1);
 
     topBarRenders.mockClear();
     sidebarRenders.mockClear();
+    pendingApprovalsSpy.mockClear();
 
     // Heartbeat that leaves counts unchanged
     act(() => {
@@ -225,5 +227,63 @@ describe('App 4-zone layout', () => {
 
     expect(topBarRenders).toHaveBeenCalledTimes(1);
     expect(sidebarRenders).not.toHaveBeenCalled();
+  });
+
+  it('excludes archived sessions from MainWorkspace active session count', () => {
+    const running = makeSession('run-1', { status: 'running' });
+    const archived = makeSession('arch-1', { status: 'archived' });
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [running, archived], approvals: [] },
+      });
+    });
+
+    render(<App connectWs={false} />);
+
+    expect(screen.getByText(/1 active session\(s\)/)).toBeInTheDocument();
+  });
+
+  it('closes only ApprovalCard Reject form on Escape while InspectorDrawer stays open', async () => {
+    const user = userEvent.setup();
+    const session = makeSession('s-1', {
+      title: 'Blocked Session',
+      status: 'blocked',
+    });
+    const approval: ApprovalRequest = {
+      id: '00000000-0000-4000-8000-000000000054',
+      sessionId: 's-1',
+      cwd: '/workspace/s-1',
+      toolName: 'Bash',
+      toolInput: { command: 'pnpm test' },
+      status: 'pending',
+      createdAt: 1_700_000_000_000,
+    };
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [session], approvals: [approval] },
+      });
+      dashboardStore.getState().selectSession('s-1');
+    });
+
+    render(<App connectWs={false} />);
+
+    expect(
+      screen.getByRole('dialog', { name: 'Session Inspector' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Reject' }));
+    const reasonInput = screen.getByLabelText('Rejection reason');
+    reasonInput.focus();
+
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByLabelText('Rejection reason')).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('dialog', { name: 'Session Inspector' }),
+    ).toBeInTheDocument();
   });
 });

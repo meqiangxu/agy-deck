@@ -68,7 +68,6 @@ export interface DashboardActions {
   setLastError: (error: string | null) => void;
   setActiveView: (view: DashboardView) => void;
   selectSession: (sessionId: string | null, tab?: InspectorTab) => void;
-  openInspector: (sessionId: string, tab?: InspectorTab) => void;
   setInspectorTab: (tab: InspectorTab) => void;
   closeInspector: () => void;
   recordQuickReply: (
@@ -153,38 +152,52 @@ function formatErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+interface HydrateStateOptions {
+  readonly clearLastError: boolean;
+}
+
 function buildHydratedState(
   state: DashboardState,
   snapshot: InitStatePayload,
+  options: HydrateStateOptions,
 ): Partial<DashboardState> {
   const nextSessions = indexById(snapshot.sessions);
   const nextApprovals = indexById(snapshot.approvals);
-  let nextActivity: Record<string, readonly SessionActivityEntry[]> | null =
-    null;
+  const nextActivity: Record<string, readonly SessionActivityEntry[]> = {};
+  let activityChanged =
+    Object.keys(state.activityBySessionId).length !== snapshot.sessions.length;
 
   for (const session of snapshot.sessions) {
     const prevSession = state.sessions[session.id];
     const existingLog =
-      (nextActivity ?? state.activityBySessionId)[session.id] ??
-      EMPTY_SESSION_ACTIVITIES;
+      state.activityBySessionId[session.id] ?? EMPTY_SESSION_ACTIVITIES;
     const updatedLog = appendSessionActivity(existingLog, prevSession, session);
-    if (updatedLog !== existingLog) {
-      nextActivity ??= { ...state.activityBySessionId };
-      nextActivity[session.id] = updatedLog;
+    nextActivity[session.id] = updatedLog;
+    if (
+      updatedLog !== existingLog ||
+      !Object.hasOwn(state.activityBySessionId, session.id)
+    ) {
+      activityChanged = true;
     }
   }
 
   const selectedExists =
     state.selectedSessionId !== null &&
     Object.hasOwn(nextSessions, state.selectedSessionId);
+  const handoffExists =
+    state.handoffSessionId !== null &&
+    Object.hasOwn(nextSessions, state.handoffSessionId);
 
   return {
     sessions: nextSessions,
     approvals: nextApprovals,
-    activityBySessionId: nextActivity ?? state.activityBySessionId,
+    activityBySessionId: activityChanged
+      ? nextActivity
+      : state.activityBySessionId,
     hasHydrated: true,
-    lastError: null,
+    ...(options.clearLastError ? { lastError: null } : {}),
     selectedSessionId: selectedExists ? state.selectedSessionId : null,
+    handoffSessionId: handoffExists ? state.handoffSessionId : null,
     submittingApprovalIds: pruneByKeys(
       state.submittingApprovalIds,
       (id) => nextApprovals[id]?.status === 'pending',
@@ -204,23 +217,41 @@ function buildHydratedState(
 
 /** Creates an isolated vanilla Zustand store instance for the dashboard. */
 export function createDashboardStore(): StoreApi<DashboardStore> {
+  let wsEventSeq = 0;
+  let latestRefreshToken = 0;
+
   return createStore<DashboardStore>((set, get) => ({
     ...createInitialState(),
 
     hydrateSnapshot: (snapshot) => {
-      set((state) => buildHydratedState(state, snapshot));
+      latestRefreshToken += 1;
+      set((state) =>
+        buildHydratedState(state, snapshot, { clearLastError: true }),
+      );
     },
 
     applyWsEvent: (event) => {
       switch (event.type) {
         case 'INIT_STATE': {
-          set((state) => buildHydratedState(state, event.payload));
+          wsEventSeq += 1;
+          set((state) =>
+            buildHydratedState(state, event.payload, {
+              clearLastError: true,
+            }),
+          );
           break;
         }
         case 'SESSION_UPSERT': {
           const session = event.payload;
           set((state) => {
             const prevSession = state.sessions[session.id];
+            if (
+              prevSession !== undefined &&
+              session.updatedAt < prevSession.updatedAt
+            ) {
+              return state;
+            }
+            wsEventSeq += 1;
             const existingLog =
               state.activityBySessionId[session.id] ?? EMPTY_SESSION_ACTIVITIES;
             const updatedLog = appendSessionActivity(
@@ -250,16 +281,24 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
         }
         case 'APPROVAL_CREATED': {
           const approval = event.payload;
-          set((state) => ({
-            approvals: {
-              ...state.approvals,
-              [approval.id]: approval,
-            },
-          }));
+          set((state) => {
+            const existing = state.approvals[approval.id];
+            if (existing !== undefined && existing.status !== 'pending') {
+              return state;
+            }
+            wsEventSeq += 1;
+            return {
+              approvals: {
+                ...state.approvals,
+                [approval.id]: approval,
+              },
+            };
+          });
           break;
         }
         case 'APPROVAL_RESOLVED': {
           const resolved = event.payload;
+          wsEventSeq += 1;
           set((state) => {
             const existing = state.approvals[resolved.id];
             const nextApproval: ApprovalRequest = existing
@@ -304,13 +343,6 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
       }));
     },
 
-    openInspector: (sessionId, tab = 'activity') => {
-      set({
-        selectedSessionId: sessionId,
-        inspectorTab: tab,
-      });
-    },
-
     setInspectorTab: (inspectorTab) => {
       set({ inspectorTab });
     },
@@ -352,8 +384,16 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
     },
 
     refreshSnapshot: async () => {
+      const seqAtStart = wsEventSeq;
+      latestRefreshToken += 1;
+      const refreshToken = latestRefreshToken;
       const snapshot = await fetchSessions();
-      get().hydrateSnapshot(snapshot);
+      if (wsEventSeq !== seqAtStart || refreshToken !== latestRefreshToken) {
+        return;
+      }
+      set((state) =>
+        buildHydratedState(state, snapshot, { clearLastError: false }),
+      );
     },
 
     decideApproval: async (id, payload) => {
@@ -444,6 +484,8 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
     },
 
     reset: () => {
+      wsEventSeq += 1;
+      latestRefreshToken += 1;
       set(createInitialState());
     },
   }));

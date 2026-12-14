@@ -1,4 +1,5 @@
 import { type SessionState } from '@agy-deck/shared';
+import { StatusBadge } from '../../components/common/StatusBadge.js';
 
 export interface ErrorSessionCardProps {
   session: SessionState;
@@ -27,9 +28,7 @@ export function ErrorSessionCard({
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="rounded bg-red-500/20 px-2 py-0.5 text-xs font-semibold text-red-300">
-              Error
-            </span>
+            <StatusBadge status="error" className="shrink-0" />
             <span className="truncate text-sm font-semibold text-slate-100">
               {title}
             </span>

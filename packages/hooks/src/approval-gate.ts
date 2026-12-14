@@ -9,7 +9,7 @@ import {
 import {
   requestApprovalFromDaemon,
   resolveApprovalEndpoint,
-  resolveApprovalTimeoutMs,
+  resolveExplicitApprovalTimeoutMs,
 } from './approval-gate/transport.js';
 import {
   type ApprovalGateOptions,
@@ -33,6 +33,7 @@ export {
   requestApprovalFromDaemon,
   resolveApprovalEndpoint,
   resolveApprovalTimeoutMs,
+  resolveExplicitApprovalTimeoutMs,
 } from './approval-gate/transport.js';
 export {
   APPROVAL_FALLBACK_MODES,
@@ -137,7 +138,7 @@ export async function runApprovalGate(
     ...(options?.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
     env,
   });
-  const timeoutMs = resolveApprovalTimeoutMs({
+  const explicitTimeoutMs = resolveExplicitApprovalTimeoutMs({
     ...(options?.timeoutMs !== undefined
       ? { timeoutMs: options.timeoutMs }
       : {}),
@@ -151,7 +152,10 @@ export async function runApprovalGate(
   try {
     transportResult = await transport(request, {
       endpoint,
-      timeoutMs,
+      env,
+      ...(explicitTimeoutMs !== undefined
+        ? { timeoutMs: explicitTimeoutMs }
+        : {}),
       ...(signal !== undefined ? { signal } : {}),
     });
   } catch {

@@ -54,7 +54,11 @@ interface PendingResolverEntry {
 }
 
 function validateDefaultTimeoutMs(value: number): number {
-  if (!Number.isInteger(value) || value < 1) {
+  if (
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > DEFAULT_APPROVAL_TIMEOUT_MS
+  ) {
     throw new RangeError(`Invalid defaultTimeoutMs: ${String(value)}`);
   }
   return value;
@@ -94,7 +98,11 @@ export class ApprovalQueue {
 
   /** Returns true if an active waiter exists for the given approval ID. */
   hasPending(approvalId: string): boolean {
-    return this.pendingResolvers.has(approvalId);
+    const parsedId = approvalIdSchema.safeParse(approvalId);
+    if (!parsedId.success) {
+      return false;
+    }
+    return this.pendingResolvers.has(parsedId.data);
   }
 
   /**
@@ -112,19 +120,14 @@ export class ApprovalQueue {
       return Promise.reject(new ApprovalAbortedError());
     }
 
-    const normalized = approvalWaitRequestSchema.parse(input);
-    const approvalId = this.generateId();
-    this.store.createPendingApproval({
-      id: approvalId,
-      sessionId: normalized.sessionId,
-      cwd: normalized.cwd,
-      toolName: normalized.toolName,
-      toolInput: normalized.toolInput,
-    });
-
-    const timeoutMs = normalized.timeoutMs ?? this.defaultTimeoutMs;
-
     return new Promise<ApprovalWaitResponse>((resolve) => {
+      const normalized = approvalWaitRequestSchema.parse(input);
+      const approvalId = approvalIdSchema.parse(this.generateId());
+      if (this.pendingResolvers.has(approvalId)) {
+        throw new Error(`Approval "${approvalId}" already exists`);
+      }
+
+      const timeoutMs = normalized.timeoutMs ?? this.defaultTimeoutMs;
       const timer = setTimeout(() => {
         this.settleAsTimeout(approvalId, TIMEOUT_REASON);
       }, timeoutMs);
@@ -149,9 +152,29 @@ export class ApprovalQueue {
 
       if (signal && onAbort) {
         signal.addEventListener('abort', onAbort, { once: true });
-        if (signal.aborted) {
-          this.settleAsTimeout(approvalId, DISCONNECT_REASON);
+      }
+
+      try {
+        this.store.createPendingApproval({
+          id: approvalId,
+          sessionId: normalized.sessionId,
+          cwd: normalized.cwd,
+          toolName: normalized.toolName,
+          toolInput: normalized.toolInput,
+        });
+      } catch (error) {
+        if (!entry.settled) {
+          entry.settled = true;
+          if (this.pendingResolvers.get(approvalId) === entry) {
+            this.pendingResolvers.delete(approvalId);
+          }
+          cleanupEntryResources(entry);
         }
+        throw error;
+      }
+
+      if (!entry.settled && signal?.aborted) {
+        this.settleAsTimeout(approvalId, DISCONNECT_REASON);
       }
     });
   }
@@ -205,11 +228,8 @@ export class ApprovalQueue {
    */
   expireOrphanedApprovals(reason = 'Daemon restarted'): number {
     let expiredCount = 0;
-    for (const approval of this.store.getSnapshot().approvals) {
-      if (
-        approval.status === 'pending' &&
-        !this.pendingResolvers.has(approval.id)
-      ) {
+    for (const approval of this.store.getPendingApprovals()) {
+      if (!this.pendingResolvers.has(approval.id)) {
         const result = this.store.resolveApproval(approval.id, {
           status: 'timeout',
           reason,

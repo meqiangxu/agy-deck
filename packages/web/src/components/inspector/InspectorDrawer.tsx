@@ -83,7 +83,7 @@ function InspectorDrawerContent({
   const isNewSessionModalOpen = useDashboardStore(
     (s) => s.isNewSessionModalOpen,
   );
-  const openInspector = useDashboardStore((s) => s.openInspector);
+  const selectSession = useDashboardStore((s) => s.selectSession);
   const setInspectorTab = useDashboardStore((s) => s.setInspectorTab);
   const closeInspector = useDashboardStore((s) => s.closeInspector);
   const recordQuickReply = useDashboardStore((s) => s.recordQuickReply);
@@ -98,9 +98,14 @@ function InspectorDrawerContent({
     }
 
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        closeInspector();
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        event.isComposing
+      ) {
+        return;
       }
+      closeInspector();
     };
 
     window.addEventListener('keydown', handleKeyDown);
@@ -178,7 +183,7 @@ function InspectorDrawerContent({
             session={session}
             parentSession={parentSession}
             onSelectSession={(parentId) => {
-              openInspector(parentId, inspectorTab);
+              selectSession(parentId);
             }}
             onClose={closeInspector}
           />
@@ -230,7 +235,11 @@ function InspectorDrawerContent({
               <InspectorActivityPanel sessionId={session.id} />
             )}
             {inspectorTab === 'diff' && (
-              <InspectorDiffPanel session={session} diffFetcher={diffFetcher} />
+              <InspectorDiffPanel
+                key={session.id}
+                session={session}
+                diffFetcher={diffFetcher}
+              />
             )}
             {inspectorTab === 'reply' && (
               <QuickReplyTab

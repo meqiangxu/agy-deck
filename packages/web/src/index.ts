@@ -4,10 +4,13 @@ export {
   archiveSession,
   createDaemonApiClient,
   decideApproval,
+  fetchSessionDiff,
   fetchSessions,
+  postSessionReply,
   seedMockData,
   type DaemonApiClient,
   type DaemonApiClientOptions,
+  type SessionActionRequestOptions,
 } from './api/client.js';
 export {
   StatusBadge,
@@ -75,15 +78,12 @@ export {
 } from './features/mission-control/SessionCard.js';
 export {
   type ContextUsageLevel,
-  type FormattedToolInput,
   type MissionControlGroupBy,
   type SessionGroup,
   type StatusLaneId,
   clampContextUsagePct,
-  formatToolInput,
   getContextUsageLevel,
   getErrorSessions,
-  getPendingApprovals,
   getStatusLane,
   groupSessionsByRepo,
   groupSessionsByStatus,
@@ -99,7 +99,6 @@ export {
   appendSessionActivity,
   buildSessionTimeline,
   createReplyActivityEntry,
-  formatToolInputSummary,
 } from './lib/activity-feed.js';
 export {
   type BuildRepoWorktreeOptions,
@@ -110,16 +109,17 @@ export {
   type WorktreeGroup,
   buildRepoWorktreeModel,
   findSessionForDirtyFile,
+  getBaseName,
   getSessionConflictingFiles,
   normalizePosixPath,
   normalizeSessionDirtyFileKey,
 } from './lib/repo-grouping.js';
 export {
-  type SessionActionRequestOptions,
-  SessionEndpointError,
-  fetchSessionDiff,
-  postSessionReply,
-} from './lib/session-actions-api.js';
+  type FormattedToolInput,
+  formatToolInput,
+  formatToolInputSummary,
+  safeFormatToolInputJson,
+} from './lib/tool-input.js';
 export {
   createDashboardStore,
   dashboardStore,
@@ -133,6 +133,7 @@ export {
   type InspectorTab,
 } from './store/dashboard-store.js';
 export {
+  getPendingApprovals,
   selectDashboardCounts,
   selectOrderedApprovals,
   selectOrderedSessions,
