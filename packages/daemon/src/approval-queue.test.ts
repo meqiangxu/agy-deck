@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { type WsEvent } from '@agy-deck/shared';
+import { DEFAULT_APPROVAL_TIMEOUT_MS, type WsEvent } from '@agy-deck/shared';
 import {
   ApprovalAbortedError,
   ApprovalQueue,
@@ -212,12 +212,32 @@ describe('DaemonStore approval lifecycle', () => {
 describe('ApprovalQueue', () => {
   it('validates defaultTimeoutMs in constructor', () => {
     const { store } = createStoreContext();
+    expect(
+      () => new ApprovalQueue({ store, defaultTimeoutMs: 1 }),
+    ).not.toThrow();
+    expect(
+      () =>
+        new ApprovalQueue({
+          store,
+          defaultTimeoutMs: DEFAULT_APPROVAL_TIMEOUT_MS,
+        }),
+    ).not.toThrow();
     expect(() => new ApprovalQueue({ store, defaultTimeoutMs: 0 })).toThrow(
       RangeError,
     );
     expect(() => new ApprovalQueue({ store, defaultTimeoutMs: 1.5 })).toThrow(
       RangeError,
     );
+    expect(
+      () =>
+        new ApprovalQueue({
+          store,
+          defaultTimeoutMs: DEFAULT_APPROVAL_TIMEOUT_MS + 1,
+        }),
+    ).toThrow(RangeError);
+    expect(
+      () => new ApprovalQueue({ store, defaultTimeoutMs: 2_147_483_648 }),
+    ).toThrow(RangeError);
   });
 
   it('resolves waitForApproval on allow and deny with reason', async () => {

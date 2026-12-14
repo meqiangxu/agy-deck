@@ -21,6 +21,7 @@ export {
   resolveApprovalEndpoint,
   resolveApprovalFallbackMode,
   resolveApprovalTimeoutMs,
+  resolveExplicitApprovalTimeoutMs,
   runApprovalGate,
   serializeHookDecisionOutput,
   toHookDecisionOutput,

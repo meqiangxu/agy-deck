@@ -130,8 +130,12 @@ function validatePort(port: number): number {
   return port;
 }
 
-function validatePositiveInt(value: number, name: string): number {
-  if (!Number.isInteger(value) || value < 1) {
+function validatePositiveInt(
+  value: number,
+  name: string,
+  max: number = Number.MAX_SAFE_INTEGER,
+): number {
+  if (!Number.isInteger(value) || value < 1 || value > max) {
     throw new RangeError(`Invalid ${name}: ${String(value)}`);
   }
   return value;
@@ -255,13 +259,17 @@ export function resolveDaemonConfig(
 
   const approvalTimeoutMs =
     options.approvalTimeoutMs !== undefined
-      ? validatePositiveInt(options.approvalTimeoutMs, 'approvalTimeoutMs')
+      ? validatePositiveInt(
+          options.approvalTimeoutMs,
+          'approvalTimeoutMs',
+          DEFAULT_APPROVAL_TIMEOUT_MS,
+        )
       : parseIntegerOption(
           env.AGY_DECK_APPROVAL_TIMEOUT_MS,
           DEFAULT_APPROVAL_TIMEOUT_MS,
           'AGY_DECK_APPROVAL_TIMEOUT_MS',
           1,
-          Number.MAX_SAFE_INTEGER,
+          DEFAULT_APPROVAL_TIMEOUT_MS,
         );
 
   return {

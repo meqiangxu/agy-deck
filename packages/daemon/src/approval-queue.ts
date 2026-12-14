@@ -54,7 +54,11 @@ interface PendingResolverEntry {
 }
 
 function validateDefaultTimeoutMs(value: number): number {
-  if (!Number.isInteger(value) || value < 1) {
+  if (
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > DEFAULT_APPROVAL_TIMEOUT_MS
+  ) {
     throw new RangeError(`Invalid defaultTimeoutMs: ${String(value)}`);
   }
   return value;

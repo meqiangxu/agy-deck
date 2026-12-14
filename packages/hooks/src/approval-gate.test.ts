@@ -641,15 +641,18 @@ describe('runApprovalGate & requestApprovalFromDaemon integration', () => {
     }
   });
 
-  it('preserves timeout precedence options > env > payload > default', async () => {
+  it('preserves timeout precedence options > env > payload > omitted', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
     const capturedTimeouts: number[] = [];
     const server = await startHttpServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
       req.on('end', () => {
-        const parsed = approvalWaitRequestSchema.parse(
-          JSON.parse(Buffer.concat(chunks).toString('utf8')),
-        );
+        const rawJson = JSON.parse(
+          Buffer.concat(chunks).toString('utf8'),
+        ) as Record<string, unknown>;
+        capturedBodies.push(rawJson);
+        const parsed = approvalWaitRequestSchema.parse(rawJson);
         capturedTimeouts.push(parsed.timeoutMs ?? -1);
         const delayMs = parsed.timeoutMs === 120 ? 60 : 5;
         setTimeout(() => {
@@ -730,6 +733,38 @@ describe('runApprovalGate & requestApprovalFromDaemon integration', () => {
       );
       expect(r6.ok).toBe(true);
       expect(capturedTimeouts.at(-1)).toBe(DEFAULT_APPROVAL_TIMEOUT_MS);
+
+      // 7. Omits timeoutMs when no option, env, or payload timeout is set,
+      // even if process.env is stubbed while env: {} is passed.
+      vi.stubEnv('AGY_DECK_APPROVAL_TIMEOUT_MS', '999');
+      try {
+        const r7 = await requestApprovalFromDaemon(payload, {
+          endpoint,
+          env: {},
+        });
+        expect(r7.ok).toBe(true);
+        const r7Body = capturedBodies.at(-1);
+        expect(r7Body).toBeDefined();
+        if (r7Body) {
+          expect(Object.hasOwn(r7Body, 'timeoutMs')).toBe(false);
+        }
+
+        const gateUnsetOut = createCaptureWritable();
+        const gateUnsetRes = await runApprovalGate({
+          stdin: createStdinStream(JSON.stringify(payload)),
+          stdout: gateUnsetOut.stream,
+          baseUrl: server.baseUrl,
+          env: {},
+        });
+        expect(gateUnsetRes.outcome).toBe('decided');
+        const gateUnsetBody = capturedBodies.at(-1);
+        expect(gateUnsetBody).toBeDefined();
+        if (gateUnsetBody) {
+          expect(Object.hasOwn(gateUnsetBody, 'timeoutMs')).toBe(false);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
     } finally {
       await stopHttpServer(server.server);
     }
