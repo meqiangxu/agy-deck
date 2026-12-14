@@ -468,6 +468,233 @@ describe('InspectorDrawer', () => {
     );
   });
 
+  it('aborts in-flight CodeDiffTab fetch on rapid session switch', async () => {
+    const s1 = makeSession({ id: 's-1', dirtyFiles: ['a.ts'] });
+    const s2 = makeSession({ id: 's-2', dirtyFiles: ['b.ts'] });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1, s2], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('s-1', 'diff');
+
+    const signals: AbortSignal[] = [];
+    let resolveFirst!: (val: {
+      sessionId: string;
+      diff: string;
+      dirtyFiles: string[];
+      untrackedFiles: [];
+    }) => void;
+    let resolveSecond!: (val: {
+      sessionId: string;
+      diff: string;
+      dirtyFiles: string[];
+      untrackedFiles: [];
+    }) => void;
+
+    const diffFetcher = vi
+      .fn()
+      .mockImplementationOnce(
+        (_id: string, options?: { signal?: AbortSignal }) => {
+          if (options?.signal) {
+            signals.push(options.signal);
+          }
+          return new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        },
+      )
+      .mockImplementationOnce(
+        (_id: string, options?: { signal?: AbortSignal }) => {
+          if (options?.signal) {
+            signals.push(options.signal);
+          }
+          return new Promise((resolve) => {
+            resolveSecond = resolve;
+          });
+        },
+      );
+
+    render(<InspectorDrawer diffFetcher={diffFetcher} />);
+
+    expect(signals[0]?.aborted).toBe(false);
+
+    act(() => {
+      dashboardStore.getState().selectSession('s-2', 'diff');
+    });
+
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+
+    await act(async () => {
+      resolveFirst({
+        sessionId: 's-1',
+        diff: '--- a/stale.ts\n+++ b/stale.ts\n@@ -1 +1 @@\n-old\n+stale',
+        dirtyFiles: ['stale.ts'],
+        untrackedFiles: [],
+      });
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      resolveSecond({
+        sessionId: 's-2',
+        diff: '--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-old\n+fresh',
+        dirtyFiles: ['b.ts'],
+        untrackedFiles: [],
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId('diff-preview-panel')).toHaveTextContent(
+      '+fresh',
+    );
+    expect(screen.getByTestId('diff-preview-panel')).not.toHaveTextContent(
+      '+stale',
+    );
+  });
+
+  it('handles CodeDiffTab Refresh returning empty dirtyFiles for clean and dirty sessions', async () => {
+    const user = userEvent.setup();
+    const cleanSession = makeSession({ id: 'clean-1', dirtyFiles: [] });
+    const dirtySession = makeSession({
+      id: 'dirty-1',
+      dirtyFiles: ['src/a.ts'],
+    });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [cleanSession, dirtySession], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('clean-1', 'diff');
+
+    const diffFetcher = vi.fn((sessionId: string) =>
+      Promise.resolve({
+        sessionId,
+        diff: '',
+        dirtyFiles: sessionId === 'dirty-1' ? ['src/a.ts'] : [],
+        untrackedFiles: [],
+      }),
+    );
+
+    render(<InspectorDrawer diffFetcher={diffFetcher} />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('Working tree is clean. No uncommitted changes.'),
+      ).toBeInTheDocument();
+    });
+    expect(diffFetcher).toHaveBeenCalledTimes(0);
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => {
+      expect(diffFetcher).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      screen.getByText('Working tree is clean. No uncommitted changes.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('diff-preview-panel')).not.toBeInTheDocument();
+
+    act(() => {
+      dashboardStore.getState().selectSession('dirty-1', 'diff');
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByText('No tracked diff hunks returned.'),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText('src/a.ts')).toBeInTheDocument();
+  });
+
+  it('supports Home/End tab navigation and suppresses Escape when NewSessionModal is open', async () => {
+    const user = userEvent.setup();
+    const s1 = makeSession({ id: 's-nav', status: 'idle' });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('s-nav', 'activity');
+
+    render(<InspectorDrawer />);
+
+    const activityTab = screen.getByRole('tab', { name: 'Live Activity' });
+    const replyTab = screen.getByRole('tab', { name: 'Quick Reply' });
+
+    activityTab.focus();
+    await user.keyboard('{End}');
+    expect(replyTab).toHaveFocus();
+    expect(dashboardStore.getState().inspectorTab).toBe('reply');
+
+    await user.keyboard('{Home}');
+    expect(activityTab).toHaveFocus();
+    expect(dashboardStore.getState().inspectorTab).toBe('activity');
+
+    act(() => {
+      dashboardStore.getState().setNewSessionModalOpen(true);
+    });
+    await user.keyboard('{Escape}');
+    expect(dashboardStore.getState().selectedSessionId).toBe('s-nav');
+  });
+
+  it('supports QuickReplyTab Ctrl+Enter, 404/501 fallback, and draft reset on edit', async () => {
+    const user = userEvent.setup();
+    const s1 = makeSession({ id: 's-qr', status: 'idle' });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('s-qr', 'reply');
+
+    const onSendReply = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, sessionId: 's-qr', repliedAt: 4_500 })
+      .mockRejectedValueOnce(new DaemonApiError('Not found', 404))
+      .mockRejectedValueOnce(new DaemonApiError('Not implemented', 501));
+
+    render(<InspectorDrawer onSendReply={onSendReply} />);
+
+    const textarea = screen.getByLabelText('Send Instruction to Session');
+    await user.type(textarea, 'Check edge cases');
+    await user.keyboard('{Control>}{Enter}{/Control}');
+
+    await waitFor(() => {
+      expect(onSendReply).toHaveBeenCalledWith('s-qr', {
+        message: 'Check edge cases',
+      });
+    });
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Reply dispatched to session.',
+    );
+
+    // Typing resets the status banner.
+    await user.type(textarea, 'Next');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Send Reply' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Quick Reply endpoint is not available yet on the daemon.',
+      );
+    });
+
+    await user.type(textarea, '!');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Send Reply' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Quick Reply endpoint is not available yet on the daemon.',
+      );
+    });
+
+    // Switch to Live Activity and verify reply entry + empty filter state.
+    await user.click(screen.getByRole('tab', { name: 'Live Activity' }));
+    expect(screen.getByText('Quick Reply Sent')).toBeInTheDocument();
+    expect(screen.getByText('Check edge cases')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Approvals' }));
+    expect(
+      screen.getByText('No activity recorded for this filter yet.'),
+    ).toBeInTheDocument();
+  });
+
   it('skips re-renders when closed and on unrelated or no-op heartbeats', () => {
     const onRender = vi.fn();
     const s1 = makeSession({

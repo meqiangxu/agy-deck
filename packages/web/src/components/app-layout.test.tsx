@@ -5,6 +5,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
 } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
 import { Profiler } from 'react';
@@ -43,6 +44,7 @@ describe('App 4-zone layout', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
   });
 
   it('renders live TopBar counts, WS status, and updates on SESSION_UPSERT', () => {
@@ -151,6 +153,97 @@ describe('App 4-zone layout', () => {
       expect(fetchMock).toHaveBeenCalledWith(
         expect.stringMatching(/\/api\/debug\/mock$/),
         expect.objectContaining({ method: 'POST' }),
+      );
+    });
+  });
+
+  it('renders empty and populated ReviewInboxView rows and opens diff inspector', () => {
+    dashboardStore.getState().setActiveView('review-inbox');
+    render(<App connectWs={false} showDevTools={false} />);
+
+    expect(
+      screen.getByText(
+        'No sessions currently have dirty files awaiting review.',
+      ),
+    ).toBeDefined();
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: {
+          sessions: [
+            makeSession('s-review', {
+              title: '',
+              currentAction: '',
+              cwd: '/workspace/fallback-cwd',
+              branch: 'feat/review',
+              dirtyFiles: ['src/app.ts'],
+            }),
+          ],
+          approvals: [],
+        },
+      });
+    });
+
+    const row = screen.getByRole('button', { name: /s-review/ });
+    expect(row.textContent).toContain('/workspace/fallback-cwd');
+    expect(row.textContent).toContain('feat/review');
+    expect(row.textContent).toContain('1 dirty');
+
+    fireEvent.click(row);
+    expect(dashboardStore.getState().selectedSessionId).toBe('s-review');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
+  });
+
+  it('renders MainWorkspace lastError alert and dismisses it', () => {
+    render(<App connectWs={false} showDevTools={false} />);
+
+    act(() => {
+      dashboardStore.getState().setLastError('Connection failed');
+    });
+
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain('Connection failed');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    expect(dashboardStore.getState().lastError).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('handles TopBar seedMockData failures and renders connecting/disconnected WS badges', async () => {
+    dashboardStore.getState().setConnectionStatus('disconnected');
+    render(<App connectWs={false} showDevTools={true} />);
+
+    expect(screen.getByTestId('ws-status').textContent).toContain(
+      'Disconnected',
+    );
+    act(() => {
+      dashboardStore.getState().setConnectionStatus('connecting');
+    });
+    expect(screen.getByTestId('ws-status').textContent).toContain('Connecting');
+
+    vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('Daemon unavailable'))
+      .mockRejectedValueOnce('boom');
+
+    const seedButton = screen.getByRole('button', { name: 'Seed Mock Data' });
+    fireEvent.click(seedButton);
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(
+        'Daemon unavailable',
+      );
+    });
+    expect(
+      screen.getByRole<HTMLButtonElement>('button', {
+        name: 'Seed Mock Data',
+      }).disabled,
+    ).toBe(false);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Seed Mock Data' }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert').textContent).toContain(
+        'Failed to seed mock data',
       );
     });
   });

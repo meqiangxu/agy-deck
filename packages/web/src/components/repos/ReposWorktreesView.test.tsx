@@ -167,6 +167,104 @@ describe('ReposWorktreesView', () => {
     expect(dashboardStore.getState().inspectorTab).toBe('diff');
   });
 
+  it('renders NonGitSection overlapping dirty files, header summary, and session actions', async () => {
+    const user = userEvent.setup();
+    const scratchA = makeSession({
+      id: 'scratch-a',
+      title: 'Scratch A',
+      cwd: '/tmp/scratch',
+      repoRoot: undefined,
+      dirtyFiles: ['notes.md'],
+    });
+    const scratchB = makeSession({
+      id: 'scratch-b',
+      title: '',
+      cwd: '/tmp/scratch',
+      repoRoot: undefined,
+      dirtyFiles: ['notes.md'],
+    });
+
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [scratchA, scratchB], approvals: [] },
+    });
+
+    render(<ReposWorktreesView />);
+
+    const nonGit = screen.getByTestId('non-git-section');
+    expect(
+      within(nonGit).getByText('Overlapping Dirty Files'),
+    ).toBeInTheDocument();
+    expect(within(nonGit).getByText('notes.md')).toBeInTheDocument();
+
+    const pillButtons = within(nonGit).getAllByRole('button', {
+      name: /Scratch A|scratch-b/,
+    });
+    expect(pillButtons.length).toBeGreaterThanOrEqual(2);
+
+    // Click overlap session pill for scratch-b (fallback to id).
+    const scratchBPill = within(nonGit).getAllByRole('button', {
+      name: 'scratch-b',
+    })[0];
+    expect(scratchBPill).toBeDefined();
+    if (scratchBPill) {
+      await user.click(scratchBPill);
+    }
+    expect(dashboardStore.getState().selectedSessionId).toBe('scratch-b');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
+
+    // Click Non-Git header summary button ('1 dirty file').
+    await user.click(
+      within(nonGit).getByRole('button', { name: '1 dirty file' }),
+    );
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
+
+    // Click session title button -> opens activity tab.
+    const scratchAButtons = within(nonGit).getAllByRole('button', {
+      name: 'Scratch A',
+    });
+    const scratchATitleBtn = scratchAButtons.at(-1);
+    expect(scratchATitleBtn).toBeDefined();
+    if (scratchATitleBtn) {
+      await user.click(scratchATitleBtn);
+    }
+    expect(dashboardStore.getState().selectedSessionId).toBe('scratch-a');
+    expect(dashboardStore.getState().inspectorTab).toBe('activity');
+
+    // Click per-session Diff button -> opens diff tab.
+    const diffBtn = within(nonGit).getAllByRole('button', { name: 'Diff' })[0];
+    expect(diffBtn).toBeDefined();
+    if (diffBtn) {
+      await user.click(diffBtn);
+    }
+    expect(dashboardStore.getState().selectedSessionId).toBe('scratch-a');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
+  });
+
+  it('opens owning dirty session on Diff when clicking RepoGroupCard worktree summary button', async () => {
+    const user = userEvent.setup();
+    const s1 = makeSession({
+      id: 'wt-dirty-1',
+      title: 'WT Dirty',
+      cwd: '/repos/app-wt',
+      repoRoot: '/repos/app',
+      branch: 'feat/wt',
+      isWorktree: true,
+      dirtyFiles: ['src/one.ts', 'src/two.ts'],
+    });
+
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1], approvals: [] },
+    });
+
+    render(<ReposWorktreesView />);
+
+    await user.click(screen.getByRole('button', { name: '2 dirty files' }));
+    expect(dashboardStore.getState().selectedSessionId).toBe('wt-dirty-1');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
+  });
+
   it('prefers non-archived owner and preserves overlap markers in RepoGroupCard', async () => {
     const user = userEvent.setup();
     const archivedOwner = makeSession({
