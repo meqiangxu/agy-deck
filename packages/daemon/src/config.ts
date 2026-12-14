@@ -3,12 +3,16 @@ import path from 'node:path';
 import {
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
+  DEFAULT_GIT_PROBE_INTERVAL_MS,
   DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS,
   type DaemonEndpointConfig,
   getDaemonBaseUrl,
 } from '@agy-deck/shared';
 
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 1_000;
+export const DEFAULT_GIT_PROBE_TIMEOUT_MS = 3_000;
+export const DEFAULT_GIT_PROBE_DEBOUNCE_MS = 100;
+export const DEFAULT_GIT_PROBE_CONCURRENCY = 4;
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 const LOOPBACK_ORIGIN_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -48,6 +52,10 @@ export interface DaemonConfig {
   projectsCachePath: string;
   heartbeatIdleTimeoutMs: number;
   watchdogIntervalMs: number;
+  gitProbeIntervalMs: number;
+  gitProbeTimeoutMs: number;
+  gitProbeDebounceMs: number;
+  gitProbeConcurrency: number;
 }
 
 /** Programmatic overrides for creating a daemon server instance. */
@@ -58,6 +66,10 @@ export interface DaemonServerOptions {
   projectsCachePath?: string;
   heartbeatIdleTimeoutMs?: number;
   watchdogIntervalMs?: number;
+  gitProbeIntervalMs?: number;
+  gitProbeTimeoutMs?: number;
+  gitProbeDebounceMs?: number;
+  gitProbeConcurrency?: number;
   now?: () => number;
 }
 
@@ -117,6 +129,13 @@ function validatePort(port: number): number {
 
 function validatePositiveInt(value: number, name: string): number {
   if (!Number.isInteger(value) || value < 1) {
+    throw new RangeError(`Invalid ${name}: ${String(value)}`);
+  }
+  return value;
+}
+
+function validateNonNegativeInt(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 0) {
     throw new RangeError(`Invalid ${name}: ${String(value)}`);
   }
   return value;
@@ -187,6 +206,50 @@ export function resolveDaemonConfig(
           Number.MAX_SAFE_INTEGER,
         );
 
+  const gitProbeIntervalMs =
+    options.gitProbeIntervalMs !== undefined
+      ? validatePositiveInt(options.gitProbeIntervalMs, 'gitProbeIntervalMs')
+      : parseIntegerOption(
+          env.AGY_DECK_GIT_PROBE_INTERVAL_MS,
+          DEFAULT_GIT_PROBE_INTERVAL_MS,
+          'AGY_DECK_GIT_PROBE_INTERVAL_MS',
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+
+  const gitProbeTimeoutMs =
+    options.gitProbeTimeoutMs !== undefined
+      ? validatePositiveInt(options.gitProbeTimeoutMs, 'gitProbeTimeoutMs')
+      : parseIntegerOption(
+          env.AGY_DECK_GIT_PROBE_TIMEOUT_MS,
+          DEFAULT_GIT_PROBE_TIMEOUT_MS,
+          'AGY_DECK_GIT_PROBE_TIMEOUT_MS',
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+
+  const gitProbeDebounceMs =
+    options.gitProbeDebounceMs !== undefined
+      ? validateNonNegativeInt(options.gitProbeDebounceMs, 'gitProbeDebounceMs')
+      : parseIntegerOption(
+          env.AGY_DECK_GIT_PROBE_DEBOUNCE_MS,
+          DEFAULT_GIT_PROBE_DEBOUNCE_MS,
+          'AGY_DECK_GIT_PROBE_DEBOUNCE_MS',
+          0,
+          Number.MAX_SAFE_INTEGER,
+        );
+
+  const gitProbeConcurrency =
+    options.gitProbeConcurrency !== undefined
+      ? validatePositiveInt(options.gitProbeConcurrency, 'gitProbeConcurrency')
+      : parseIntegerOption(
+          env.AGY_DECK_GIT_PROBE_CONCURRENCY,
+          DEFAULT_GIT_PROBE_CONCURRENCY,
+          'AGY_DECK_GIT_PROBE_CONCURRENCY',
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+
   return {
     host,
     port,
@@ -194,5 +257,9 @@ export function resolveDaemonConfig(
     projectsCachePath,
     heartbeatIdleTimeoutMs,
     watchdogIntervalMs,
+    gitProbeIntervalMs,
+    gitProbeTimeoutMs,
+    gitProbeDebounceMs,
+    gitProbeConcurrency,
   };
 }
