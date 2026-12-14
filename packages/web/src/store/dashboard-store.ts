@@ -44,6 +44,7 @@ export interface DashboardState {
   sessions: Record<string, SessionState>;
   approvals: Record<string, ApprovalRequest>;
   activityBySessionId: Record<string, readonly SessionActivityEntry[]>;
+  replyRevisionBySessionId: Record<string, number>;
   connectionStatus: ConnectionStatus;
   hasHydrated: boolean;
   lastError: string | null;
@@ -94,6 +95,7 @@ function createInitialState(): DashboardState {
     sessions: {},
     approvals: {},
     activityBySessionId: {},
+    replyRevisionBySessionId: {},
     connectionStatus: 'disconnected',
     hasHydrated: false,
     lastError: null,
@@ -211,6 +213,10 @@ function buildHydratedState(
       (id) =>
         nextSessions[id] !== undefined &&
         nextSessions[id].status !== 'archived',
+    ),
+    replyRevisionBySessionId: pruneByKeys(
+      state.replyRevisionBySessionId,
+      (id) => Object.hasOwn(nextSessions, id),
     ),
   };
 }
@@ -366,6 +372,10 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
           activityBySessionId: {
             ...state.activityBySessionId,
             [sessionId]: bounded,
+          },
+          replyRevisionBySessionId: {
+            ...state.replyRevisionBySessionId,
+            [sessionId]: (state.replyRevisionBySessionId[sessionId] ?? 0) + 1,
           },
         };
       });

@@ -4,8 +4,11 @@ import { userEvent } from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   MAX_DIFF_PREVIEW_CHARS,
+  MAX_INITIAL_EXPANDED_FILES,
+  MAX_INITIAL_EXPANDED_LINES,
   MAX_UNTRACKED_PREVIEW_CHARS,
   UnifiedDiffViewer,
+  truncateUnifiedDiffText,
 } from './UnifiedDiffViewer.js';
 
 function makeDiffResponse(
@@ -200,5 +203,181 @@ describe('UnifiedDiffViewer', () => {
     expect(screen.getByTestId('diff-truncated-notice')).toHaveTextContent(
       '10 characters omitted',
     );
+  });
+
+  it('truncates unified diffs on newline boundaries without mid-hunk corruption', () => {
+    const firstFile = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      'index 1111111..2222222 100644',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,2 +1,3 @@',
+      ' const a = 1;',
+      '+const b = 2;',
+      ' export { a };',
+    ].join('\n');
+    const secondFile = [
+      'diff --git a/src/b.ts b/src/b.ts',
+      'index 3333333..4444444 100644',
+      '--- a/src/b.ts',
+      '+++ b/src/b.ts',
+      '@@ -1,2 +1,3 @@',
+      ' const x = 1;',
+      '+const y = 2;',
+      ' export { x };',
+    ].join('\n');
+    const twoFiles = `${firstFile}\n${secondFile}`;
+
+    // Cut mid-`diff --git` header of second file
+    const cutMidGitHeader = truncateUnifiedDiffText(
+      twoFiles,
+      firstFile.length + 12,
+    );
+    expect(cutMidGitHeader.truncated).toBe(true);
+    expect(cutMidGitHeader.text).toBe(firstFile);
+
+    // Cut mid-`+++` header of second file drops incomplete second file header
+    const cutMidPlusHeader = truncateUnifiedDiffText(
+      twoFiles,
+      firstFile.length + 72,
+    );
+    expect(cutMidPlusHeader.truncated).toBe(true);
+    expect(cutMidPlusHeader.text).toBe(firstFile);
+
+    // Cut right after a second hunk's `@@ ... @@` header drops dangling header
+    const twoHunkFile = [
+      firstFile,
+      '@@ -20,2 +21,3 @@',
+      ' const c = 3;',
+      '+const d = 4;',
+    ].join('\n');
+    const cutAfterSecondHunkHeader = truncateUnifiedDiffText(
+      twoHunkFile,
+      firstFile.length + 19,
+    );
+    expect(cutAfterSecondHunkHeader.text).toBe(firstFile);
+
+    // Cut mid-hunk body line snaps to prior complete line
+    const cutMidBodyLine = truncateUnifiedDiffText(
+      twoHunkFile,
+      twoHunkFile.length - 4,
+    );
+    expect(cutMidBodyLine.text).toBe(
+      [firstFile, '@@ -20,2 +21,3 @@', ' const c = 3;'].join('\n'),
+    );
+
+    // CRLF does not leave trailing \r
+    const crlfDiff = `${firstFile.replaceAll('\n', '\r\n')}\r\n${secondFile.replaceAll('\n', '\r\n')}`;
+    const crlfCut = truncateUnifiedDiffText(
+      crlfDiff,
+      firstFile.replaceAll('\n', '\r\n').length + 10,
+    );
+    expect(crlfCut.text.endsWith('\r')).toBe(false);
+    expect(crlfCut.text).toBe(firstFile.replaceAll('\n', '\r\n'));
+
+    // Single-line no-newline fallback preserves surrogate pairs
+    const surrogatePair = '\uD83D\uDE00';
+    const singleLine = `${'a'.repeat(9)}${surrogatePair}${'b'.repeat(10)}`;
+    const surrogateCut = truncateUnifiedDiffText(singleLine, 10);
+    expect(surrogateCut.truncated).toBe(true);
+    expect(surrogateCut.text).toBe('a'.repeat(9));
+  });
+
+  it('auto-collapses files beyond MAX_INITIAL_EXPANDED_FILES and allows toggling', async () => {
+    const user = userEvent.setup();
+    const totalFiles = MAX_INITIAL_EXPANDED_FILES + 2;
+    const diff = Array.from({ length: totalFiles }, (_, idx) =>
+      [
+        `diff --git a/src/file-${String(idx)}.ts b/src/file-${String(idx)}.ts`,
+        '--- a/src/file.ts',
+        '+++ b/src/file.ts',
+        '@@ -1 +1,2 @@',
+        ' const a = 1;',
+        `+const f${String(idx)} = true;`,
+      ].join('\n'),
+    ).join('\n');
+
+    render(<UnifiedDiffViewer diffResponse={makeDiffResponse({ diff })} />);
+
+    const cards = screen.getAllByTestId('diff-file-card');
+    expect(cards).toHaveLength(totalFiles);
+    expect(screen.getByTestId('diff-auto-collapsed-notice')).toHaveTextContent(
+      '2 file(s) auto-collapsed',
+    );
+
+    const buttons = cards.map((card) => {
+      const btn = card.querySelector('button');
+      if (btn === null) {
+        throw new Error('Expected card button');
+      }
+      return btn;
+    });
+    for (let i = 0; i < MAX_INITIAL_EXPANDED_FILES; i += 1) {
+      expect(buttons[i]).toHaveAttribute('aria-expanded', 'true');
+    }
+    expect(buttons[MAX_INITIAL_EXPANDED_FILES]).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    expect(buttons[MAX_INITIAL_EXPANDED_FILES + 1]).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+
+    // Clicking an auto-collapsed file expands it
+    const collapsedButton = buttons[MAX_INITIAL_EXPANDED_FILES];
+    if (collapsedButton === undefined) {
+      throw new Error('Expected collapsed button');
+    }
+    await user.click(collapsedButton);
+    expect(collapsedButton).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('auto-collapses oversized files exceeding MAX_INITIAL_EXPANDED_LINES and resets on diff change', async () => {
+    const user = userEvent.setup();
+    const oversizedLines = Array.from(
+      { length: MAX_INITIAL_EXPANDED_LINES + 50 },
+      (_, idx) => `+const line${String(idx)} = ${String(idx)};`,
+    );
+    const oversizedDiff = [
+      'diff --git a/src/huge.ts b/src/huge.ts',
+      '--- a/src/huge.ts',
+      '+++ b/src/huge.ts',
+      `@@ -0,0 +1,${String(oversizedLines.length)} @@`,
+      ...oversizedLines,
+    ].join('\n');
+
+    const { rerender } = render(
+      <UnifiedDiffViewer
+        diffResponse={makeDiffResponse({ diff: oversizedDiff })}
+      />,
+    );
+
+    const toggle = screen.getByTestId('diff-file-card').querySelector('button');
+    if (toggle === null) {
+      throw new Error('Expected toggle button');
+    }
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByText('+const line0 = 0;')).not.toBeInTheDocument();
+
+    // Expand manually
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('+const line0 = 0;')).toBeInTheDocument();
+
+    // Updating diffResponse.diff resets manual overrides
+    const nextOversizedDiff = `${oversizedDiff}\n+const extra = 1;`;
+    rerender(
+      <UnifiedDiffViewer
+        diffResponse={makeDiffResponse({ diff: nextOversizedDiff })}
+      />,
+    );
+    const resetToggle = screen
+      .getByTestId('diff-file-card')
+      .querySelector('button');
+    if (resetToggle === null) {
+      throw new Error('Expected reset toggle button');
+    }
+    expect(resetToggle).toHaveAttribute('aria-expanded', 'false');
   });
 });

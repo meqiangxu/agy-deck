@@ -598,4 +598,38 @@ describe('dashboard selectors', () => {
     expect(selectReviewSessionCount(sessions)).toBe(1);
     expect(selectPendingApprovalCount(approvals)).toBe(1);
   });
+
+  it('tracks replyRevisionBySessionId per session and prunes/resets it', () => {
+    const store = createDashboardStore();
+    const s1 = makeSession('sess-1');
+    const s2 = makeSession('sess-2');
+
+    store.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1, s2], approvals: [] },
+    });
+
+    expect(store.getState().replyRevisionBySessionId).toEqual({});
+
+    store.getState().recordQuickReply('sess-1', 'first', 1_700_000_001_000);
+    store.getState().recordQuickReply('sess-1', 'second', 1_700_000_002_000);
+    store.getState().recordQuickReply('sess-2', 'other', 1_700_000_003_000);
+
+    expect(store.getState().replyRevisionBySessionId).toEqual({
+      'sess-1': 2,
+      'sess-2': 1,
+    });
+
+    // INIT_STATE prunes sessions no longer in snapshot
+    store.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s2], approvals: [] },
+    });
+    expect(store.getState().replyRevisionBySessionId).toEqual({
+      'sess-2': 1,
+    });
+
+    store.getState().reset();
+    expect(store.getState().replyRevisionBySessionId).toEqual({});
+  });
 });

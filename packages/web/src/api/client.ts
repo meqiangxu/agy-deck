@@ -64,6 +64,41 @@ export class DaemonApiError extends Error {
   }
 }
 
+const GENERIC_NOT_FOUND_MESSAGES = new Set([
+  '',
+  'not found',
+  'http 404',
+  '404 not found',
+]);
+
+/**
+ * Classifies whether an error indicates that a daemon route is not implemented
+ * or unavailable (`501`, `404` `ROUTE_NOT_FOUND`, or generic `404`
+ * "Not found"), as opposed to a resource-not-found error such as
+ * `SESSION_NOT_FOUND`.
+ */
+export function isRouteUnavailableError(error: unknown): boolean {
+  if (!(error instanceof DaemonApiError)) {
+    return false;
+  }
+  if (error.status === 501) {
+    return true;
+  }
+  if (error.status !== 404) {
+    return false;
+  }
+  if (error.code === 'SESSION_NOT_FOUND') {
+    return false;
+  }
+  if (error.code === 'ROUTE_NOT_FOUND') {
+    return true;
+  }
+  if (error.code === undefined || error.code === 'NOT_FOUND') {
+    return GENERIC_NOT_FOUND_MESSAGES.has(error.message.trim().toLowerCase());
+  }
+  return false;
+}
+
 /** Options for standalone session action HTTP calls. */
 export interface SessionActionRequestOptions {
   readonly baseUrl?: string;

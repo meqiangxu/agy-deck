@@ -1,7 +1,7 @@
 import { type SessionState } from '@agy-deck/shared';
 import { AlertCircle, CheckCircle2, Loader2, Send, X } from 'lucide-react';
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { DaemonApiError, postSessionReply } from '../../api/client.js';
+import { isRouteUnavailableError, postSessionReply } from '../../api/client.js';
 import { type SessionReplySender } from '../../components/inspector/QuickReplyTab.js';
 
 const TOAST_AUTO_DISMISS_MS = 5_000;
@@ -119,10 +119,7 @@ export function ReviewFeedbackBar({
       }
     } catch (error: unknown) {
       if (isMountedRef.current) {
-        const isUnavailableError =
-          error instanceof DaemonApiError &&
-          error.isUnavailable &&
-          !(error.status === 404 && error.code === 'SESSION_NOT_FOUND');
+        const isUnavailableError = isRouteUnavailableError(error);
         const message = isUnavailableError
           ? 'Quick Reply endpoint is not available yet on the daemon.'
           : error instanceof Error
