@@ -1,5 +1,12 @@
 export { createApp } from './app.js';
 export {
+  ApprovalAbortedError,
+  ApprovalQueue,
+  ApprovalQueueClosedError,
+  type ApprovalQueueOptions,
+  type DecideApprovalResult,
+} from './approval-queue.js';
+export {
   DEFAULT_GIT_PROBE_CONCURRENCY,
   DEFAULT_GIT_PROBE_DEBOUNCE_MS,
   DEFAULT_GIT_PROBE_TIMEOUT_MS,
@@ -45,7 +52,14 @@ export {
   loadProjectsCache,
 } from './projects-cache.js';
 export { type DaemonServer, createDaemonServer } from './server.js';
-export { type DaemonStoreOptions, DaemonStore } from './store.js';
+export {
+  type CreatePendingApprovalInput,
+  type CreatePendingApprovalResult,
+  type DaemonStoreOptions,
+  DaemonStore,
+  type ResolveApprovalInput,
+  type ResolveApprovalResult,
+} from './store.js';
 export {
   type HeartbeatWatchdogOptions,
   HeartbeatWatchdog,

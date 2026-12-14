@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { apiErrorResponseSchema } from '@agy-deck/shared';
+import {
+  API_ROUTES,
+  apiErrorResponseSchema,
+  getApprovalDecidePath,
+} from '@agy-deck/shared';
 import { createApp } from './app.js';
+import { ApprovalQueue } from './approval-queue.js';
 import { DaemonDatabase } from './db.js';
 import { DaemonStore } from './store.js';
 
@@ -9,12 +14,14 @@ const openDbs: DaemonDatabase[] = [];
 function createTestApp(): {
   app: ReturnType<typeof createApp>;
   store: DaemonStore;
+  approvalQueue: ApprovalQueue;
 } {
   const db = new DaemonDatabase(':memory:');
   openDbs.push(db);
   const store = new DaemonStore({ db, now: () => 1_000 });
-  const app = createApp(store);
-  return { app, store };
+  const approvalQueue = new ApprovalQueue({ store });
+  const app = createApp(store, approvalQueue);
+  return { app, store, approvalQueue };
 }
 
 afterEach(() => {
@@ -105,5 +112,138 @@ describe('createApp', () => {
     expect(res.status).toBe(400);
     const body = apiErrorResponseSchema.parse(await res.json());
     expect(body.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('validates POST /api/approvals/wait boundary errors', async () => {
+    const { app, approvalQueue } = createTestApp();
+
+    const invalidJson = await app.request(API_ROUTES.approvalsWait, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{not-json',
+    });
+    expect(invalidJson.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await invalidJson.json()).code).toBe(
+      'INVALID_JSON',
+    );
+
+    const invalidPayload = await app.request(API_ROUTES.approvalsWait, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: '   ', cwd: '', toolName: '' }),
+    });
+    expect(invalidPayload.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await invalidPayload.json()).code).toBe(
+      'VALIDATION_ERROR',
+    );
+
+    const forbiddenOrigin = await app.request(API_ROUTES.approvalsWait, {
+      method: 'POST',
+      headers: {
+        origin: 'https://evil.com',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        sessionId: 'sess-1',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+      }),
+    });
+    expect(forbiddenOrigin.status).toBe(403);
+    expect(
+      apiErrorResponseSchema.parse(await forbiddenOrigin.json()).code,
+    ).toBe('FORBIDDEN');
+
+    approvalQueue.shutdown();
+    const closedRes = await app.request(API_ROUTES.approvalsWait, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-1',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+      }),
+    });
+    expect(closedRes.status).toBe(503);
+    expect(apiErrorResponseSchema.parse(await closedRes.json()).code).toBe(
+      'SERVICE_UNAVAILABLE',
+    );
+  });
+
+  it('validates POST /api/approvals/:id/decide boundary errors', async () => {
+    const { app, store, approvalQueue } = createTestApp();
+    const validUuid = '11111111-1111-4111-8111-111111111111';
+
+    const badId = await app.request('/api/approvals/not-a-uuid/decide', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision: 'allow' }),
+    });
+    expect(badId.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await badId.json()).code).toBe(
+      'VALIDATION_ERROR',
+    );
+
+    const badJson = await app.request(getApprovalDecidePath(validUuid), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: 'not-json',
+    });
+    expect(badJson.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await badJson.json()).code).toBe(
+      'INVALID_JSON',
+    );
+
+    const badBody = await app.request(getApprovalDecidePath(validUuid), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision: 'maybe' }),
+    });
+    expect(badBody.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await badBody.json()).code).toBe(
+      'VALIDATION_ERROR',
+    );
+
+    const missing = await app.request(getApprovalDecidePath(validUuid), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision: 'allow' }),
+    });
+    expect(missing.status).toBe(404);
+    expect(apiErrorResponseSchema.parse(await missing.json()).code).toBe(
+      'NOT_FOUND',
+    );
+
+    const waitPromise = approvalQueue.waitForApproval({
+      sessionId: 'sess-1',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: {},
+    });
+    const createdId = store.getSnapshot().approvals[0]?.id;
+    expect(createdId).toBeDefined();
+    if (!createdId) {
+      return;
+    }
+
+    const firstDecide = await app.request(getApprovalDecidePath(createdId), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision: 'allow' }),
+    });
+    expect(firstDecide.status).toBe(200);
+    await waitPromise;
+
+    const duplicate = await app.request(getApprovalDecidePath(createdId), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ decision: 'deny' }),
+    });
+    expect(duplicate.status).toBe(409);
+    expect(apiErrorResponseSchema.parse(await duplicate.json()).code).toBe(
+      'CONFLICT',
+    );
   });
 });

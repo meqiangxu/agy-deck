@@ -70,6 +70,7 @@ export interface DaemonServerOptions {
   gitProbeTimeoutMs?: number;
   gitProbeDebounceMs?: number;
   gitProbeConcurrency?: number;
+  approvalTimeoutMs?: number;
   now?: () => number;
 }
 

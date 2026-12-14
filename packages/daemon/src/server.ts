@@ -2,6 +2,7 @@ import { type Server as HttpServer } from 'node:http';
 import { createAdaptorServer } from '@hono/node-server';
 import { API_ROUTES, getDaemonBaseUrl, getDaemonWsUrl } from '@agy-deck/shared';
 import { createApp } from './app.js';
+import { ApprovalQueue } from './approval-queue.js';
 import {
   type DaemonConfig,
   type DaemonRuntimeInfo,
@@ -18,6 +19,7 @@ import { WsHub } from './ws-hub.js';
 export interface DaemonServer {
   readonly config: DaemonConfig;
   readonly store: DaemonStore;
+  readonly approvalQueue: ApprovalQueue;
   start(): Promise<DaemonRuntimeInfo>;
   stop(): Promise<void>;
 }
@@ -49,6 +51,7 @@ export function createDaemonServer(
   const config = resolveDaemonConfig(options);
   const db = new DaemonDatabase(config.dbPath);
   let wsHub: WsHub | undefined;
+  let approvalQueue: ApprovalQueue | undefined;
 
   try {
     wsHub = new WsHub();
@@ -67,6 +70,15 @@ export function createDaemonServer(
 
     store.hydrate(config.projectsCachePath);
 
+    const activeApprovalQueue = new ApprovalQueue({
+      store,
+      ...(options.approvalTimeoutMs !== undefined
+        ? { defaultTimeoutMs: options.approvalTimeoutMs }
+        : {}),
+    });
+    activeApprovalQueue.expireOrphanedApprovals('Daemon restarted');
+    approvalQueue = activeApprovalQueue;
+
     const watchdog = new HeartbeatWatchdog({
       store,
       idleTimeoutMs: config.heartbeatIdleTimeoutMs,
@@ -82,7 +94,7 @@ export function createDaemonServer(
     });
     schedulerRef.current = gitProbeScheduler;
 
-    const app = createApp(store);
+    const app = createApp(store, activeApprovalQueue);
     const httpServer = createAdaptorServer({
       fetch: app.fetch,
     }) as HttpServer;
@@ -109,6 +121,7 @@ export function createDaemonServer(
         let firstError: unknown;
         try {
           watchdog.stop();
+          activeApprovalQueue.shutdown();
           try {
             await gitProbeScheduler.stop();
           } catch (error) {
@@ -232,10 +245,12 @@ export function createDaemonServer(
     return {
       config,
       store,
+      approvalQueue: activeApprovalQueue,
       start,
       stop,
     };
   } catch (error) {
+    approvalQueue?.shutdown();
     db.close();
     void wsHub?.close().catch(() => undefined);
     throw error;

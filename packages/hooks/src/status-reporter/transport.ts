@@ -1,13 +1,10 @@
 import http from 'node:http';
 import {
   API_ROUTES,
-  DEFAULT_DAEMON_HOST,
-  DEFAULT_DAEMON_PORT,
   DEFAULT_STATUS_REPORT_TIMEOUT_MS,
-  getDaemonBaseUrl,
   type IngestStatusRequest,
 } from '@agy-deck/shared';
-import { resolveDaemonEndpoint } from '../endpoint.js';
+import { resolveDaemonRouteEndpoint } from '../endpoint.js';
 
 /**
  * Resolves the daemon status ingest endpoint from options or environment
@@ -17,34 +14,7 @@ export function resolveStatusEndpoint(options?: {
   baseUrl?: string;
   env?: NodeJS.ProcessEnv;
 }): string {
-  const env = options?.env ?? process.env;
-  const defaultEndpoint = resolveDaemonEndpoint(API_ROUTES.ingestStatus);
-
-  try {
-    const explicitUrl = options?.baseUrl?.trim();
-    if (explicitUrl) {
-      return resolveDaemonEndpoint(API_ROUTES.ingestStatus, explicitUrl);
-    }
-
-    const envUrl = env.AGY_DECK_DAEMON_URL?.trim();
-    if (envUrl) {
-      return resolveDaemonEndpoint(API_ROUTES.ingestStatus, envUrl);
-    }
-
-    const rawHost = env.AGY_DECK_HOST?.trim();
-    const rawPort = env.AGY_DECK_PORT?.trim();
-    if (rawHost || rawPort) {
-      const host =
-        rawHost && rawHost.length > 0 ? rawHost : DEFAULT_DAEMON_HOST;
-      const port = rawPort ? Number(rawPort) : DEFAULT_DAEMON_PORT;
-      const baseUrl = getDaemonBaseUrl(host, port);
-      return resolveDaemonEndpoint(API_ROUTES.ingestStatus, baseUrl);
-    }
-  } catch {
-    return defaultEndpoint;
-  }
-
-  return defaultEndpoint;
+  return resolveDaemonRouteEndpoint(API_ROUTES.ingestStatus, options);
 }
 
 /**

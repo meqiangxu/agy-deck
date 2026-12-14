@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { access, constants } from 'node:fs/promises';
 import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -87,6 +88,8 @@ describe('resolveHookBinPaths & buildHookConfigSnippets', () => {
     expect(output).toContain(snippets.hooksPath);
     expect(output).toContain('"statusLine"');
     expect(output).toContain('"PreToolUse"');
+    expect(output).toContain('approval-gate.js');
+    expect(output).not.toContain('will be implemented separately');
   });
 });
 
@@ -102,6 +105,7 @@ describe('bundled setup CLI', () => {
       tempDir,
     ]);
     setupBinPath = path.join(tempDir, 'setup.js');
+    await access(path.join(tempDir, 'approval-gate.js'), constants.X_OK);
   });
 
   afterAll(async () => {
