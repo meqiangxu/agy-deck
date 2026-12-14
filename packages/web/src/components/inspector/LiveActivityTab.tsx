@@ -5,8 +5,8 @@ import {
   type SessionActivityEntry,
   type TimelineFilter,
   buildSessionTimeline,
-  formatToolInputSummary,
 } from '../../lib/activity-feed.js';
+import { formatToolInputSummary } from '../../lib/tool-input.js';
 import { StatusBadge } from '../common/StatusBadge.js';
 
 /** Props for the Live Activity tab panel. */

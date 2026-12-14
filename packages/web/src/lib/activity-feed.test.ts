@@ -52,6 +52,27 @@ describe('appendSessionActivity', () => {
       'Completed',
     ]);
   });
+
+  it('preserves array reference on no-op heartbeats', () => {
+    const first = makeSession({ updatedAt: 1_000, currentAction: 'Step A' });
+    const initialLog = appendSessionActivity([], undefined, first);
+
+    const dupWithPrev = makeSession({
+      updatedAt: 2_000,
+      currentAction: '  Step A  ',
+    });
+    expect(appendSessionActivity(initialLog, first, dupWithPrev)).toBe(
+      initialLog,
+    );
+
+    const dupWithoutPrev = makeSession({
+      updatedAt: 3_000,
+      currentAction: 'Step A',
+    });
+    expect(appendSessionActivity(initialLog, undefined, dupWithoutPrev)).toBe(
+      initialLog,
+    );
+  });
 });
 
 describe('buildSessionTimeline', () => {

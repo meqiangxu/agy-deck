@@ -295,4 +295,38 @@ describe('SessionCard', () => {
       expect(screen.getByText(item.label)).toBeInTheDocument();
     }
   });
+
+  it('renders shared StatusBadge styling for error and archived statuses', () => {
+    const { rerender } = render(
+      <SessionCard
+        session={makeSession({ status: 'error' })}
+        conflictTitles={[]}
+        isSelected={false}
+        isArchiving={false}
+        onSelect={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onHandoff={vi.fn()}
+        onArchive={vi.fn()}
+      />,
+    );
+    const errorBadge = screen.getByText('Error');
+    expect(errorBadge.className).toContain('text-rose-300');
+    expect(errorBadge.className).toContain('rounded-full');
+
+    rerender(
+      <SessionCard
+        session={makeSession({ status: 'archived' })}
+        conflictTitles={[]}
+        isSelected={false}
+        isArchiving={false}
+        onSelect={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onHandoff={vi.fn()}
+        onArchive={vi.fn()}
+      />,
+    );
+    const archivedBadge = screen.getByText('Archived');
+    expect(archivedBadge.className).toContain('text-zinc-400');
+    expect(archivedBadge.className).toContain('rounded-full');
+  });
 });

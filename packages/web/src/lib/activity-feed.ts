@@ -6,6 +6,8 @@ import {
 
 export const DEFAULT_MAX_ACTIVITY_ENTRIES = 100;
 
+export const EMPTY_SESSION_ACTIVITIES: readonly SessionActivityEntry[] = [];
+
 let nextActivitySeq = 0;
 
 function getNextActivitySeq(): number {
@@ -57,7 +59,7 @@ export function appendSessionActivity(
   previous: SessionState | undefined,
   next: SessionState,
   maxEntries: number = DEFAULT_MAX_ACTIVITY_ENTRIES,
-): SessionActivityEntry[] {
+): readonly SessionActivityEntry[] {
   const trimmedAction = next.currentAction.trim();
   const message =
     trimmedAction.length > 0 ? trimmedAction : `Status: ${next.status}`;
@@ -66,7 +68,7 @@ export function appendSessionActivity(
     previous?.status === next.status &&
     previous.currentAction.trim() === trimmedAction
   ) {
-    return [...current];
+    return current;
   }
 
   const last = current[current.length - 1];
@@ -75,7 +77,7 @@ export function appendSessionActivity(
     last.status === next.status &&
     last.message === message
   ) {
-    return [...current];
+    return current;
   }
 
   const entry: SessionActivityEntry = {
@@ -160,30 +162,4 @@ export function buildSessionTimeline(
   return items;
 }
 
-const PRIMARY_INPUT_KEYS = [
-  'command',
-  'CommandLine',
-  'path',
-  'Path',
-  'TargetFile',
-  'file',
-  'url',
-  'query',
-] as const;
-
-/** Formats an approval's `toolInput` into a concise human-readable summary. */
-export function formatToolInputSummary(
-  toolInput: Record<string, unknown>,
-): string {
-  for (const key of PRIMARY_INPUT_KEYS) {
-    const value = toolInput[key];
-    if (typeof value === 'string' && value.trim().length > 0) {
-      return value.trim();
-    }
-  }
-  const keys = Object.keys(toolInput);
-  if (keys.length === 0) {
-    return '{}';
-  }
-  return JSON.stringify(toolInput, null, 2);
-}
+export { formatToolInputSummary } from './tool-input.js';

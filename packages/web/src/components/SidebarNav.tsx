@@ -4,12 +4,11 @@ import {
   LayoutDashboard,
   type LucideIcon,
 } from 'lucide-react';
-import { useMemo } from 'react';
 import {
   type DashboardView,
   useDashboardStore,
 } from '../store/dashboard-store.js';
-import { selectDashboardCounts } from '../store/selectors.js';
+import { selectReviewSessionCount } from '../store/selectors.js';
 
 interface NavItem {
   id: DashboardView;
@@ -39,9 +38,9 @@ const NAV_ITEMS: NavItem[] = [
 export function SidebarNav() {
   const activeView = useDashboardStore((state) => state.activeView);
   const setActiveView = useDashboardStore((state) => state.setActiveView);
-  const sessions = useDashboardStore((state) => state.sessions);
-
-  const counts = useMemo(() => selectDashboardCounts(sessions), [sessions]);
+  const reviewCount = useDashboardStore((state) =>
+    selectReviewSessionCount(state.sessions),
+  );
 
   return (
     <nav
@@ -73,9 +72,9 @@ export function SidebarNav() {
                   <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{item.label}</span>
                 </span>
-                {item.id === 'review-inbox' && counts.review > 0 && (
+                {item.id === 'review-inbox' && reviewCount > 0 && (
                   <span className="rounded-full bg-sky-500/20 px-2 py-0.5 font-mono text-xs text-sky-300">
-                    {counts.review}
+                    {reviewCount}
                   </span>
                 )}
               </button>

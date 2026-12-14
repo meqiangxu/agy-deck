@@ -1,12 +1,10 @@
 import { type SessionState } from '@agy-deck/shared';
 import { useCallback, useMemo } from 'react';
 import { useDashboardStore } from '../../store/dashboard-store.js';
+import { selectPendingApprovals } from '../../store/selectors.js';
 import { AttentionQueue } from './AttentionQueue.js';
 import { SessionBoard } from './SessionBoard.js';
-import {
-  getErrorSessions,
-  getPendingApprovals,
-} from './mission-control-utils.js';
+import { getErrorSessions } from './mission-control-utils.js';
 
 /** Connects the Mission Control Attention Queue and Session Board to store. */
 export function MissionControlView() {
@@ -14,6 +12,9 @@ export function MissionControlView() {
   const approvalsRecord = useDashboardStore((state) => state.approvals);
   const selectedSessionId = useDashboardStore(
     (state) => state.selectedSessionId,
+  );
+  const isNewSessionModalOpen = useDashboardStore(
+    (state) => state.isNewSessionModalOpen,
   );
   const missionControlGroupBy = useDashboardStore(
     (state) => state.missionControlGroupBy,
@@ -57,7 +58,7 @@ export function MissionControlView() {
   );
 
   const pendingApprovals = useMemo(
-    () => getPendingApprovals(Object.values(approvalsRecord)),
+    () => selectPendingApprovals(approvalsRecord),
     [approvalsRecord],
   );
 
@@ -115,6 +116,7 @@ export function MissionControlView() {
         approvals={pendingApprovals}
         errorSessions={errorSessions}
         sessionsById={sessionsById}
+        isModalOpen={isNewSessionModalOpen}
         submittingApprovalIds={submittingApprovalIds}
         approvalErrors={approvalErrors}
         archivingSessionIds={archivingSessionIds}

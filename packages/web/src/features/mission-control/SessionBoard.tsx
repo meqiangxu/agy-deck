@@ -1,4 +1,5 @@
 import { type SessionState } from '@agy-deck/shared';
+import { memo, useMemo } from 'react';
 import { SessionCard } from './SessionCard.js';
 import {
   type MissionControlGroupBy,
@@ -24,8 +25,10 @@ export interface SessionBoardProps {
   onArchiveSession: (sessionId: string) => void;
 }
 
+const EMPTY_CONFLICT_TITLES: readonly string[] = [];
+
 /** Renders the Session Board grouped by status swimlanes or repository. */
-export function SessionBoard({
+export const SessionBoard = memo(function SessionBoard({
   sessions,
   sessionsById,
   groupBy,
@@ -40,22 +43,42 @@ export function SessionBoard({
   onHandoffSession,
   onArchiveSession,
 }: SessionBoardProps) {
-  const archivedCount = sessions.filter(
-    (session) => session.status === 'archived',
-  ).length;
-  const groups: SessionGroup[] =
-    groupBy === 'status'
-      ? groupSessionsByStatus(sessions, showArchived)
-      : groupSessionsByRepo(sessions, showArchived);
+  const archivedCount = useMemo(
+    () => sessions.filter((session) => session.status === 'archived').length,
+    [sessions],
+  );
+  const activeCount = sessions.length - archivedCount;
+  const visibleCount = showArchived ? sessions.length : activeCount;
+  const groups: SessionGroup[] = useMemo(
+    () =>
+      groupBy === 'status'
+        ? groupSessionsByStatus(sessions, showArchived)
+        : groupSessionsByRepo(sessions, showArchived),
+    [groupBy, sessions, showArchived],
+  );
 
-  const primaryStatusGroups =
-    groupBy === 'status'
-      ? groups.filter((group) => group.id !== 'archived')
-      : [];
-  const archivedGroup =
-    groupBy === 'status'
-      ? groups.find((group) => group.id === 'archived')
-      : undefined;
+  const { primaryStatusGroups, archivedGroup } = useMemo(() => {
+    if (groupBy !== 'status') {
+      return {
+        primaryStatusGroups: [] as SessionGroup[],
+        archivedGroup: undefined,
+      };
+    }
+    return {
+      primaryStatusGroups: groups.filter((group) => group.id !== 'archived'),
+      archivedGroup: groups.find((group) => group.id === 'archived'),
+    };
+  }, [groupBy, groups]);
+
+  const conflictTitlesBySessionId = useMemo(() => {
+    const map = new Map<string, readonly string[]>();
+    for (const session of sessions) {
+      if (session.conflictWithSessionIds.length > 0) {
+        map.set(session.id, resolveConflictPeerTitles(session, sessionsById));
+      }
+    }
+    return map;
+  }, [sessions, sessionsById]);
 
   const renderGroupCardList = (group: SessionGroup) => {
     if (group.sessions.length === 0) {
@@ -72,7 +95,9 @@ export function SessionBoard({
           <SessionCard
             key={session.id}
             session={session}
-            conflictTitles={resolveConflictPeerTitles(session, sessionsById)}
+            conflictTitles={
+              conflictTitlesBySessionId.get(session.id) ?? EMPTY_CONFLICT_TITLES
+            }
             isSelected={session.id === selectedSessionId}
             isArchiving={Boolean(archivingSessionIds[session.id])}
             archiveError={archiveErrors[session.id]}
@@ -94,7 +119,7 @@ export function SessionBoard({
             Session Board
           </h2>
           <span className="rounded-full bg-slate-800 px-2 py-0.5 text-xs text-slate-300">
-            {sessions.length}
+            {visibleCount}
           </span>
         </div>
 
@@ -160,6 +185,15 @@ export function SessionBoard({
             Start an agy CLI session or spawn one to see live status here.
           </p>
         </div>
+      ) : visibleCount === 0 ? (
+        <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-8 text-center">
+          <p className="text-sm font-medium text-slate-300">
+            All sessions are archived
+          </p>
+          <p className="mt-1 text-xs text-slate-500">
+            Enable Show Archived to inspect archived sessions.
+          </p>
+        </div>
       ) : groupBy === 'status' ? (
         <div className="space-y-6">
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
@@ -199,15 +233,6 @@ export function SessionBoard({
             </div>
           ) : null}
         </div>
-      ) : groups.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-slate-800 bg-slate-900/40 p-8 text-center">
-          <p className="text-sm font-medium text-slate-300">
-            All sessions are archived
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            Enable Show Archived to inspect archived sessions by repository.
-          </p>
-        </div>
       ) : (
         <div className="space-y-4">
           {groups.map((group) => (
@@ -236,10 +261,10 @@ export function SessionBoard({
                   <SessionCard
                     key={session.id}
                     session={session}
-                    conflictTitles={resolveConflictPeerTitles(
-                      session,
-                      sessionsById,
-                    )}
+                    conflictTitles={
+                      conflictTitlesBySessionId.get(session.id) ??
+                      EMPTY_CONFLICT_TITLES
+                    }
                     isSelected={session.id === selectedSessionId}
                     isArchiving={Boolean(archivingSessionIds[session.id])}
                     archiveError={archiveErrors[session.id]}
@@ -256,4 +281,4 @@ export function SessionBoard({
       )}
     </section>
   );
-}
+});

@@ -4,10 +4,13 @@ export {
   archiveSession,
   createDaemonApiClient,
   decideApproval,
+  fetchSessionDiff,
   fetchSessions,
+  postSessionReply,
   seedMockData,
   type DaemonApiClient,
   type DaemonApiClientOptions,
+  type SessionActionRequestOptions,
 } from './api/client.js';
 export {
   StatusBadge,
@@ -15,6 +18,8 @@ export {
 } from './components/common/StatusBadge.js';
 export {
   CodeDiffTab,
+  MAX_DIFF_PREVIEW_CHARS,
+  MAX_UNTRACKED_PREVIEW_CHARS,
   type CodeDiffTabProps,
   type SessionDiffFetcher,
 } from './components/inspector/CodeDiffTab.js';
@@ -73,15 +78,12 @@ export {
 } from './features/mission-control/SessionCard.js';
 export {
   type ContextUsageLevel,
-  type FormattedToolInput,
   type MissionControlGroupBy,
   type SessionGroup,
   type StatusLaneId,
   clampContextUsagePct,
-  formatToolInput,
   getContextUsageLevel,
   getErrorSessions,
-  getPendingApprovals,
   getStatusLane,
   groupSessionsByRepo,
   groupSessionsByStatus,
@@ -90,13 +92,13 @@ export {
 } from './features/mission-control/mission-control-utils.js';
 export {
   DEFAULT_MAX_ACTIVITY_ENTRIES,
+  EMPTY_SESSION_ACTIVITIES,
   type SessionActivityEntry,
   type TimelineFilter,
   type TimelineItem,
   appendSessionActivity,
   buildSessionTimeline,
   createReplyActivityEntry,
-  formatToolInputSummary,
 } from './lib/activity-feed.js';
 export {
   type BuildRepoWorktreeOptions,
@@ -107,16 +109,17 @@ export {
   type WorktreeGroup,
   buildRepoWorktreeModel,
   findSessionForDirtyFile,
+  getBaseName,
   getSessionConflictingFiles,
   normalizePosixPath,
   normalizeSessionDirtyFileKey,
 } from './lib/repo-grouping.js';
 export {
-  type SessionActionRequestOptions,
-  SessionEndpointError,
-  fetchSessionDiff,
-  postSessionReply,
-} from './lib/session-actions-api.js';
+  type FormattedToolInput,
+  formatToolInput,
+  formatToolInputSummary,
+  safeFormatToolInputJson,
+} from './lib/tool-input.js';
 export {
   createDashboardStore,
   dashboardStore,
@@ -130,11 +133,15 @@ export {
   type InspectorTab,
 } from './store/dashboard-store.js';
 export {
+  getPendingApprovals,
   selectDashboardCounts,
   selectOrderedApprovals,
   selectOrderedSessions,
+  selectPendingApprovalCount,
   selectPendingApprovals,
+  selectReviewSessionCount,
   selectReviewSessions,
+  selectSessionCount,
 } from './store/selectors.js';
 export {
   useDaemonConnection,

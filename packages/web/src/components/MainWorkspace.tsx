@@ -4,8 +4,7 @@ import { useMemo } from 'react';
 import { MissionControlView } from '../features/mission-control/MissionControlView.js';
 import { useDashboardStore } from '../store/dashboard-store.js';
 import {
-  selectOrderedSessions,
-  selectPendingApprovals,
+  selectPendingApprovalCount,
   selectReviewSessions,
 } from '../store/selectors.js';
 import { ReposWorktreesView } from './repos/ReposWorktreesView.js';
@@ -52,16 +51,14 @@ function SessionPreviewRow({
 }
 
 function MissionControlWorkspaceView() {
-  const sessions = useDashboardStore((state) => state.sessions);
-  const approvals = useDashboardStore((state) => state.approvals);
-
-  const orderedSessions = useMemo(
-    () => selectOrderedSessions(sessions),
-    [sessions],
+  const activeSessionCount = useDashboardStore(
+    (state) =>
+      Object.values(state.sessions).filter(
+        (session) => session.status !== 'archived',
+      ).length,
   );
-  const pendingApprovals = useMemo(
-    () => selectPendingApprovals(approvals),
-    [approvals],
+  const pendingApprovalCount = useDashboardStore((state) =>
+    selectPendingApprovalCount(state.approvals),
   );
 
   return (
@@ -72,8 +69,8 @@ function MissionControlWorkspaceView() {
             Mission Control
           </h1>
           <p className="text-sm text-zinc-400">
-            {orderedSessions.length} active session(s) ·{' '}
-            {pendingApprovals.length} pending approval(s)
+            {activeSessionCount} active session(s) · {pendingApprovalCount}{' '}
+            pending approval(s)
           </p>
         </div>
       </div>

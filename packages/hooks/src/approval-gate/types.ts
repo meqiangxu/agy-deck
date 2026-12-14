@@ -49,6 +49,7 @@ export type ApprovalTransport = (
   options?: {
     endpoint?: string;
     timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
     maxResponseBytes?: number;
   },

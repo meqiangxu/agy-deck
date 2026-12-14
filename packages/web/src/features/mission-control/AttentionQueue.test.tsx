@@ -275,14 +275,163 @@ describe('AttentionQueue', () => {
     );
     expect(onApprove).not.toHaveBeenCalled();
 
-    const dialog = document.createElement('div');
-    dialog.setAttribute('role', 'dialog');
-    document.body.appendChild(dialog);
+    const nonModalDialog = document.createElement('div');
+    nonModalDialog.setAttribute('role', 'dialog');
+    const innerButton = document.createElement('button');
+    innerButton.type = 'button';
+    nonModalDialog.appendChild(innerButton);
+    document.body.appendChild(nonModalDialog);
+
+    // Enter inside a non-modal dialog is ignored.
+    innerButton.focus();
+    innerButton.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    );
+    expect(onApprove).not.toHaveBeenCalled();
+
+    // Enter outside a non-modal dialog still approves.
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    );
+    expect(onApprove).toHaveBeenCalledTimes(1);
+    nonModalDialog.remove();
+
+    // Enter when a modal dialog (aria-modal="true") is present is blocked.
+    const modalDialog = document.createElement('div');
+    modalDialog.setAttribute('role', 'dialog');
+    modalDialog.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modalDialog);
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    );
+    expect(onApprove).toHaveBeenCalledTimes(1);
+    modalDialog.remove();
+  });
+
+  it('hides Enter hints and blocks Enter when isModalOpen is true', () => {
+    const onApprove = vi.fn();
+    const approval = makeApproval();
+
+    render(
+      <AttentionQueue
+        approvals={[approval]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        isModalOpen={true}
+        submittingApprovalIds={{}}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={onApprove}
+        onReject={vi.fn()}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.queryByText(/to approve top request/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Enter')).not.toBeInTheDocument();
+
     document.body.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
     );
     expect(onApprove).not.toHaveBeenCalled();
-    dialog.remove();
+  });
+
+  it('suppresses Enter-to-approve and hints while Reject form is open and restores on cancel/resolution', async () => {
+    const user = userEvent.setup();
+    const onApprove = vi.fn();
+    const first = makeApproval({ id: '00000000-0000-4000-8000-000000000001' });
+    const second = makeApproval({
+      id: '00000000-0000-4000-8000-000000000002',
+    });
+
+    const { rerender } = render(
+      <AttentionQueue
+        approvals={[first, second]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        submittingApprovalIds={{}}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={onApprove}
+        onReject={vi.fn()}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/to approve top request/i)).toBeInTheDocument();
+    expect(screen.getAllByText('Enter').length).toBeGreaterThan(0);
+
+    // Open Reject form on the first approval.
+    const [firstRejectButton] = screen.getAllByRole('button', {
+      name: 'Reject',
+    });
+    expect(firstRejectButton).toBeDefined();
+    if (firstRejectButton) {
+      await user.click(firstRejectButton);
+    }
+
+    expect(
+      screen.queryByText(/to approve top request/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText('Enter')).not.toBeInTheDocument();
+
+    // IME Escape inside Reject input does not close the Reject form.
+    const reasonInput = screen.getByLabelText('Rejection reason');
+    fireEvent.keyDown(reasonInput, { key: 'Escape', isComposing: true });
+    expect(screen.getByLabelText('Rejection reason')).toBeInTheDocument();
+
+    // Blurring the Reject input and pressing Enter on document.body must not
+    // approve.
+    reasonInput.blur();
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    );
+    expect(onApprove).not.toHaveBeenCalled();
+
+    // Canceling via Escape restores Enter hints and Enter-to-approve.
+    reasonInput.focus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByLabelText('Rejection reason')).not.toBeInTheDocument();
+    expect(screen.getByText(/to approve top request/i)).toBeInTheDocument();
+
+    // Open Reject form again, then resolve/remove that approval.
+    const [reopenedRejectButton] = screen.getAllByRole('button', {
+      name: 'Reject',
+    });
+    if (reopenedRejectButton) {
+      await user.click(reopenedRejectButton);
+    }
+    expect(
+      screen.queryByText(/to approve top request/i),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <AttentionQueue
+        approvals={[second]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        submittingApprovalIds={{}}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={onApprove}
+        onReject={vi.fn()}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/to approve top request/i)).toBeInTheDocument();
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    );
+    expect(onApprove).toHaveBeenCalledWith(second.id);
   });
 
   it('wires Inspect and Archive actions on ErrorSessionCard', async () => {
@@ -310,6 +459,10 @@ describe('AttentionQueue', () => {
         onArchiveSession={onArchiveSession}
       />,
     );
+
+    const errorBadge = screen.getByText('Error');
+    expect(errorBadge.className).toContain('text-rose-300');
+    expect(errorBadge.className).toContain('rounded-full');
 
     await user.click(screen.getByRole('button', { name: 'Inspect' }));
     expect(onSelectSession).toHaveBeenCalledWith('err-2');
@@ -464,7 +617,7 @@ describe('AttentionQueue', () => {
         type: 'INIT_STATE',
         payload: { sessions: [session], approvals: [approval] },
       });
-      dashboardStore.getState().openInspector(session.id, 'activity');
+      dashboardStore.getState().selectSession(session.id, 'activity');
     });
 
     render(
@@ -550,5 +703,42 @@ describe('AttentionQueue', () => {
     expect(errCard).toHaveTextContent('Session encountered an error');
     expect(screen.getByRole('alert')).toHaveTextContent('Archive failed');
     expect(screen.getByRole('button', { name: 'Archive' })).toBeDisabled();
+  });
+
+  it('memoizes formatted toolInput while typing in Reject input', async () => {
+    const user = userEvent.setup();
+    const approval = makeApproval({
+      toolName: 'custom_tool',
+      toolInput: { nested: { key: 'value' }, count: 2 },
+    });
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+
+    render(
+      <AttentionQueue
+        approvals={[approval]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        submittingApprovalIds={{}}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+
+    const countToolInputStringify = () =>
+      stringifySpy.mock.calls.filter(
+        ([arg]) => typeof arg === 'object' && arg !== null && 'nested' in arg,
+      ).length;
+
+    expect(countToolInputStringify()).toBe(1);
+
+    await user.click(screen.getByRole('button', { name: 'Reject' }));
+    await user.type(screen.getByLabelText('Rejection reason'), 'abcde');
+
+    expect(countToolInputStringify()).toBe(1);
   });
 });
