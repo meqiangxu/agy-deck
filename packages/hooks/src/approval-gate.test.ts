@@ -9,6 +9,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  AGY_DECK_SESSION_ID_ENV,
   type ApprovalDecideResponse,
   type ApprovalRequest,
   type ApprovalWaitResponse,
@@ -151,6 +152,48 @@ describe('parseApprovalInput', () => {
       toolInput: { path: 'a.ts' },
       timeoutMs: DEFAULT_APPROVAL_TIMEOUT_MS,
     });
+  });
+
+  it('prefers valid AGY_DECK_SESSION_ID over stdin IDs and rejects invalid IDs', () => {
+    const overridden = parseApprovalInput(
+      JSON.stringify({
+        sessionId: 'stdin-sess',
+        cwd: '/tmp/ws',
+        toolName: 'run_command',
+      }),
+      '/tmp/ws',
+      { [AGY_DECK_SESSION_ID_ENV]: '  daemon-corr-1  ' },
+    );
+    expect(overridden?.sessionId).toBe('daemon-corr-1');
+
+    const supplied = parseApprovalInput(
+      JSON.stringify({ cwd: '/tmp/ws', toolName: 'run_command' }),
+      '/tmp/ws',
+      { [AGY_DECK_SESSION_ID_ENV]: 'daemon-corr-2' },
+    );
+    expect(supplied?.sessionId).toBe('daemon-corr-2');
+
+    const invalidEnvFallback = parseApprovalInput(
+      JSON.stringify({
+        conversation_id: 'conv-fallback',
+        cwd: '/tmp/ws',
+        toolName: 'run_command',
+      }),
+      '/tmp/ws',
+      { [AGY_DECK_SESSION_ID_ENV]: '-evil' },
+    );
+    expect(invalidEnvFallback?.sessionId).toBe('conv-fallback');
+
+    const invalidStdin = parseApprovalInput(
+      JSON.stringify({
+        sessionId: '-bad',
+        cwd: '/tmp/ws',
+        toolName: 'run_command',
+      }),
+      '/tmp/ws',
+      {},
+    );
+    expect(invalidStdin).toBeNull();
   });
 
   it('normalizes omitted, null, string, and array toolInput values', () => {
@@ -444,6 +487,32 @@ describe('runApprovalGate & requestApprovalFromDaemon integration', () => {
     });
     expect(passRes.outcome).toBe('fallback');
     expect(passOut.readText()).toBe('');
+  });
+
+  it('forwards env.AGY_DECK_SESSION_ID in runApprovalGate', async () => {
+    const out = createCaptureWritable();
+    const transport = vi.fn().mockResolvedValue({
+      ok: true,
+      response: {
+        approvalId: randomUUID(),
+        status: 'approved',
+        decision: 'allow',
+      },
+    });
+
+    const res = await runApprovalGate({
+      stdin: createStdinStream(JSON.stringify(payload)),
+      stdout: out.stream,
+      baseUrl: 'http://127.0.0.1:4099',
+      env: { [AGY_DECK_SESSION_ID_ENV]: 'gate-corr-1' },
+      transport,
+    });
+
+    expect(res.outcome).toBe('decided');
+    expect(transport).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: 'gate-corr-1' }),
+      expect.any(Object),
+    );
   });
 
   it('handles HTTP errors, invalid JSON, oversize, and abrupt close', async () => {

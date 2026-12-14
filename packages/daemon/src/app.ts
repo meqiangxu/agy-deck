@@ -40,6 +40,7 @@ import { type DaemonStore } from './store.js';
 
 /** Optional dependencies and lifecycle hooks for `createApp`. */
 export interface CreateAppOptions {
+  agyBin?: string;
   launchSession?: SessionLauncher;
   gitDiffExecutor?: GitDiffExecutor;
   agyExecutor?: AgyExecutor;
@@ -224,13 +225,18 @@ export function createApp(
   options: CreateAppOptions = {},
 ): Hono {
   const app = new Hono();
-  const launchSession = options.launchSession ?? createSessionLauncher();
+  const launchSession =
+    options.launchSession ?? createSessionLauncher({ agyBin: options.agyBin });
   const gitDiffExecutor =
     options.gitDiffExecutor ??
     new GitDiffExecutor({ commandRunner: options.commandRunner });
   const agyExecutor =
     options.agyExecutor ??
-    new AgyExecutor({ commandRunner: options.commandRunner });
+    new AgyExecutor({
+      agyBin: options.agyBin,
+      commandRunner: options.commandRunner,
+      launchSession,
+    });
   const activeSessionMutations = new Set<string>();
 
   app.use('*', async (c, next) => {

@@ -1,14 +1,20 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type SessionState } from '@agy-deck/shared';
 import {
   AgyExecutor,
   DEFAULT_HANDOFF_SUMMARY_PROMPT,
+  buildHandoffChildPrompt,
+  buildHandoffSummaryPrompt,
   parseAgyJsonOutput,
 } from './agy-executor.js';
 import { type CommandRunner } from './command-runner.js';
+import {
+  SessionLaunchError,
+  type SessionLauncher,
+} from './session-launcher.js';
 
 const tempDirs: string[] = [];
 
@@ -95,6 +101,71 @@ describe('parseAgyJsonOutput', () => {
     });
     expect(parseAgyJsonOutput('   ')).toEqual({});
   });
+
+  it('prefers explicit session keys over generic id in NDJSON and nested objects', () => {
+    const ndjson = [
+      JSON.stringify({ type: 'init', session_id: 'conv_real_1' }),
+      JSON.stringify({ type: 'message', id: 'msg_999', text: 'Final text' }),
+    ].join('\n');
+    expect(parseAgyJsonOutput(ndjson)).toEqual({
+      text: 'Final text',
+      sessionId: 'conv_real_1',
+    });
+
+    expect(
+      parseAgyJsonOutput(
+        JSON.stringify({
+          id: 'evt_outer',
+          result: { session_id: 'conv_nested', text: 'Nested reply' },
+        }),
+      ),
+    ).toEqual({
+      text: 'Nested reply',
+      sessionId: 'conv_nested',
+    });
+
+    expect(
+      parseAgyJsonOutput(
+        JSON.stringify({
+          id: 'fallback-id-only',
+          text: 'Only generic id',
+        }),
+      ),
+    ).toEqual({
+      text: 'Only generic id',
+      sessionId: 'fallback-id-only',
+    });
+  });
+});
+
+describe('handoff prompt builders', () => {
+  it('preserves 4-part summary prompt and appends optional instructions', () => {
+    expect(buildHandoffSummaryPrompt()).toBe(DEFAULT_HANDOFF_SUMMARY_PROMPT);
+    expect(buildHandoffSummaryPrompt('   ')).toBe(
+      DEFAULT_HANDOFF_SUMMARY_PROMPT,
+    );
+
+    const withCustom = buildHandoffSummaryPrompt('Focus on auth tests.');
+    expect(withCustom).toContain(DEFAULT_HANDOFF_SUMMARY_PROMPT);
+    expect(withCustom).toContain('Additional handoff instructions:');
+    expect(withCustom).toContain('Focus on auth tests.');
+  });
+
+  it('includes optional instructions in buildHandoffChildPrompt', () => {
+    const parent = makeSession('/tmp/repo');
+    const withoutExtra = buildHandoffChildPrompt(parent, 'Summary text', '  ');
+    expect(withoutExtra).not.toContain('Additional handoff instructions:');
+
+    const withExtra = buildHandoffChildPrompt(
+      parent,
+      'Summary text',
+      'Run vitest first',
+    );
+    expect(withExtra).toContain('Handoff summary:\nSummary text');
+    expect(withExtra).toContain(
+      'Additional handoff instructions:\nRun vitest first',
+    );
+  });
 });
 
 describe('AgyExecutor', () => {
@@ -132,7 +203,7 @@ describe('AgyExecutor', () => {
     ]);
   });
 
-  it('executes handoff summary then child launch in targetCwd', async () => {
+  it('executes handoff summary then launches child non-blocking in targetCwd', async () => {
     const parentCwd = createTempDir();
     const targetCwd = createTempDir();
     const parentSession = makeSession(parentCwd, { branch: 'feat/auth' });
@@ -144,80 +215,165 @@ describe('AgyExecutor', () => {
 
     const runner: CommandRunner = (file, args, options) => {
       calls.push({ file, args, cwd: options.cwd });
-      if (calls.length === 1) {
-        return Promise.resolve({
-          ok: true,
-          stdout: JSON.stringify({ summary: 'Auth tests need update.' }),
-          stderr: '',
-        });
-      }
       return Promise.resolve({
         ok: true,
-        stdout: JSON.stringify({ session_id: 'child-from-cli' }),
+        stdout: JSON.stringify({ summary: 'Auth tests need update.' }),
         stderr: '',
       });
     };
 
-    const executor = new AgyExecutor({ commandRunner: runner });
+    const launchCalls: Array<{
+      cwd: string;
+      prompt: string;
+      sessionId?: string;
+    }> = [];
+    const launchSession: SessionLauncher = (params) => {
+      launchCalls.push(params);
+      return Promise.resolve({
+        sessionId: params.sessionId ?? 'child-from-launcher',
+        cwd: params.cwd,
+        title: 'Child session',
+        pid: 9001,
+      });
+    };
+
+    const executor = new AgyExecutor({
+      commandRunner: runner,
+      launchSession,
+      generateId: () => 'child-generated-1',
+    });
     const res = await executor.handoff({
       parentSession,
       targetCwd,
+      prompt: 'Focus on token refresh',
     });
 
     expect(res).toEqual({
-      childSessionId: 'child-from-cli',
-      targetCwd,
+      childSessionId: 'child-generated-1',
+      targetCwd: path.resolve(targetCwd),
       summary: 'Auth tests need update.',
     });
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(1);
     expect(calls[0]).toEqual({
       file: 'agy',
       args: [
         '--conversation',
         'parent-session-1',
         '-p',
-        DEFAULT_HANDOFF_SUMMARY_PROMPT,
+        buildHandoffSummaryPrompt('Focus on token refresh'),
         '--output-format',
         'json',
       ],
-      cwd: parentCwd,
+      cwd: path.resolve(parentCwd),
     });
-    expect(calls[1]?.cwd).toBe(targetCwd);
-    expect(calls[1]?.args[0]).toBe('-p');
-    expect(calls[1]?.args[1]).toContain('Auth tests need update.');
-    expect(calls[1]?.args[2]).toBe('--output-format');
-    expect(calls[1]?.args[3]).toBe('json');
+    expect(launchCalls).toHaveLength(1);
+    expect(launchCalls[0]?.cwd).toBe(path.resolve(targetCwd));
+    expect(launchCalls[0]?.sessionId).toBe('child-generated-1');
+    expect(launchCalls[0]?.prompt).toContain('Auth tests need update.');
+    expect(launchCalls[0]?.prompt).toContain('Focus on token refresh');
   });
 
-  it('falls back to generated UUID if child ID is missing or collides with parent', async () => {
+  it('regenerates candidateId before launch if it collides with parentSession.id', async () => {
     const parentCwd = createTempDir();
     const parentSession = makeSession(parentCwd);
-    let callCount = 0;
 
-    const runner: CommandRunner = () => {
-      callCount += 1;
-      if (callCount === 1) {
-        return Promise.resolve({
-          ok: true,
-          stdout: 'Summary text',
-          stderr: '',
-        });
+    const runner: CommandRunner = () =>
+      Promise.resolve({
+        ok: true,
+        stdout: 'Summary text',
+        stderr: '',
+      });
+
+    const launchCalls: string[] = [];
+    const launchSession: SessionLauncher = (params) => {
+      if (params.sessionId) {
+        launchCalls.push(params.sessionId);
       }
       return Promise.resolve({
-        ok: true,
-        stdout: JSON.stringify({ session_id: parentSession.id }),
-        stderr: '',
+        sessionId: params.sessionId ?? 'fallback',
+        cwd: params.cwd,
+        title: 'Child',
       });
     };
 
     const executor = new AgyExecutor({
       commandRunner: runner,
-      generateId: () => 'generated-child-uuid',
+      launchSession,
+      generateId: () => parentSession.id,
     });
     const res = await executor.handoff({ parentSession });
 
-    expect(res.childSessionId).toBe('generated-child-uuid');
-    expect(res.targetCwd).toBe(parentCwd);
+    expect(res.childSessionId).not.toBe(parentSession.id);
+    expect(launchCalls).toEqual([res.childSessionId]);
+    expect(res.targetCwd).toBe(path.resolve(parentCwd));
+  });
+
+  it('maps SessionLaunchError and aborts before launching child', async () => {
+    const cwd = createTempDir();
+    const parentSession = makeSession(cwd);
+    const runner: CommandRunner = () =>
+      Promise.resolve({ ok: true, stdout: 'Summary', stderr: '' });
+
+    const notFoundExecutor = new AgyExecutor({
+      commandRunner: runner,
+      launchSession: () =>
+        Promise.reject(
+          new SessionLaunchError('missing bin', 'LAUNCH_FAILED', 503),
+        ),
+    });
+    await expect(
+      notFoundExecutor.handoff({ parentSession }),
+    ).rejects.toMatchObject({ code: 'AGY_NOT_FOUND' });
+
+    const execErrExecutor = new AgyExecutor({
+      commandRunner: runner,
+      launchSession: () =>
+        Promise.reject(
+          new SessionLaunchError('spawn failed', 'LAUNCH_FAILED', 502),
+        ),
+    });
+    await expect(
+      execErrExecutor.handoff({ parentSession }),
+    ).rejects.toMatchObject({ code: 'AGY_EXEC_ERROR' });
+
+    const invalidCwdExecutor = new AgyExecutor({
+      commandRunner: runner,
+      launchSession: () =>
+        Promise.reject(new SessionLaunchError('bad cwd', 'INVALID_CWD', 400)),
+    });
+    await expect(
+      invalidCwdExecutor.handoff({ parentSession }),
+    ).rejects.toMatchObject({ code: 'INVALID_CWD' });
+
+    const controller = new AbortController();
+    const launchSpy = vi.fn();
+    const abortingExecutor = new AgyExecutor({
+      commandRunner: () => {
+        controller.abort();
+        return Promise.resolve({ ok: true, stdout: 'Summary', stderr: '' });
+      },
+      launchSession: launchSpy,
+    });
+    await expect(
+      abortingExecutor.handoff({ parentSession, signal: controller.signal }),
+    ).rejects.toMatchObject({ code: 'REQUEST_ABORTED' });
+    expect(launchSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects leading "-" and control chars in sessionId before invoking agy', async () => {
+    const cwd = createTempDir();
+    const runner = vi.fn();
+    const executor = new AgyExecutor({
+      commandRunner: runner as unknown as CommandRunner,
+    });
+
+    await expect(
+      executor.reply({ sessionId: '-flag', cwd, message: 'hi' }),
+    ).rejects.toMatchObject({ code: 'AGY_EXEC_ERROR' });
+    await expect(
+      executor.handoff({ parentSession: makeSession(cwd, { id: 'bad\nid' }) }),
+    ).rejects.toMatchObject({ code: 'AGY_EXEC_ERROR' });
+    expect(runner).not.toHaveBeenCalled();
   });
 
   it('validates cwd and targetCwd before invoking agy', async () => {

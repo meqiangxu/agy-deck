@@ -1,6 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import { type SessionState, sessionIdSchema } from '@agy-deck/shared';
 import {
   type CommandRunner,
@@ -8,10 +6,16 @@ import {
   execFileCommandRunner,
 } from './command-runner.js';
 import {
-  DEFAULT_AGY_BIN,
   DEFAULT_AGY_COMMAND_TIMEOUT_MS,
   DEFAULT_AGY_MAX_BUFFER_BYTES,
+  resolveAgyBin,
 } from './config.js';
+import { DirectoryValidationError, validateDirectory } from './directory.js';
+import {
+  SessionLaunchError,
+  type SessionLauncher,
+  createSessionLauncher,
+} from './session-launcher.js';
 
 export const DEFAULT_HANDOFF_SUMMARY_PROMPT = [
   'Summarize the current session state for handoff to a fresh session.',
@@ -44,6 +48,7 @@ export class AgyExecutorError extends Error {
 export interface AgyExecutorOptions {
   agyBin?: string;
   commandRunner?: CommandRunner;
+  launchSession?: SessionLauncher;
   timeoutMs?: number;
   maxBufferBytes?: number;
   generateId?: () => string;
@@ -100,19 +105,25 @@ function extractStringField(
   return undefined;
 }
 
-function extractSessionIdFromObject(
+const EXPLICIT_SESSION_ID_KEYS = [
+  'session_id',
+  'conversation_id',
+  'sessionId',
+  'conversationId',
+] as const;
+
+const FALLBACK_SESSION_ID_KEYS = ['id'] as const;
+
+function extractValidSessionId(
   obj: Record<string, unknown>,
+  keys: readonly string[],
 ): string | undefined {
-  const idKeys = [
-    'session_id',
-    'conversation_id',
-    'sessionId',
-    'conversationId',
-    'id',
-  ];
-  const candidate = extractStringField(obj, idKeys);
-  if (candidate !== undefined) {
-    const parsed = sessionIdSchema.safeParse(candidate);
+  for (const key of keys) {
+    const value = obj[key];
+    if (typeof value !== 'string') {
+      continue;
+    }
+    const parsed = sessionIdSchema.safeParse(value);
     if (parsed.success) {
       return parsed.data;
     }
@@ -134,9 +145,15 @@ function extractTextFromObject(
   ]);
 }
 
-function parseJsonObjectOutput(
+interface DetailedParsedObject {
+  text?: string;
+  explicitSessionId?: string;
+  fallbackSessionId?: string;
+}
+
+function parseJsonObjectDetailed(
   obj: Record<string, unknown>,
-): ParsedAgyJsonOutput {
+): DetailedParsedObject {
   const nestedCandidates: Array<Record<string, unknown>> = [obj];
   if (isPlainObject(obj.result)) {
     nestedCandidates.push(obj.result);
@@ -145,12 +162,30 @@ function parseJsonObjectOutput(
     nestedCandidates.push(obj.data);
   }
 
-  let sessionId: string | undefined;
+  let explicitSessionId: string | undefined;
+  let fallbackSessionId: string | undefined;
   let text: string | undefined;
   for (const candidate of nestedCandidates) {
-    sessionId ??= extractSessionIdFromObject(candidate);
+    explicitSessionId ??= extractValidSessionId(
+      candidate,
+      EXPLICIT_SESSION_ID_KEYS,
+    );
+    fallbackSessionId ??= extractValidSessionId(
+      candidate,
+      FALLBACK_SESSION_ID_KEYS,
+    );
     text ??= extractTextFromObject(candidate);
   }
+
+  return { text, explicitSessionId, fallbackSessionId };
+}
+
+function parseJsonObjectOutput(
+  obj: Record<string, unknown>,
+): ParsedAgyJsonOutput {
+  const { text, explicitSessionId, fallbackSessionId } =
+    parseJsonObjectDetailed(obj);
+  const sessionId = explicitSessionId ?? fallbackSessionId;
 
   const parsed: ParsedAgyJsonOutput = {};
   if (text !== undefined) {
@@ -188,7 +223,8 @@ export function parseAgyJsonOutput(stdout: string): ParsedAgyJsonOutput {
   const lines = trimmed.split(/\r?\n/);
   let sawJsonObject = false;
   let text: string | undefined;
-  let sessionId: string | undefined;
+  let explicitSessionId: string | undefined;
+  let fallbackSessionId: string | undefined;
 
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index]?.trim() ?? '';
@@ -199,10 +235,11 @@ export function parseAgyJsonOutput(stdout: string): ParsedAgyJsonOutput {
       const parsedLine = JSON.parse(line) as unknown;
       if (isPlainObject(parsedLine)) {
         sawJsonObject = true;
-        const extracted = parseJsonObjectOutput(parsedLine);
+        const extracted = parseJsonObjectDetailed(parsedLine);
         text ??= extracted.text;
-        sessionId ??= extracted.sessionId;
-        if (text !== undefined && sessionId !== undefined) {
+        explicitSessionId ??= extracted.explicitSessionId;
+        fallbackSessionId ??= extracted.fallbackSessionId;
+        if (text !== undefined && explicitSessionId !== undefined) {
           break;
         }
       }
@@ -212,6 +249,7 @@ export function parseAgyJsonOutput(stdout: string): ParsedAgyJsonOutput {
   }
 
   if (sawJsonObject) {
+    const sessionId = explicitSessionId ?? fallbackSessionId;
     const accumulated: ParsedAgyJsonOutput = {};
     if (text !== undefined) {
       accumulated.text = text;
@@ -226,12 +264,31 @@ export function parseAgyJsonOutput(stdout: string): ParsedAgyJsonOutput {
 }
 
 /**
+ * Builds the summary prompt sent to the parent session during handoff,
+ * preserving the structured 4-part summary instructions when optional custom
+ * instructions are provided.
+ */
+export function buildHandoffSummaryPrompt(additionalPrompt?: string): string {
+  const trimmed = additionalPrompt?.trim();
+  if (!trimmed) {
+    return DEFAULT_HANDOFF_SUMMARY_PROMPT;
+  }
+  return [
+    DEFAULT_HANDOFF_SUMMARY_PROMPT,
+    '',
+    'Additional handoff instructions:',
+    trimmed,
+  ].join('\n');
+}
+
+/**
  * Builds the initial seed prompt passed to the newly spawned handoff child
  * session.
  */
 export function buildHandoffChildPrompt(
   parentSession: SessionState,
   summary: string,
+  additionalPrompt?: string,
 ): string {
   const lines = [
     `Continuing work handed off from session "${parentSession.title}" (${parentSession.id}).`,
@@ -241,30 +298,46 @@ export function buildHandoffChildPrompt(
     lines.push(`Branch: ${parentSession.branch}`);
   }
   lines.push('', 'Handoff summary:', summary);
+  const trimmed = additionalPrompt?.trim();
+  if (trimmed) {
+    lines.push('', 'Additional handoff instructions:', trimmed);
+  }
   return lines.join('\n');
 }
 
 async function assertValidDirectory(
   dirPath: string,
   label: string,
-): Promise<void> {
+  requireAbsolute = false,
+): Promise<string> {
   try {
-    const stat = await fs.promises.stat(dirPath);
-    if (!stat.isDirectory()) {
-      throw new AgyExecutorError(
-        'INVALID_CWD',
-        `${label} is not a directory: "${dirPath}"`,
-      );
-    }
+    return await validateDirectory(dirPath, { label, requireAbsolute });
   } catch (error) {
-    if (error instanceof AgyExecutorError) {
-      throw error;
+    if (error instanceof DirectoryValidationError) {
+      throw new AgyExecutorError('INVALID_CWD', error.message);
     }
-    throw new AgyExecutorError(
-      'INVALID_CWD',
-      `${label} does not exist: "${dirPath}"`,
-    );
+    throw error;
   }
+}
+
+function validateCliSessionId(sessionId: string): string {
+  const parsed = sessionIdSchema.safeParse(sessionId);
+  if (!parsed.success) {
+    const message =
+      parsed.error.issues[0]?.message ?? 'Session ID is invalid for CLI args';
+    throw new AgyExecutorError('AGY_EXEC_ERROR', message);
+  }
+  return parsed.data;
+}
+
+function mapLaunchErrorToAgyError(error: SessionLaunchError): AgyExecutorError {
+  if (error.code === 'INVALID_CWD') {
+    return new AgyExecutorError('INVALID_CWD', error.message);
+  }
+  if (error.statusCode === 503) {
+    return new AgyExecutorError('AGY_NOT_FOUND', error.message);
+  }
+  return new AgyExecutorError('AGY_EXEC_ERROR', error.message);
 }
 
 function mapAgyFailureToError(
@@ -305,21 +378,24 @@ function mapAgyFailureToError(
 export class AgyExecutor {
   private readonly agyBin: string;
   private readonly commandRunner: CommandRunner;
+  private readonly launchSession: SessionLauncher;
   private readonly timeoutMs: number;
   private readonly maxBufferBytes: number;
   private readonly generateId: () => string;
 
   constructor(options: AgyExecutorOptions = {}) {
-    const rawBin = (options.agyBin ?? DEFAULT_AGY_BIN).trim();
-    if (rawBin.length === 0) {
-      throw new RangeError('Invalid agyBin: must not be empty');
-    }
-    this.agyBin = rawBin;
+    this.agyBin = resolveAgyBin(options.agyBin);
     this.commandRunner = options.commandRunner ?? execFileCommandRunner;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_AGY_COMMAND_TIMEOUT_MS;
     this.maxBufferBytes =
       options.maxBufferBytes ?? DEFAULT_AGY_MAX_BUFFER_BYTES;
     this.generateId = options.generateId ?? (() => crypto.randomUUID());
+    this.launchSession =
+      options.launchSession ??
+      createSessionLauncher({
+        agyBin: this.agyBin,
+        generateId: this.generateId,
+      });
   }
 
   /** Sends a quick-reply message to an existing `agy` conversation. */
@@ -328,13 +404,14 @@ export class AgyExecutor {
       throw new AgyExecutorError('REQUEST_ABORTED', 'Reply request aborted');
     }
 
-    await assertValidDirectory(input.cwd, 'Session cwd');
+    const sessionId = validateCliSessionId(input.sessionId);
+    const resolvedCwd = await assertValidDirectory(input.cwd, 'Session cwd');
 
     const result = await this.commandRunner(
       this.agyBin,
-      ['--conversation', input.sessionId, '-p', input.message],
+      ['--conversation', sessionId, '-p', input.message],
       {
-        cwd: input.cwd,
+        cwd: resolvedCwd,
         timeoutMs: this.timeoutMs,
         maxBufferBytes: this.maxBufferBytes,
         signal: input.signal,
@@ -357,32 +434,29 @@ export class AgyExecutor {
       throw new AgyExecutorError('REQUEST_ABORTED', 'Handoff request aborted');
     }
 
-    const effectiveTargetCwd = input.targetCwd ?? input.parentSession.cwd;
-    if (input.targetCwd !== undefined && !path.isAbsolute(input.targetCwd)) {
-      throw new AgyExecutorError(
-        'INVALID_CWD',
-        `targetCwd must be an absolute path: "${input.targetCwd}"`,
-      );
-    }
+    const parentId = validateCliSessionId(input.parentSession.id);
+    const resolvedParentCwd = await assertValidDirectory(
+      input.parentSession.cwd,
+      'Session cwd',
+    );
+    const resolvedTargetCwd =
+      input.targetCwd !== undefined
+        ? await assertValidDirectory(input.targetCwd, 'targetCwd', true)
+        : resolvedParentCwd;
 
-    await assertValidDirectory(input.parentSession.cwd, 'Session cwd');
-    if (effectiveTargetCwd !== input.parentSession.cwd) {
-      await assertValidDirectory(effectiveTargetCwd, 'targetCwd');
-    }
-
-    const summaryPrompt = input.prompt ?? DEFAULT_HANDOFF_SUMMARY_PROMPT;
+    const summaryPrompt = buildHandoffSummaryPrompt(input.prompt);
     const summaryRes = await this.commandRunner(
       this.agyBin,
       [
         '--conversation',
-        input.parentSession.id,
+        parentId,
         '-p',
         summaryPrompt,
         '--output-format',
         'json',
       ],
       {
-        cwd: input.parentSession.cwd,
+        cwd: resolvedParentCwd,
         timeoutMs: this.timeoutMs,
         maxBufferBytes: this.maxBufferBytes,
         signal: input.signal,
@@ -405,34 +479,38 @@ export class AgyExecutor {
       );
     }
 
+    if (input.signal?.aborted) {
+      throw new AgyExecutorError('REQUEST_ABORTED', 'Handoff request aborted');
+    }
+
     const childSeedPrompt = buildHandoffChildPrompt(
       input.parentSession,
       summary,
+      input.prompt,
     );
-    const childRes = await this.commandRunner(
-      this.agyBin,
-      ['-p', childSeedPrompt, '--output-format', 'json'],
-      {
-        cwd: effectiveTargetCwd,
-        timeoutMs: this.timeoutMs,
-        maxBufferBytes: this.maxBufferBytes,
-        signal: input.signal,
-      },
-    );
-    if (!childRes.ok) {
-      throw mapAgyFailureToError(childRes, this.agyBin, 'agy handoff launch');
+    let candidateId = this.generateId();
+    if (candidateId === parentId) {
+      candidateId = crypto.randomUUID();
     }
 
-    const parsedChild = parseAgyJsonOutput(childRes.stdout);
-    const extractedId = parsedChild.sessionId;
-    const childSessionId =
-      extractedId !== undefined && extractedId !== input.parentSession.id
-        ? extractedId
-        : this.generateId();
+    let launched: Awaited<ReturnType<SessionLauncher>>;
+    try {
+      launched = await this.launchSession({
+        cwd: resolvedTargetCwd,
+        prompt: childSeedPrompt,
+        sessionId: candidateId,
+      });
+    } catch (error) {
+      if (error instanceof SessionLaunchError) {
+        throw mapLaunchErrorToAgyError(error);
+      }
+      throw error;
+    }
 
     return {
-      childSessionId,
-      targetCwd: effectiveTargetCwd,
+      childSessionId:
+        launched.sessionId !== parentId ? launched.sessionId : candidateId,
+      targetCwd: resolvedTargetCwd,
       summary,
     };
   }

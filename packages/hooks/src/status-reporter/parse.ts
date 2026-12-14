@@ -1,7 +1,9 @@
 import path from 'node:path';
 import {
+  AGY_DECK_SESSION_ID_ENV,
   type IngestStatusRequest,
   type SessionStatus,
+  normalizeSessionId,
   normalizeTimestampMs,
 } from '@agy-deck/shared';
 import { type ParsedStatusInput, type StatusDisplayInfo } from './types.js';
@@ -23,6 +25,16 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
   for (const value of values) {
     if (typeof value === 'string' && value.trim().length > 0) {
       return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function pickValidSessionId(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    const normalized = normalizeSessionId(value);
+    if (normalized !== null) {
+      return normalized;
     }
   }
   return undefined;
@@ -124,6 +136,7 @@ function deriveProjectName(targetPath: string): string {
 export function parseStatusInput(
   rawInput: string,
   fallbackCwd: string = process.cwd(),
+  env: NodeJS.ProcessEnv = {},
 ): ParsedStatusInput {
   const safeFallbackCwd =
     fallbackCwd.trim().length > 0 ? fallbackCwd.trim() : process.cwd();
@@ -156,7 +169,8 @@ export function parseStatusInput(
     : undefined;
   const usage = isRecord(parsedJson.usage) ? parsedJson.usage : undefined;
 
-  const id = pickNonEmptyString(
+  const id = pickValidSessionId(
+    env[AGY_DECK_SESSION_ID_ENV],
     parsedJson.id,
     parsedJson.session_id,
     parsedJson.conversation_id,

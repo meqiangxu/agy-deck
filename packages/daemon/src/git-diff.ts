@@ -15,6 +15,7 @@ import {
   DEFAULT_UNTRACKED_MAX_FILE_BYTES,
   DEFAULT_UNTRACKED_MAX_TOTAL_BYTES,
 } from './config.js';
+import { DirectoryValidationError, validateDirectory } from './directory.js';
 import {
   buildGitEnv,
   parseGitStatusPorcelainV2Detailed,
@@ -542,27 +543,19 @@ export class GitDiffExecutor {
       throw new GitDiffError('REQUEST_ABORTED', 'Git diff request aborted');
     }
 
+    let resolvedCwd: string;
     try {
-      const stat = await fs.promises.stat(cwd);
-      if (!stat.isDirectory()) {
-        throw new GitDiffError(
-          'INVALID_CWD',
-          `Session cwd is not a directory: "${cwd}"`,
-        );
-      }
+      resolvedCwd = await validateDirectory(cwd, { label: 'Session cwd' });
     } catch (error) {
-      if (error instanceof GitDiffError) {
-        throw error;
+      if (error instanceof DirectoryValidationError) {
+        throw new GitDiffError('INVALID_CWD', error.message);
       }
-      throw new GitDiffError(
-        'INVALID_CWD',
-        `Session cwd does not exist: "${cwd}"`,
-      );
+      throw error;
     }
 
     const gitEnv = buildGitEnv(process.env);
     const runOptions: RunCommandOptions = {
-      cwd,
+      cwd: resolvedCwd,
       timeoutMs: this.timeoutMs,
       maxBufferBytes: this.maxBufferBytes,
       signal,

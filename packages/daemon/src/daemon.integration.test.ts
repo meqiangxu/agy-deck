@@ -6,6 +6,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import {
+  AGY_DECK_SESSION_ID_ENV,
   API_ROUTES,
   type WsEvent,
   apiErrorResponseSchema,
@@ -2262,6 +2263,11 @@ describe('daemon integration', () => {
       args: readonly string[];
       cwd: string;
     }> = [];
+    const launchCalls: Array<{
+      cwd: string;
+      prompt: string;
+      sessionId?: string;
+    }> = [];
     const commandRunner: CommandRunner = async (file, args, options) => {
       if (file === 'git') {
         const { execFileCommandRunner } = await import('./command-runner.js');
@@ -2269,20 +2275,22 @@ describe('daemon integration', () => {
       }
       agyCalls.push({ file, args, cwd: options.cwd });
       if (args.includes('--output-format')) {
-        if (args.includes('--conversation')) {
-          return {
-            ok: true,
-            stdout: JSON.stringify({ summary: 'Handed off state summary.' }),
-            stderr: '',
-          };
-        }
         return {
           ok: true,
-          stdout: JSON.stringify({ session_id: 'child-e2e-1' }),
+          stdout: JSON.stringify({ summary: 'Handed off state summary.' }),
           stderr: '',
         };
       }
       return { ok: true, stdout: 'Reply acknowledged', stderr: '' };
+    };
+    const launchSession: SessionLauncher = (params) => {
+      launchCalls.push(params);
+      return Promise.resolve({
+        sessionId: 'child-e2e-1',
+        cwd: params.cwd,
+        title: 'Handoff Child',
+        pid: 4321,
+      });
     };
 
     const server1 = createDaemonServer({
@@ -2293,6 +2301,7 @@ describe('daemon integration', () => {
       gitProbeIntervalMs: 60_000,
       gitProbeDebounceMs: 10,
       commandRunner,
+      launchSession,
     });
     ctx.servers.push(server1);
     const info = await server1.start();
@@ -2366,10 +2375,14 @@ describe('daemon integration', () => {
     );
     expect(handoffBody.parentSessionId).toBe('sess-e2e');
     expect(handoffBody.childSession.id).toBe('child-e2e-1');
+    expect(handoffBody.childSession.status).toBe('running');
     expect(handoffBody.childSession.parentSessionId).toBe('sess-e2e');
     expect(handoffBody.childSession.cwd).toBe(targetDir);
-    expect(agyCalls).toHaveLength(3);
-    expect(agyCalls[2]?.cwd).toBe(targetDir);
+    expect(agyCalls).toHaveLength(2);
+    expect(launchCalls).toHaveLength(1);
+    expect(launchCalls[0]?.cwd).toBe(targetDir);
+    expect(launchCalls[0]?.sessionId).toBeTruthy();
+    expect(launchCalls[0]?.prompt).toContain('Handed off state summary.');
 
     const childUpsert = await nextEvent(
       (event) =>
@@ -2392,6 +2405,84 @@ describe('daemon integration', () => {
     } finally {
       reloadedDb.close();
     }
+  });
+
+  it('wires config.agyBin into POST /api/sessions and correlates spawned AGY_DECK_SESSION_ID', async () => {
+    const dir = createTempDir();
+    const cwd = path.join(dir, 'workspace');
+    fs.mkdirSync(cwd, { recursive: true });
+
+    const serverWithMissingBin = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'missing-bin.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+      agyBin: '/nonexistent/custom-agy-bin',
+    });
+    ctx.servers.push(serverWithMissingBin);
+    const missingInfo = await serverWithMissingBin.start();
+
+    const missingRes = await fetch(
+      `${missingInfo.baseUrl}${API_ROUTES.sessions}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cwd, prompt: 'Check agyBin wiring' }),
+      },
+    );
+    expect(missingRes.status).toBe(503);
+    const missingBody = apiErrorResponseSchema.parse(await missingRes.json());
+    expect(missingBody.code).toBe('LAUNCH_FAILED');
+    expect(missingBody.error).toContain('/nonexistent/custom-agy-bin');
+
+    let capturedEnv: Record<string, string | undefined> | undefined;
+    const serverWithLauncher = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'correlate.db'),
+      projectsCachePath: path.join(dir, 'missing-projects-2.json'),
+      launchSession: (params) => {
+        const sessionId = params.sessionId ?? 'launched-corr-1';
+        capturedEnv = { [AGY_DECK_SESSION_ID_ENV]: sessionId };
+        return Promise.resolve({
+          sessionId,
+          cwd: params.cwd,
+          title: 'Correlated Session',
+          pid: 5555,
+        });
+      },
+    });
+    ctx.servers.push(serverWithLauncher);
+    const info = await serverWithLauncher.start();
+
+    const createRes = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cwd, prompt: 'Start correlated task' }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = createSessionResponseSchema.parse(await createRes.json());
+    expect(created.session.id).toBe('launched-corr-1');
+    expect(capturedEnv?.[AGY_DECK_SESSION_ID_ENV]).toBe('launched-corr-1');
+
+    // Simulate status-reporter hook using AGY_DECK_SESSION_ID.
+    const statusRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: capturedEnv?.[AGY_DECK_SESSION_ID_ENV],
+        cwd,
+        status: 'running',
+        currentAction: 'Running correlated step',
+      }),
+    });
+    expect(statusRes.status).toBe(200);
+
+    const sessionsRes = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`);
+    const snapshot = getSessionsResponseSchema.parse(await sessionsRes.json());
+    expect(snapshot.sessions).toHaveLength(1);
+    expect(snapshot.sessions[0]?.id).toBe('launched-corr-1');
+    expect(snapshot.sessions[0]?.currentAction).toBe('Running correlated step');
   });
 
   it('settles long-polling approval wait and rejects subsequent reply when session is archived', async () => {

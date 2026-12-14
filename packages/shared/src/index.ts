@@ -1,4 +1,5 @@
 export {
+  AGY_DECK_SESSION_ID_ENV,
   API_ROUTES,
   DEFAULT_APPROVAL_TIMEOUT_MS,
   DEFAULT_DAEMON_HOST,
@@ -15,6 +16,8 @@ export {
   getSessionDiffPath,
   getSessionHandoffPath,
   getSessionReplyPath,
+  hasControlChars,
+  normalizeSessionId,
   normalizeTimestampMs,
 } from './config.js';
 export {

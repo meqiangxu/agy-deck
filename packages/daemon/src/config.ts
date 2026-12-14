@@ -169,6 +169,38 @@ function validateNonNegativeInt(value: number, name: string): number {
   return value;
 }
 
+/**
+ * Resolves the `agy` CLI binary path with precedence:
+ * `explicitBin` -> `AGY_DECK_AGY_BIN` -> `AGY_BIN` -> `DEFAULT_AGY_BIN`.
+ */
+export function resolveAgyBin(
+  explicitBin?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  if (explicitBin !== undefined) {
+    const trimmed = explicitBin.trim();
+    if (trimmed.length === 0 || trimmed.includes('\0')) {
+      throw new RangeError('Invalid agyBin: must be a non-empty valid path');
+    }
+    return trimmed;
+  }
+
+  for (const candidate of [env.AGY_DECK_AGY_BIN, env.AGY_BIN]) {
+    if (candidate === undefined) {
+      continue;
+    }
+    const trimmed = candidate.trim();
+    if (trimmed.includes('\0')) {
+      throw new RangeError('Invalid agyBin: must be a non-empty valid path');
+    }
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+
+  return DEFAULT_AGY_BIN;
+}
+
 /** Resolves and validates daemon configuration from options and environment. */
 export function resolveDaemonConfig(
   options: DaemonServerOptions = {},
@@ -300,16 +332,7 @@ export function resolveDaemonConfig(
           Number.MAX_SAFE_INTEGER,
         );
 
-  const rawAgyBin =
-    options.agyBin ??
-    (env.AGY_DECK_AGY_BIN !== undefined &&
-    env.AGY_DECK_AGY_BIN.trim().length > 0
-      ? env.AGY_DECK_AGY_BIN
-      : DEFAULT_AGY_BIN);
-  const agyBin = rawAgyBin.trim();
-  if (agyBin.length === 0) {
-    throw new RangeError('Invalid agyBin: must not be empty');
-  }
+  const agyBin = resolveAgyBin(options.agyBin, env);
 
   const agyCommandTimeoutMs =
     options.agyCommandTimeoutMs !== undefined

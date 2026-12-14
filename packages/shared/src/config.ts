@@ -6,6 +6,41 @@ export const DEFAULT_STATUS_REPORT_TIMEOUT_MS = 200;
 export const DEFAULT_APPROVAL_TIMEOUT_MS = 300_000;
 export const DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS = 15_000;
 export const DEFAULT_GIT_PROBE_INTERVAL_MS = 5_000;
+export const AGY_DECK_SESSION_ID_ENV = 'AGY_DECK_SESSION_ID';
+
+/**
+ * Returns true if `value` contains any ASCII control character
+ * (`0x00-0x1F` or `0x7F`).
+ */
+export function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Zero-Zod session ID validator/normalizer for lightweight hooks bundles.
+ * Trims outer whitespace and returns `null` if empty, starts with `-`, or
+ * contains ASCII control characters.
+ */
+export function normalizeSessionId(value: unknown): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.startsWith('-') ||
+    hasControlChars(trimmed)
+  ) {
+    return null;
+  }
+  return trimmed;
+}
 
 const UNIX_SECONDS_MIN = 1_000_000_000;
 const UNIX_SECONDS_MAX_EXCLUSIVE = 100_000_000_000;

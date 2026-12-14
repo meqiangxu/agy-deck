@@ -10,6 +10,7 @@ export {
   DEFAULT_HANDOFF_SUMMARY_PROMPT,
   type ParsedAgyJsonOutput,
   buildHandoffChildPrompt,
+  buildHandoffSummaryPrompt,
   parseAgyJsonOutput,
 } from './agy-executor.js';
 export { type CreateAppOptions, createApp } from './app.js';
@@ -49,8 +50,15 @@ export {
   type DaemonServerOptions,
   getDefaultDaemonConfig,
   isLoopbackOrigin,
+  resolveAgyBin,
   resolveDaemonConfig,
 } from './config.js';
+export {
+  DirectoryValidationError,
+  type DirectoryValidationFailureKind,
+  type ValidateDirectoryOptions,
+  validateDirectory,
+} from './directory.js';
 export {
   DEFAULT_MAX_ACTIVITY_PER_SESSION,
   DEFAULT_MAX_ACTIVITY_TOTAL,

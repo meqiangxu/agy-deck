@@ -75,6 +75,20 @@ describe('sessionIdSchema and approvalIdSchema', () => {
     expect(sessionIdSchema.safeParse('  \t\n ').success).toBe(false);
   });
 
+  it('rejects leading "-" and ASCII control chars on sessionIdSchema', () => {
+    for (const invalid of [
+      '-flag',
+      '--help',
+      '  -x  ',
+      'sess\u0000id',
+      'sess\nid',
+      'sess\tid',
+      'sess\x7fid',
+    ]) {
+      expect(sessionIdSchema.safeParse(invalid).success).toBe(false);
+    }
+  });
+
   it('trims outer whitespace on approvalIdSchema and validates UUIDs', () => {
     expect(approvalIdSchema.parse(`  ${validUuid}\t\n`)).toBe(validUuid);
     expect(approvalIdSchema.safeParse('not-a-uuid').success).toBe(false);

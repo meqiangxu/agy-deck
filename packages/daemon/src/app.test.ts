@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   API_ROUTES,
@@ -561,6 +564,87 @@ describe('createApp', () => {
     expect(body.childSession.id).toBe('sess-child');
     expect(body.childSession.parentSessionId).toBe('sess-parent');
     expect(body.summary).toBe('Ready to continue.');
+  });
+
+  it('rejects leading "-" session IDs with 400 VALIDATION_ERROR across session routes', async () => {
+    const { app } = createTestApp();
+
+    const diffRes = await app.request(getSessionDiffPath('-flag'));
+    expect(diffRes.status).toBe(400);
+    expect((await diffRes.json()) as { code: string }).toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+
+    const replyRes = await app.request(getSessionReplyPath('-flag'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'hi' }),
+    });
+    expect(replyRes.status).toBe(400);
+    expect((await replyRes.json()) as { code: string }).toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+
+    const handoffRes = await app.request(getSessionHandoffPath('--help'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(handoffRes.status).toBe(400);
+    expect((await handoffRes.json()) as { code: string }).toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+
+    const archiveRes = await app.request(getSessionArchivePath('-x'), {
+      method: 'POST',
+    });
+    expect(archiveRes.status).toBe(400);
+    expect((await archiveRes.json()) as { code: string }).toMatchObject({
+      code: 'VALIDATION_ERROR',
+    });
+  });
+
+  it('forwards agyBin option to default createSessionLauncher and AgyExecutor', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-app-bin-'));
+    try {
+      const { store, app } = createTestApp({
+        agyBin: '/nonexistent/custom-agy-app',
+      });
+
+      const createRes = await app.request(API_ROUTES.sessions, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ cwd, prompt: 'Test custom binary' }),
+      });
+      expect(createRes.status).toBe(503);
+      const createBody = (await createRes.json()) as {
+        code: string;
+        error: string;
+      };
+      expect(createBody.code).toBe('LAUNCH_FAILED');
+      expect(createBody.error).toContain('/nonexistent/custom-agy-app');
+
+      store.ingestStatus({
+        id: 'sess-bin-1',
+        title: 'Custom Bin',
+        cwd,
+        status: 'idle',
+      });
+      const replyRes = await app.request(getSessionReplyPath('sess-bin-1'), {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ message: 'Ping' }),
+      });
+      expect(replyRes.status).toBe(503);
+      const replyBody = (await replyRes.json()) as {
+        code: string;
+        error: string;
+      };
+      expect(replyBody.code).toBe('AGY_NOT_FOUND');
+      expect(replyBody.error).toContain('/nonexistent/custom-agy-app');
+    } finally {
+      fs.rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   it('emits SESSION_NOT_FOUND for missing sessions and preserves NOT_FOUND elsewhere', async () => {

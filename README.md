@@ -28,8 +28,8 @@ agy-deck/
 - **Node.js**: `>= 20.19.0`
 - **pnpm**: `12.x` (workspace package manager)
 - **Antigravity CLI (`agy`)**: Installed and available on `PATH` (or via
-  `AGY_BIN` for launching new sessions and `AGY_DECK_AGY_BIN` for quick
-  replies and handoffs).
+  `AGY_DECK_AGY_BIN` / `AGY_BIN`) for launching sessions, quick replies, and
+  handoffs.
 
 ## Installation & Build
 
@@ -127,14 +127,14 @@ Both hooks fail open when the daemon is offline so `agy` never hangs if
 | Daemon    | `AGY_DECK_GIT_PROBE_DEBOUNCE_MS`     | `100`                                           | Debounce window for coalescing Git probes                                                      |
 | Daemon    | `AGY_DECK_GIT_PROBE_CONCURRENCY`     | `4`                                             | Max concurrent Git probe subprocesses                                                          |
 | Daemon    | `AGY_DECK_GIT_DIFF_TIMEOUT_MS`       | `10000`                                         | Git diff command timeout in milliseconds                                                       |
-| Daemon    | `AGY_DECK_AGY_BIN`                   | `agy`                                           | `agy` CLI executable for quick replies and handoffs (`AgyExecutor`)                            |
-| Daemon    | `AGY_BIN`                            | `agy`                                           | `agy` CLI executable for launching new sessions (`SessionLauncher`)                            |
+| Daemon    | `AGY_DECK_AGY_BIN` / `AGY_BIN`       | `agy`                                           | Path or name of the `agy` CLI executable (`AGY_DECK_AGY_BIN` preferred)                        |
 | Daemon    | `AGY_DECK_AGY_COMMAND_TIMEOUT_MS`    | `120000`                                        | `agy` CLI reply/handoff command timeout in milliseconds                                        |
 | Daemon    | `AGY_DECK_APPROVAL_TIMEOUT_MS`       | `300000`                                        | Long-poll approval timeout (max 5m)                                                            |
 | Hooks     | `AGY_DECK_DAEMON_URL`                | `http://127.0.0.1:4099`                         | Loopback daemon URL override (falls back to `AGY_DECK_HOST` / `AGY_DECK_PORT`)                 |
 | Hooks     | `AGY_DECK_STATUS_TIMEOUT_MS`         | `200`                                           | `status-reporter` HTTP timeout                                                                 |
 | Hooks     | `AGY_DECK_APPROVAL_TIMEOUT_MS`       | `300000`                                        | `approval-gate` long-poll timeout                                                              |
 | Hooks     | `AGY_DECK_APPROVAL_FALLBACK`         | `allow`                                         | Fallback behavior (`allow` \| `deny` \| `passthrough`) when daemon is unavailable or times out |
+| Hooks     | `AGY_DECK_SESSION_ID`                | _(set by daemon)_                               | Propagated session ID for spawned child correlation                                            |
 | Web       | `VITE_DAEMON_BASE_URL`               | Same-origin (`/api`)                            | Optional explicit daemon HTTP base URL                                                         |
 | Web       | `VITE_DAEMON_WS_URL`                 | Same-origin (`/ws`)                             | Optional explicit daemon WebSocket URL                                                         |
 
@@ -184,10 +184,8 @@ Both hooks fail open when the daemon is offline so `agy` never hangs if
   `allow`) after `AGY_DECK_APPROVAL_TIMEOUT_MS` (default 5 minutes) or if the
   daemon is down.
 - **`agy` binary not found (`503 LAUNCH_FAILED` / `503 AGY_NOT_FOUND`)**: Ensure
-  `agy` is on `PATH`, set `AGY_BIN=/path/to/agy` for launching new sessions
-  (`POST /api/sessions`, `503 LAUNCH_FAILED`), or set
-  `AGY_DECK_AGY_BIN=/path/to/agy` for quick replies and handoffs
-  (`503 AGY_NOT_FOUND`) before starting `@agy-deck/daemon`.
+  `agy` is on `PATH` or set `AGY_DECK_AGY_BIN=/path/to/agy` (or
+  `AGY_BIN=/path/to/agy`) before starting `@agy-deck/daemon`.
 - **403 Forbidden Origin**: The daemon enforces loopback-only CORS (`localhost`,
   `127.0.0.1`, `[::1]`). Open the web UI via a loopback URL.
 - **`better-sqlite3` native module mismatch**: Run
