@@ -166,6 +166,7 @@ export function formatSetupInstructions(snippets: HookSetupSnippets): string {
     '',
     hooksJson,
     '',
-    'Note: approval-gate.js will be implemented separately; statusLine is ready now.',
+    'Both statusLine (status-reporter.js) and PreToolUse (approval-gate.js) hooks are ready.',
+    'Optional env vars: AGY_DECK_DAEMON_URL (override daemon URL), AGY_DECK_APPROVAL_FALLBACK (allow|deny|passthrough).',
   ].join('\n');
 }
