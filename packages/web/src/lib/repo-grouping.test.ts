@@ -4,6 +4,7 @@ import {
   buildRepoWorktreeModel,
   getBaseName,
   getSessionConflictingFiles,
+  getUniqueConflictCount,
   normalizePosixPath,
   normalizeSessionDirtyFileKey,
 } from './repo-grouping.js';
@@ -208,5 +209,30 @@ describe('getBaseName', () => {
     expect(getBaseName('C:\\')).toBe('C:/');
     expect(getBaseName('relative/dir/file.ts')).toBe('file.ts');
     expect(getBaseName('.')).toBe('.');
+  });
+});
+
+describe('getUniqueConflictCount', () => {
+  it('excludes self ID, empty/whitespace entries, and duplicate peer IDs', () => {
+    expect(
+      getUniqueConflictCount({
+        id: 's-1',
+        conflictWithSessionIds: [
+          's-1',
+          ' s-1 ',
+          '',
+          '   ',
+          's-2',
+          's-2',
+          's-3',
+        ],
+      }),
+    ).toBe(2);
+    expect(
+      getUniqueConflictCount({
+        id: 's-1',
+        conflictWithSessionIds: [],
+      }),
+    ).toBe(0);
   });
 });

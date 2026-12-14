@@ -201,4 +201,25 @@ describe('UnifiedDiffViewer', () => {
       '10 characters omitted',
     );
   });
+
+  it('supports zinc neutral tone while defaulting to slate', () => {
+    const { rerender } = render(
+      <UnifiedDiffViewer
+        diffResponse={makeDiffResponse({ diff: MULTI_FILE_DIFF })}
+      />,
+    );
+    expect(screen.getAllByTestId('diff-file-card')[0]).toHaveClass(
+      'border-slate-800',
+    );
+
+    rerender(
+      <UnifiedDiffViewer
+        diffResponse={makeDiffResponse({ diff: MULTI_FILE_DIFF })}
+        tone="zinc"
+      />,
+    );
+    expect(screen.getAllByTestId('diff-file-card')[0]).toHaveClass(
+      'border-zinc-800',
+    );
+  });
 });

@@ -1,6 +1,7 @@
 import { type SessionState } from '@agy-deck/shared';
 import { AlertTriangle, FolderGit2, GitBranch, GitFork, X } from 'lucide-react';
 import { getContextUsageLevel } from '../../features/mission-control/mission-control-utils.js';
+import { getUniqueConflictCount } from '../../lib/repo-grouping.js';
 import { StatusBadge } from '../common/StatusBadge.js';
 
 /** Props for the Inspector Drawer header. */
@@ -25,7 +26,7 @@ export function InspectorHeader({
 }: InspectorHeaderProps) {
   const displayTitle =
     session.title.trim().length > 0 ? session.title : session.id;
-  const conflictCount = new Set(session.conflictWithSessionIds).size;
+  const conflictCount = getUniqueConflictCount(session);
   const parentId = session.parentSessionId;
   const canNavigateToParent =
     parentId !== undefined &&

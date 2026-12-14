@@ -140,11 +140,32 @@ function toDisplayRelativePath(
 }
 
 /**
+ * Counts unique non-empty peer session IDs in `session.conflictWithSessionIds`,
+ * excluding `session.id` itself.
+ */
+export function getUniqueConflictCount(
+  session: Pick<SessionState, 'id' | 'conflictWithSessionIds'>,
+): number {
+  const selfId = session.id.trim();
+  const uniquePeers = new Set<string>();
+  for (const peerId of session.conflictWithSessionIds) {
+    const trimmed = peerId.trim();
+    if (trimmed.length > 0 && trimmed !== selfId) {
+      uniquePeers.add(trimmed);
+    }
+  }
+  return uniquePeers.size;
+}
+
+/**
  * Returns the set of normalized dirty-file keys shared between `session`
  * and at least one other non-archived session.
  */
 export function getSessionConflictingFiles(
-  session: SessionState,
+  session: Pick<
+    SessionState,
+    'id' | 'status' | 'cwd' | 'repoRoot' | 'dirtyFiles'
+  >,
   allSessions: readonly SessionState[],
 ): Set<string> {
   if (session.status === 'archived') {

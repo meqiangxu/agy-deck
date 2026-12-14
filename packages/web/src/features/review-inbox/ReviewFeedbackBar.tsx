@@ -1,8 +1,10 @@
 import { type SessionState } from '@agy-deck/shared';
 import { AlertCircle, CheckCircle2, Loader2, Send, X } from 'lucide-react';
-import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { DaemonApiError, postSessionReply } from '../../api/client.js';
-import { type SessionReplySender } from '../../components/inspector/QuickReplyTab.js';
+import { useEffect, useRef, useState } from 'react';
+import {
+  type SessionReplySender,
+  useSessionReplyComposer,
+} from '../../hooks/useSessionReplyComposer.js';
 
 const TOAST_AUTO_DISMISS_MS = 5_000;
 
@@ -28,19 +30,12 @@ export interface ReviewFeedbackBarProps {
  */
 export function ReviewFeedbackBar({
   session,
-  onSendReply = postSessionReply,
+  onSendReply,
   onReplyRecorded,
 }: ReviewFeedbackBarProps) {
-  const [draftsBySession, setDraftsBySession] = useState<
-    Record<string, string>
-  >({});
-  const [sendingBySession, setSendingBySession] = useState<
-    Record<string, boolean>
-  >({});
   const [toast, setToast] = useState<ReviewToast | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMountedRef = useRef(true);
-  const inFlightSessionsRef = useRef<Set<string>>(new Set());
 
   const clearToastTimer = () => {
     if (toastTimerRef.current !== null) {
@@ -74,79 +69,29 @@ export function ReviewFeedbackBar({
     setToast(null);
   };
 
-  const draft = draftsBySession[session.id] ?? '';
-  const trimmedDraft = draft.trim();
-  const isArchived = session.status === 'archived';
-  const isSending = sendingBySession[session.id] === true;
-  const canSubmit = !isArchived && !isSending && trimmedDraft.length > 0;
-
-  const updateDraft = (value: string) => {
-    const targetSessionId = session.id;
-    setDraftsBySession((prev) => ({
-      ...prev,
-      [targetSessionId]: value,
-    }));
-  };
-
-  const handleSubmit = async () => {
-    const targetSessionId = session.id;
-    if (!canSubmit || inFlightSessionsRef.current.has(targetSessionId)) {
-      return;
-    }
-
-    const messageToSend = trimmedDraft;
-    inFlightSessionsRef.current.add(targetSessionId);
-
-    setSendingBySession((prev) => ({
-      ...prev,
-      [targetSessionId]: true,
-    }));
-
-    try {
-      const response = await onSendReply(targetSessionId, {
-        message: messageToSend,
+  const {
+    draft,
+    isArchived,
+    isSending,
+    canSubmit,
+    updateDraft,
+    submit,
+    handleKeyDown,
+  } = useSessionReplyComposer({
+    session,
+    onSendReply,
+    onReplyRecorded,
+    onSuccess: () => {
+      showToast({
+        kind: 'success',
+        message: 'Review feedback sent back to agent.',
       });
-      onReplyRecorded?.(targetSessionId, messageToSend, response.repliedAt);
-      if (isMountedRef.current) {
-        setDraftsBySession((prev) => ({
-          ...prev,
-          [targetSessionId]: '',
-        }));
-        showToast({
-          kind: 'success',
-          message: 'Review feedback sent back to agent.',
-        });
-      }
-    } catch (error: unknown) {
-      if (isMountedRef.current) {
-        const isUnavailableError =
-          error instanceof DaemonApiError &&
-          error.isUnavailable &&
-          !(error.status === 404 && error.code === 'SESSION_NOT_FOUND');
-        const message = isUnavailableError
-          ? 'Quick Reply endpoint is not available yet on the daemon.'
-          : error instanceof Error
-            ? error.message
-            : 'Failed to send feedback.';
-        showToast({ kind: 'error', message });
-      }
-    } finally {
-      inFlightSessionsRef.current.delete(targetSessionId);
-      if (isMountedRef.current) {
-        setSendingBySession((prev) => ({
-          ...prev,
-          [targetSessionId]: false,
-        }));
-      }
-    }
-  };
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      void handleSubmit();
-    }
-  };
+    },
+    onError: (_sessionId, message) => {
+      showToast({ kind: 'error', message });
+    },
+    fallbackErrorMessage: 'Failed to send feedback.',
+  });
 
   return (
     <div className="shrink-0 border-t border-zinc-800 bg-zinc-950/90 p-4">
@@ -229,7 +174,7 @@ export function ReviewFeedbackBar({
           <button
             type="button"
             onClick={() => {
-              void handleSubmit();
+              void submit();
             }}
             disabled={!canSubmit}
             className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-sky-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"

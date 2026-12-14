@@ -30,6 +30,7 @@ export {
   type StatusBadgeProps,
 } from './components/common/StatusBadge.js';
 export {
+  type DiffViewerTone,
   UnifiedDiffViewer,
   type UnifiedDiffViewerProps,
 } from './components/diff/UnifiedDiffViewer.js';
@@ -63,6 +64,13 @@ export {
   type QuickReplyTabProps,
   type SessionReplySender,
 } from './components/inspector/QuickReplyTab.js';
+export {
+  type ReplySubmitState,
+  type UseSessionReplyComposerOptions,
+  type UseSessionReplyComposerResult,
+  formatSessionReplyError,
+  useSessionReplyComposer,
+} from './hooks/useSessionReplyComposer.js';
 export {
   RepoGroupCard,
   type RepoGroupCardProps,
@@ -146,6 +154,7 @@ export {
   findSessionForDirtyFile,
   getBaseName,
   getSessionConflictingFiles,
+  getUniqueConflictCount,
   normalizePosixPath,
   normalizeSessionDirtyFileKey,
 } from './lib/repo-grouping.js';
@@ -168,12 +177,15 @@ export {
   type InspectorTab,
 } from './store/dashboard-store.js';
 export {
+  DEFAULT_MAX_RECENT_DIRECTORIES,
   getPendingApprovals,
   selectDashboardCounts,
   selectOrderedApprovals,
   selectOrderedSessions,
+  selectOtherSessionsDirtyFileKeys,
   selectPendingApprovalCount,
   selectPendingApprovals,
+  selectRecentDirectories,
   selectReviewSessionCount,
   selectReviewSessions,
   selectSessionCount,

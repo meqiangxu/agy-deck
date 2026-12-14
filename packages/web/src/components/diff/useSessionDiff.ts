@@ -1,7 +1,10 @@
 import { type SessionDiffResponse, type SessionState } from '@agy-deck/shared';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DaemonApiError, fetchSessionDiff } from '../../api/client.js';
-import { getSessionConflictingFiles } from '../../lib/repo-grouping.js';
+import {
+  getSessionConflictingFiles,
+  normalizeSessionDirtyFileKey,
+} from '../../lib/repo-grouping.js';
 
 /** Signature for fetching a session's diff (injectable for tests). */
 export type SessionDiffFetcher = (
@@ -32,7 +35,8 @@ export type DiffLoadState =
 /** Options for the {@link useSessionDiff} hook. */
 export interface UseSessionDiffOptions {
   readonly session: SessionState;
-  readonly allSessions: readonly SessionState[];
+  readonly allSessions?: readonly SessionState[];
+  readonly peerDirtyFileKeys?: readonly string[];
   readonly diffFetcher?: SessionDiffFetcher;
 }
 
@@ -52,6 +56,7 @@ export interface UseSessionDiffResult {
 export function useSessionDiff({
   session,
   allSessions,
+  peerDirtyFileKeys,
   diffFetcher = fetchSessionDiff,
 }: UseSessionDiffOptions): UseSessionDiffResult {
   const [rawDiffState, setRawDiffState] = useState<DiffLoadState>({
@@ -81,21 +86,52 @@ export function useSessionDiff({
   );
   const dirtyFilesKey = sessionDirtyFiles.join('\0');
 
-  const displayedDirtyFiles = useMemo(() => {
-    if (diffState.status === 'loaded') {
-      return diffState.data.dirtyFiles.filter((file) => file.trim().length > 0);
-    }
-    return sessionDirtyFiles;
-  }, [diffState, sessionDirtyFiles]);
-
-  const conflictingKeys = useMemo(
+  const loadedDirtyFiles = useMemo(
     () =>
-      getSessionConflictingFiles(
-        { ...session, dirtyFiles: displayedDirtyFiles },
-        allSessions,
-      ),
-    [session, displayedDirtyFiles, allSessions],
+      diffState.status === 'loaded'
+        ? diffState.data.dirtyFiles.filter((file) => file.trim().length > 0)
+        : null,
+    [diffState],
   );
+  const displayedDirtyFiles = loadedDirtyFiles ?? sessionDirtyFiles;
+
+  const conflictingKeys = useMemo(() => {
+    if (peerDirtyFileKeys !== undefined) {
+      if (session.status === 'archived' || displayedDirtyFiles.length === 0) {
+        return new Set<string>();
+      }
+      const peerSet = new Set(peerDirtyFileKeys);
+      const conflicts = new Set<string>();
+      for (const file of displayedDirtyFiles) {
+        const key = normalizeSessionDirtyFileKey(
+          { cwd: session.cwd, repoRoot: session.repoRoot },
+          file,
+        );
+        if (peerSet.has(key)) {
+          conflicts.add(key);
+        }
+      }
+      return conflicts;
+    }
+    return getSessionConflictingFiles(
+      {
+        id: session.id,
+        status: session.status,
+        cwd: session.cwd,
+        repoRoot: session.repoRoot,
+        dirtyFiles: displayedDirtyFiles,
+      },
+      allSessions ?? [],
+    );
+  }, [
+    session.id,
+    session.status,
+    session.cwd,
+    session.repoRoot,
+    displayedDirtyFiles,
+    peerDirtyFileKeys,
+    allSessions,
+  ]);
 
   const refresh = useCallback(async () => {
     abortRef.current?.abort();

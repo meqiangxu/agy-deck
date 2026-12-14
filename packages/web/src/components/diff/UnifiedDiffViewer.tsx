@@ -1,10 +1,68 @@
 import { type SessionDiffResponse } from '@agy-deck/shared';
 import { parse as parseUnifiedDiff } from 'diff2html';
 import { ChevronDown, ChevronRight } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 
 export const MAX_DIFF_PREVIEW_CHARS = 100_000;
 export const MAX_UNTRACKED_PREVIEW_CHARS = 50_000;
+
+/** Neutral palette tone for {@link UnifiedDiffViewer}. */
+export type DiffViewerTone = 'slate' | 'zinc';
+
+interface DiffToneClasses {
+  readonly card: string;
+  readonly cardHeader: string;
+  readonly icon: string;
+  readonly fileName: string;
+  readonly statusBadge: string;
+  readonly emptyText: string;
+  readonly blockDivider: string;
+  readonly hunkHeader: string;
+  readonly gutter: string;
+  readonly contextLine: string;
+  readonly rawPre: string;
+  readonly noHunks: string;
+  readonly untrackedHeading: string;
+  readonly untrackedCard: string;
+  readonly untrackedPre: string;
+}
+
+const DIFF_TONE_CLASSES: Record<DiffViewerTone, DiffToneClasses> = {
+  slate: {
+    card: 'border-slate-800 bg-slate-950',
+    cardHeader: 'border-slate-800/80 bg-slate-900/70 hover:bg-slate-900',
+    icon: 'text-slate-400',
+    fileName: 'text-slate-100',
+    statusBadge: 'border-slate-700 bg-slate-800 text-slate-300',
+    emptyText: 'text-slate-400',
+    blockDivider: 'divide-slate-800/60',
+    hunkHeader: 'bg-slate-900/50 text-sky-300/80',
+    gutter: 'border-slate-800/60 text-slate-500',
+    contextLine: 'text-slate-300',
+    rawPre: 'border-slate-800 bg-slate-950 text-slate-200',
+    noHunks: 'border-slate-800 bg-slate-900/40 text-slate-400',
+    untrackedHeading: 'text-slate-400',
+    untrackedCard: 'border-slate-800 bg-slate-950/80',
+    untrackedPre: 'text-slate-300',
+  },
+  zinc: {
+    card: 'border-zinc-800 bg-zinc-950',
+    cardHeader: 'border-zinc-800/80 bg-zinc-900/70 hover:bg-zinc-900',
+    icon: 'text-zinc-400',
+    fileName: 'text-zinc-100',
+    statusBadge: 'border-zinc-700 bg-zinc-800 text-zinc-300',
+    emptyText: 'text-zinc-400',
+    blockDivider: 'divide-zinc-800/60',
+    hunkHeader: 'bg-zinc-900/50 text-sky-300/80',
+    gutter: 'border-zinc-800/60 text-zinc-500',
+    contextLine: 'text-zinc-300',
+    rawPre: 'border-zinc-800 bg-zinc-950 text-zinc-200',
+    noHunks: 'border-zinc-800 bg-zinc-900/40 text-zinc-400',
+    untrackedHeading: 'text-zinc-400',
+    untrackedCard: 'border-zinc-800 bg-zinc-950/80',
+    untrackedPre: 'text-zinc-300',
+  },
+};
 
 type ParsedDiffFile = ReturnType<typeof parseUnifiedDiff>[number];
 type ParsedDiffLine = ParsedDiffFile['blocks'][number]['lines'][number];
@@ -66,7 +124,10 @@ function getFileStatusLabel(file: ParsedDiffFile): string | null {
   return null;
 }
 
-function getLineClassName(line: ParsedDiffLine): string {
+function getLineClassName(
+  line: ParsedDiffLine,
+  toneClasses: DiffToneClasses,
+): string {
   const kind: string = line.type;
   if (kind === 'insert') {
     return 'bg-emerald-950/40 text-emerald-200';
@@ -74,7 +135,7 @@ function getLineClassName(line: ParsedDiffLine): string {
   if (kind === 'delete') {
     return 'bg-rose-950/40 text-rose-200';
   }
-  return 'text-slate-300';
+  return toneClasses.contextLine;
 }
 
 function safeParseUnifiedDiff(rawDiff: string): ParsedDiffFile[] {
@@ -100,9 +161,10 @@ function safeParseUnifiedDiff(rawDiff: string): ParsedDiffFile[] {
 interface DiffFileCardProps {
   readonly file: ParsedDiffFile;
   readonly fileKey: string;
+  readonly toneClasses: DiffToneClasses;
 }
 
-function DiffFileCard({ file, fileKey }: DiffFileCardProps) {
+function DiffFileCard({ file, fileKey, toneClasses }: DiffFileCardProps) {
   const [collapsed, setCollapsed] = useState(false);
   const displayName = getDisplayFileName(file);
   const statusLabel = getFileStatusLabel(file);
@@ -110,7 +172,7 @@ function DiffFileCard({ file, fileKey }: DiffFileCardProps) {
   return (
     <div
       data-testid="diff-file-card"
-      className="overflow-hidden rounded-lg border border-slate-800 bg-slate-950"
+      className={`overflow-hidden rounded-lg border ${toneClasses.card}`}
     >
       <button
         type="button"
@@ -118,25 +180,29 @@ function DiffFileCard({ file, fileKey }: DiffFileCardProps) {
           setCollapsed((prev) => !prev);
         }}
         aria-expanded={!collapsed}
-        className="flex w-full items-center justify-between gap-3 border-b border-slate-800/80 bg-slate-900/70 px-3 py-2 text-left transition hover:bg-slate-900"
+        className={`flex w-full items-center justify-between gap-3 border-b px-3 py-2 text-left transition ${toneClasses.cardHeader}`}
       >
         <span className="flex min-w-0 items-center gap-2">
           {collapsed ? (
             <ChevronRight
-              className="h-3.5 w-3.5 shrink-0 text-slate-400"
+              className={`h-3.5 w-3.5 shrink-0 ${toneClasses.icon}`}
               aria-hidden="true"
             />
           ) : (
             <ChevronDown
-              className="h-3.5 w-3.5 shrink-0 text-slate-400"
+              className={`h-3.5 w-3.5 shrink-0 ${toneClasses.icon}`}
               aria-hidden="true"
             />
           )}
-          <span className="truncate font-mono text-xs font-medium text-slate-100">
+          <span
+            className={`truncate font-mono text-xs font-medium ${toneClasses.fileName}`}
+          >
             {displayName}
           </span>
           {statusLabel !== null && (
-            <span className="shrink-0 rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-slate-300">
+            <span
+              className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${toneClasses.statusBadge}`}
+            >
               {statusLabel}
             </span>
           )}
@@ -150,18 +216,22 @@ function DiffFileCard({ file, fileKey }: DiffFileCardProps) {
       {!collapsed && (
         <div className="overflow-x-auto">
           {file.isBinary ? (
-            <p className="px-3 py-2.5 text-xs text-slate-400">
+            <p className={`px-3 py-2.5 text-xs ${toneClasses.emptyText}`}>
               Binary file changed.
             </p>
           ) : file.blocks.length === 0 ? (
-            <p className="px-3 py-2.5 text-xs text-slate-400">
+            <p className={`px-3 py-2.5 text-xs ${toneClasses.emptyText}`}>
               No line changes.
             </p>
           ) : (
-            <div className="divide-y divide-slate-800/60 font-mono text-xs">
+            <div
+              className={`divide-y font-mono text-xs ${toneClasses.blockDivider}`}
+            >
               {file.blocks.map((block, blockIndex) => (
                 <div key={`${fileKey}-block-${String(blockIndex)}`}>
-                  <div className="bg-slate-900/50 px-3 py-1 text-[11px] text-sky-300/80">
+                  <div
+                    className={`px-3 py-1 text-[11px] ${toneClasses.hunkHeader}`}
+                  >
                     {block.header}
                   </div>
                   <div>
@@ -170,12 +240,19 @@ function DiffFileCard({ file, fileKey }: DiffFileCardProps) {
                         key={`${fileKey}-b${String(blockIndex)}-l${String(
                           lineIndex,
                         )}`}
-                        className={`flex leading-5 ${getLineClassName(line)}`}
+                        className={`flex leading-5 ${getLineClassName(
+                          line,
+                          toneClasses,
+                        )}`}
                       >
-                        <span className="w-10 shrink-0 select-none border-r border-slate-800/60 px-2 text-right text-[11px] text-slate-500">
+                        <span
+                          className={`w-10 shrink-0 select-none border-r px-2 text-right text-[11px] ${toneClasses.gutter}`}
+                        >
                           {line.oldNumber ?? ''}
                         </span>
-                        <span className="w-10 shrink-0 select-none border-r border-slate-800/60 px-2 text-right text-[11px] text-slate-500">
+                        <span
+                          className={`w-10 shrink-0 select-none border-r px-2 text-right text-[11px] ${toneClasses.gutter}`}
+                        >
                           {line.newNumber ?? ''}
                         </span>
                         <span className="min-w-0 flex-1 whitespace-pre px-3">
@@ -198,16 +275,19 @@ function DiffFileCard({ file, fileKey }: DiffFileCardProps) {
 export interface UnifiedDiffViewerProps {
   readonly diffResponse: SessionDiffResponse;
   readonly variant?: 'compact' | 'full';
+  readonly tone?: DiffViewerTone;
 }
 
 /**
  * Renders tracked unified diffs (parsed via `diff2html` into XSS-safe React
  * elements) alongside untracked file previews.
  */
-export function UnifiedDiffViewer({
+export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
   diffResponse,
   variant = 'full',
+  tone = 'slate',
 }: UnifiedDiffViewerProps) {
+  const toneClasses = DIFF_TONE_CLASSES[tone];
   const { diff, untrackedFiles } = diffResponse;
   const hasDiffContent = diff.trim().length > 0;
 
@@ -254,7 +334,12 @@ export function UnifiedDiffViewer({
                   index,
                 )}`;
                 return (
-                  <DiffFileCard key={fileKey} file={file} fileKey={fileKey} />
+                  <DiffFileCard
+                    key={fileKey}
+                    file={file}
+                    fileKey={fileKey}
+                    toneClasses={toneClasses}
+                  />
                 );
               })}
             </div>
@@ -262,7 +347,7 @@ export function UnifiedDiffViewer({
             <pre
               className={`${
                 variant === 'compact' ? 'max-h-96' : ''
-              } overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-xs leading-relaxed text-slate-200`.trim()}
+              } overflow-auto rounded-lg border p-3 font-mono text-xs leading-relaxed ${toneClasses.rawPre}`.trim()}
             >
               {truncatedDiff.text}
             </pre>
@@ -279,20 +364,22 @@ export function UnifiedDiffViewer({
           )}
         </div>
       ) : (
-        <p className="rounded-lg border border-slate-800 bg-slate-900/40 p-3 text-xs text-slate-400">
+        <p className={`rounded-lg border p-3 text-xs ${toneClasses.noHunks}`}>
           No tracked diff hunks returned.
         </p>
       )}
 
       {untrackedPreviews.length > 0 && (
         <div className="space-y-2">
-          <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <h4
+            className={`text-xs font-semibold uppercase tracking-wider ${toneClasses.untrackedHeading}`}
+          >
             Untracked Files ({untrackedPreviews.length})
           </h4>
           {untrackedPreviews.map((untracked) => (
             <div
               key={untracked.path}
-              className="rounded-lg border border-slate-800 bg-slate-950/80 p-3"
+              className={`rounded-lg border p-3 ${toneClasses.untrackedCard}`}
             >
               <div className="flex items-center justify-between gap-2">
                 <p className="font-mono text-xs font-medium text-emerald-300">
@@ -308,14 +395,14 @@ export function UnifiedDiffViewer({
                 )}
               </div>
               {untracked.binary ? (
-                <p className="mt-1 text-xs text-slate-400">
+                <p className={`mt-1 text-xs ${toneClasses.emptyText}`}>
                   Binary file omitted.
                 </p>
               ) : (
                 untracked.preview !== null && (
                   <>
                     <pre
-                      className={`mt-2 font-mono text-xs text-slate-300 ${untrackedScrollClass}`.trim()}
+                      className={`mt-2 font-mono text-xs ${toneClasses.untrackedPre} ${untrackedScrollClass}`.trim()}
                     >
                       {untracked.preview.text}
                     </pre>
@@ -340,4 +427,4 @@ export function UnifiedDiffViewer({
       )}
     </div>
   );
-}
+});

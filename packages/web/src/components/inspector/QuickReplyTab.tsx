@@ -1,17 +1,11 @@
-import {
-  type SessionReplyRequest,
-  type SessionReplyResponse,
-  type SessionState,
-} from '@agy-deck/shared';
+import { type SessionState } from '@agy-deck/shared';
 import { AlertCircle, CheckCircle2, Loader2, Send } from 'lucide-react';
-import { type KeyboardEvent, useState } from 'react';
-import { DaemonApiError, postSessionReply } from '../../api/client.js';
+import {
+  type SessionReplySender,
+  useSessionReplyComposer,
+} from '../../hooks/useSessionReplyComposer.js';
 
-/** Signature for sending a quick reply (injectable for tests / #12). */
-export type SessionReplySender = (
-  sessionId: string,
-  request: SessionReplyRequest,
-) => Promise<SessionReplyResponse>;
+export type { SessionReplySender };
 
 /** Props for the Quick Reply tab panel. */
 export interface QuickReplyTabProps {
@@ -24,107 +18,30 @@ export interface QuickReplyTabProps {
   ) => void;
 }
 
-type SubmitState =
-  | { readonly status: 'idle' }
-  | { readonly status: 'sending' }
-  | { readonly status: 'success'; readonly repliedAt: number }
-  | { readonly status: 'error'; readonly message: string };
-
-const IDLE_SUBMIT_STATE: SubmitState = { status: 'idle' };
-
 /**
  * Multi-line Quick Reply composer with Cmd/Ctrl + Enter submit, per-session
  * draft and submit-state preservation, and archived-session guard.
  */
 export function QuickReplyTab({
   session,
-  onSendReply = postSessionReply,
+  onSendReply,
   onReplyRecorded,
 }: QuickReplyTabProps) {
-  const [draftsBySession, setDraftsBySession] = useState<
-    Record<string, string>
-  >({});
-  const [submitStateBySession, setSubmitStateBySession] = useState<
-    Record<string, SubmitState>
-  >({});
-
-  const submitState = submitStateBySession[session.id] ?? IDLE_SUBMIT_STATE;
-  const draft = draftsBySession[session.id] ?? '';
-  const trimmedDraft = draft.trim();
-  const isArchived = session.status === 'archived';
-  const isSending = submitState.status === 'sending';
-  const canSubmit = !isArchived && !isSending && trimmedDraft.length > 0;
-
-  const updateDraft = (value: string) => {
-    const targetSessionId = session.id;
-    setDraftsBySession((prev) => ({
-      ...prev,
-      [targetSessionId]: value,
-    }));
-    setSubmitStateBySession((prev) => {
-      const current = prev[targetSessionId];
-      if (current?.status === 'success' || current?.status === 'error') {
-        return {
-          ...prev,
-          [targetSessionId]: IDLE_SUBMIT_STATE,
-        };
-      }
-      return prev;
-    });
-  };
-
-  const handleSubmit = async () => {
-    if (!canSubmit) {
-      return;
-    }
-
-    const targetSessionId = session.id;
-    const messageToSend = trimmedDraft;
-
-    setSubmitStateBySession((prev) => ({
-      ...prev,
-      [targetSessionId]: { status: 'sending' },
-    }));
-
-    try {
-      const response = await onSendReply(targetSessionId, {
-        message: messageToSend,
-      });
-      setDraftsBySession((prev) => ({
-        ...prev,
-        [targetSessionId]: '',
-      }));
-      setSubmitStateBySession((prev) => ({
-        ...prev,
-        [targetSessionId]: {
-          status: 'success',
-          repliedAt: response.repliedAt,
-        },
-      }));
-      onReplyRecorded?.(targetSessionId, messageToSend, response.repliedAt);
-    } catch (error: unknown) {
-      const isUnavailableError =
-        error instanceof DaemonApiError &&
-        error.isUnavailable &&
-        !(error.status === 404 && error.code === 'SESSION_NOT_FOUND');
-      const message = isUnavailableError
-        ? 'Quick Reply endpoint is not available yet on the daemon.'
-        : error instanceof Error
-          ? error.message
-          : 'Failed to send reply.';
-      setSubmitStateBySession((prev) => ({
-        ...prev,
-        [targetSessionId]: { status: 'error', message },
-      }));
-    }
-  };
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-      event.preventDefault();
-      void handleSubmit();
-    }
-  };
+  const {
+    draft,
+    submitState,
+    isArchived,
+    isSending,
+    canSubmit,
+    updateDraft,
+    submit,
+    handleKeyDown,
+  } = useSessionReplyComposer({
+    session,
+    onSendReply,
+    onReplyRecorded,
+    fallbackErrorMessage: 'Failed to send reply.',
+  });
 
   return (
     <div className="flex h-full flex-col gap-4">
@@ -169,7 +86,7 @@ export function QuickReplyTab({
         <button
           type="button"
           onClick={() => {
-            void handleSubmit();
+            void submit();
           }}
           disabled={!canSubmit}
           className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"

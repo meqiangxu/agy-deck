@@ -4,6 +4,7 @@ import {
 } from '@agy-deck/shared';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
+import { Profiler } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DaemonApiError } from '../api/client.js';
 import { dashboardStore } from '../store/dashboard-store.js';
@@ -261,5 +262,64 @@ describe('NewSessionModal', () => {
     expect(
       screen.queryByRole('button', { name: 'Copied' }),
     ).not.toBeInTheDocument();
+  });
+
+  it('does not re-render on unrelated heartbeats and updates when a new directory appears', () => {
+    const s1 = makeSession({
+      id: 's-1',
+      cwd: '/workspace/app-a',
+      repoRoot: '/workspace/app-a',
+    });
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [s1], approvals: [] },
+      });
+      dashboardStore.getState().setNewSessionModalOpen(true);
+    });
+
+    const onRender = vi.fn();
+    render(
+      <Profiler id="new-session-modal" onRender={onRender}>
+        <NewSessionModal />
+      </Profiler>,
+    );
+
+    expect(
+      screen.getByRole('button', { name: '/workspace/app-a' }),
+    ).toBeInTheDocument();
+    const initialRenders = onRender.mock.calls.length;
+
+    // Heartbeat with same cwd/repoRoot must not trigger a re-render.
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'SESSION_UPSERT',
+        payload: {
+          ...s1,
+          currentAction: 'Running tests',
+          contextUsagePct: 55,
+          updatedAt: 2_000,
+        },
+      });
+    });
+    expect(onRender.mock.calls.length).toBe(initialRenders);
+
+    // New directory updates quick-pick chips.
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'SESSION_UPSERT',
+        payload: makeSession({
+          id: 's-2',
+          cwd: '/workspace/app-b',
+          repoRoot: '/workspace/app-b',
+          updatedAt: 3_000,
+        }),
+      });
+    });
+    expect(
+      screen.getByRole('button', { name: '/workspace/app-b' }),
+    ).toBeInTheDocument();
+    expect(onRender.mock.calls.length).toBeGreaterThan(initialRenders);
   });
 });
