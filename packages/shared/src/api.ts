@@ -28,6 +28,7 @@ export interface IngestStatusRequest {
   tokenCount?: number;
   dirtyFiles?: string[];
   parentSessionId?: string;
+  /** Client timestamp (Unix ms or seconds); normalized for ordering. */
   updatedAt?: number;
 }
 

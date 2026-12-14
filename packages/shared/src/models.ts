@@ -36,6 +36,7 @@ export interface SessionState {
   dirtyFiles: string[];
   conflictWithSessionIds: string[];
   parentSessionId?: string;
+  /** Daemon receipt timestamp (Unix ms) of the last accepted update. */
   updatedAt: number;
 }
 
