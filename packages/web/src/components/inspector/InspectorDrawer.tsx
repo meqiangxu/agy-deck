@@ -55,9 +55,14 @@ export function InspectorDrawer({
     }
 
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        closeInspector();
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        event.isComposing
+      ) {
+        return;
       }
+      closeInspector();
     };
 
     window.addEventListener('keydown', handleKeyDown);
@@ -204,6 +209,7 @@ export function InspectorDrawer({
             )}
             {inspectorTab === 'diff' && (
               <CodeDiffTab
+                key={session.id}
                 session={session}
                 allSessions={allSessions}
                 diffFetcher={diffFetcher}

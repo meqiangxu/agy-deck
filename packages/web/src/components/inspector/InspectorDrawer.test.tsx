@@ -1,10 +1,22 @@
-import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import {
+  type ApprovalRequest,
+  type SessionDiffResponse,
+  type SessionState,
+} from '@agy-deck/shared';
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DaemonApiError } from '../../api/client.js';
 import { App } from '../../App.js';
 import { dashboardStore } from '../../store/dashboard-store.js';
+import { CodeDiffTab } from './CodeDiffTab.js';
 import { InspectorDrawer } from './InspectorDrawer.js';
 
 function makeSession(
@@ -449,5 +461,206 @@ describe('InspectorDrawer', () => {
     expect(screen.getByLabelText('Send Instruction to Session')).toHaveValue(
       '',
     );
+  });
+
+  it('deduplicates conflictWithSessionIds in InspectorHeader', () => {
+    const session = makeSession({
+      id: 'dup-1',
+      title: 'Duplicate Conflicts',
+      conflictWithSessionIds: ['peer-1', 'peer-1'],
+    });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [session], approvals: [] },
+    });
+    dashboardStore.getState().openInspector('dup-1');
+
+    render(<InspectorDrawer />);
+
+    expect(screen.getByTestId('inspector-conflict-badge')).toHaveTextContent(
+      '1 conflict',
+    );
+  });
+
+  it('ignores Escape during IME composition and defaultPrevented Escape events', () => {
+    const session = makeSession({
+      id: 'esc-1',
+      title: 'Escape Guard Session',
+      status: 'idle',
+    });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [session], approvals: [] },
+    });
+    dashboardStore.getState().openInspector('esc-1', 'reply');
+
+    render(<InspectorDrawer />);
+
+    const textarea = screen.getByLabelText('Send Instruction to Session');
+    fireEvent.keyDown(textarea, { key: 'Escape', isComposing: true });
+    expect(dashboardStore.getState().selectedSessionId).toBe('esc-1');
+
+    const canceled = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    canceled.preventDefault();
+    window.dispatchEvent(canceled);
+    expect(dashboardStore.getState().selectedSessionId).toBe('esc-1');
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(dashboardStore.getState().selectedSessionId).toBeNull();
+  });
+
+  it('shows clean banner when CodeDiffTab live Refresh returns empty dirtyFiles', async () => {
+    const user = userEvent.setup();
+    const session = makeSession({
+      id: 'clean-refresh',
+      dirtyFiles: ['src/stale.ts'],
+    });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [session], approvals: [] },
+    });
+    dashboardStore.getState().openInspector('clean-refresh', 'diff');
+
+    const diffFetcher = vi
+      .fn()
+      .mockResolvedValueOnce({
+        sessionId: 'clean-refresh',
+        dirtyFiles: ['src/stale.ts'],
+        diff: '+stale',
+        untrackedFiles: [],
+      })
+      .mockResolvedValueOnce({
+        sessionId: 'clean-refresh',
+        dirtyFiles: [],
+        diff: '',
+        untrackedFiles: [],
+      });
+
+    render(<InspectorDrawer diffFetcher={diffFetcher} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('+stale')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('Working tree is clean. No uncommitted changes.'),
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText('Dirty Files (0)')).toBeInTheDocument();
+    expect(screen.queryByText('src/stale.ts')).not.toBeInTheDocument();
+  });
+
+  it('does not flash Session A diff when switching to Session B', async () => {
+    const sessionA = makeSession({
+      id: 'session-a',
+      title: 'Session A',
+      dirtyFiles: ['a.ts'],
+    });
+    const sessionB = makeSession({
+      id: 'session-b',
+      title: 'Session B',
+      dirtyFiles: ['b.ts'],
+    });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [sessionA, sessionB], approvals: [] },
+    });
+    dashboardStore.getState().openInspector('session-a', 'diff');
+
+    let resolveB!: (value: SessionDiffResponse) => void;
+    const diffFetcher = vi.fn((sessionId: string) => {
+      if (sessionId === 'session-a') {
+        return Promise.resolve({
+          sessionId: 'session-a',
+          dirtyFiles: ['a.ts'],
+          diff: '+session-a-diff-marker',
+          untrackedFiles: [],
+        });
+      }
+      return new Promise<SessionDiffResponse>((resolve) => {
+        resolveB = resolve;
+      });
+    });
+
+    render(<InspectorDrawer diffFetcher={diffFetcher} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('+session-a-diff-marker')).toBeInTheDocument();
+    });
+
+    act(() => {
+      dashboardStore.getState().openInspector('session-b', 'diff');
+    });
+
+    expect(
+      screen.queryByText('+session-a-diff-marker'),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Loading diff preview...')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveB({
+        sessionId: 'session-b',
+        dirtyFiles: ['b.ts'],
+        diff: '+session-b-diff-marker',
+        untrackedFiles: [],
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText('+session-b-diff-marker')).toBeInTheDocument();
+  });
+
+  it('prevents stale diff flash on standalone CodeDiffTab session change without key', async () => {
+    const sessionA = makeSession({
+      id: 'standalone-a',
+      dirtyFiles: ['a.ts'],
+    });
+    const sessionB = makeSession({
+      id: 'standalone-b',
+      dirtyFiles: ['b.ts'],
+    });
+
+    const diffFetcher = vi.fn((sessionId: string) => {
+      if (sessionId === 'standalone-a') {
+        return Promise.resolve({
+          sessionId: 'standalone-a',
+          dirtyFiles: ['a.ts'],
+          diff: '+standalone-a-diff',
+          untrackedFiles: [],
+        });
+      }
+      return new Promise<never>(() => {
+        // Keep pending to verify no stale diff renders for session B.
+      });
+    });
+
+    const { rerender } = render(
+      <CodeDiffTab
+        session={sessionA}
+        allSessions={[sessionA, sessionB]}
+        diffFetcher={diffFetcher}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('+standalone-a-diff')).toBeInTheDocument();
+    });
+
+    rerender(
+      <CodeDiffTab
+        session={sessionB}
+        allSessions={[sessionA, sessionB]}
+        diffFetcher={diffFetcher}
+      />,
+    );
+
+    expect(screen.queryByText('+standalone-a-diff')).not.toBeInTheDocument();
   });
 });

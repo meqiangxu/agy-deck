@@ -1,5 +1,5 @@
 import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ApprovalCard } from './ApprovalCard.js';
 import { ErrorSessionCard } from './ErrorSessionCard.js';
 import { isEditableKeyboardTarget } from './mission-control-utils.js';
@@ -8,6 +8,7 @@ export interface AttentionQueueProps {
   approvals: readonly ApprovalRequest[];
   errorSessions: readonly SessionState[];
   sessionsById: ReadonlyMap<string, SessionState>;
+  isModalOpen?: boolean;
   submittingApprovalIds: Readonly<Record<string, boolean>>;
   approvalErrors: Readonly<Record<string, string>>;
   archivingSessionIds: Readonly<Record<string, boolean>>;
@@ -23,6 +24,7 @@ export function AttentionQueue({
   approvals,
   errorSessions,
   sessionsById,
+  isModalOpen = false,
   submittingApprovalIds,
   approvalErrors,
   archivingSessionIds,
@@ -35,14 +37,42 @@ export function AttentionQueue({
   const [focusedApprovalId, setFocusedApprovalId] = useState<string | null>(
     null,
   );
+  const [rejectingApprovalIds, setRejectingApprovalIds] = useState<
+    Readonly<Record<string, boolean>>
+  >({});
 
   const effectiveFocusedId =
     focusedApprovalId && approvals.some((item) => item.id === focusedApprovalId)
       ? focusedApprovalId
       : (approvals[0]?.id ?? null);
 
+  const hasOpenRejectForm = approvals.some(
+    (item) => rejectingApprovalIds[item.id] === true,
+  );
+  const isEnterShortcutActive =
+    approvals.length > 0 &&
+    effectiveFocusedId !== null &&
+    !isModalOpen &&
+    !hasOpenRejectForm;
+
+  const handleRejectingChange = useCallback(
+    (id: string, isRejecting: boolean) => {
+      setRejectingApprovalIds((prev) => {
+        if (Boolean(prev[id]) === isRejecting) {
+          return prev;
+        }
+        return { ...prev, [id]: isRejecting };
+      });
+    },
+    [],
+  );
+
+  const activeFocusedApprovalId = isEnterShortcutActive
+    ? effectiveFocusedId
+    : null;
+
   useEffect(() => {
-    if (approvals.length === 0 || effectiveFocusedId === null) {
+    if (activeFocusedApprovalId === null) {
       return;
     }
 
@@ -60,9 +90,7 @@ export function AttentionQueue({
       ) {
         return;
       }
-      if (
-        document.querySelector('[role="dialog"], [aria-modal="true"]') !== null
-      ) {
+      if (document.querySelector('[aria-modal="true"]') !== null) {
         return;
       }
       if (isEditableKeyboardTarget(event.target)) {
@@ -74,18 +102,18 @@ export function AttentionQueue({
       ) {
         return;
       }
-      if (submittingApprovalIds[effectiveFocusedId]) {
+      if (submittingApprovalIds[activeFocusedApprovalId]) {
         return;
       }
       event.preventDefault();
-      onApprove(effectiveFocusedId);
+      onApprove(activeFocusedApprovalId);
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [approvals.length, effectiveFocusedId, onApprove, submittingApprovalIds]);
+  }, [activeFocusedApprovalId, onApprove, submittingApprovalIds]);
 
   if (approvals.length === 0 && errorSessions.length === 0) {
     return null;
@@ -113,7 +141,7 @@ export function AttentionQueue({
             </span>
           ) : null}
         </div>
-        {approvals.length > 0 ? (
+        {isEnterShortcutActive ? (
           <p className="text-xs text-slate-400">
             Press <kbd className="rounded bg-slate-800 px-1 py-0.5">Enter</kbd>{' '}
             to approve top request
@@ -128,12 +156,16 @@ export function AttentionQueue({
             approval={approval}
             session={sessionsById.get(approval.sessionId)}
             isFocused={approval.id === effectiveFocusedId}
+            showEnterHint={
+              isEnterShortcutActive && approval.id === effectiveFocusedId
+            }
             isSubmitting={Boolean(submittingApprovalIds[approval.id])}
             error={approvalErrors[approval.id]}
             onFocusCard={setFocusedApprovalId}
             onSelectSession={onSelectSession}
             onApprove={onApprove}
             onReject={onReject}
+            onRejectingChange={handleRejectingChange}
           />
         ))}
         {errorSessions.map((session) => (

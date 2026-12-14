@@ -13,6 +13,9 @@ export function MissionControlView() {
   const selectedSessionId = useDashboardStore(
     (state) => state.selectedSessionId,
   );
+  const isNewSessionModalOpen = useDashboardStore(
+    (state) => state.isNewSessionModalOpen,
+  );
   const missionControlGroupBy = useDashboardStore(
     (state) => state.missionControlGroupBy,
   );
@@ -113,6 +116,7 @@ export function MissionControlView() {
         approvals={pendingApprovals}
         errorSessions={errorSessions}
         sessionsById={sessionsById}
+        isModalOpen={isNewSessionModalOpen}
         submittingApprovalIds={submittingApprovalIds}
         approvalErrors={approvalErrors}
         archivingSessionIds={archivingSessionIds}
