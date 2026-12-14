@@ -104,6 +104,7 @@ export function createDaemonServer(
     const gitDiffExecutor = new GitDiffExecutor({
       commandRunner: options.commandRunner,
       timeoutMs: config.gitDiffTimeoutMs,
+      concurrency: config.gitDiffConcurrency,
     });
     const agyExecutor = new AgyExecutor({
       agyBin: config.agyBin,

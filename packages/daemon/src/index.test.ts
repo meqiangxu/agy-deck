@@ -3,6 +3,7 @@ import { DEFAULT_APPROVAL_TIMEOUT_MS } from '@agy-deck/shared';
 import {
   DEFAULT_AGY_BIN,
   DEFAULT_AGY_COMMAND_TIMEOUT_MS,
+  DEFAULT_GIT_DIFF_CONCURRENCY,
   DEFAULT_GIT_DIFF_TIMEOUT_MS,
   DEFAULT_GIT_PROBE_TIMEOUT_MS,
   getDefaultDaemonConfig,
@@ -42,6 +43,7 @@ describe('resolveDaemonConfig', () => {
         AGY_DECK_GIT_PROBE_TIMEOUT_MS: '1500',
         AGY_DECK_GIT_PROBE_DEBOUNCE_MS: '0',
         AGY_DECK_GIT_PROBE_CONCURRENCY: '2',
+        AGY_DECK_GIT_DIFF_CONCURRENCY: '3',
         AGY_DECK_GIT_DIFF_TIMEOUT_MS: '4500',
         AGY_DECK_AGY_BIN: '/opt/bin/agy',
         AGY_DECK_AGY_COMMAND_TIMEOUT_MS: '90000',
@@ -60,6 +62,7 @@ describe('resolveDaemonConfig', () => {
       gitProbeTimeoutMs: 1_500,
       gitProbeDebounceMs: 0,
       gitProbeConcurrency: 2,
+      gitDiffConcurrency: 3,
       gitDiffTimeoutMs: 4_500,
       agyBin: '/opt/bin/agy',
       agyCommandTimeoutMs: 90_000,
@@ -67,12 +70,19 @@ describe('resolveDaemonConfig', () => {
     });
   });
 
-  it('defaults and validates gitDiffTimeoutMs, agyBin, and agyCommandTimeoutMs', () => {
+  it('defaults and validates gitDiffConcurrency, gitDiffTimeoutMs, agyBin, and agyCommandTimeoutMs', () => {
     const defaults = resolveDaemonConfig({}, {});
+    expect(defaults.gitDiffConcurrency).toBe(DEFAULT_GIT_DIFF_CONCURRENCY);
     expect(defaults.gitDiffTimeoutMs).toBe(DEFAULT_GIT_DIFF_TIMEOUT_MS);
     expect(defaults.agyBin).toBe(DEFAULT_AGY_BIN);
     expect(defaults.agyCommandTimeoutMs).toBe(DEFAULT_AGY_COMMAND_TIMEOUT_MS);
 
+    expect(() => resolveDaemonConfig({ gitDiffConcurrency: 0 })).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      resolveDaemonConfig({}, { AGY_DECK_GIT_DIFF_CONCURRENCY: '0' }),
+    ).toThrow(RangeError);
     expect(() => resolveDaemonConfig({ gitDiffTimeoutMs: 0 })).toThrow(
       RangeError,
     );
