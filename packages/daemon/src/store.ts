@@ -113,7 +113,7 @@ export class DaemonStore {
   private readonly approvals = new Map<string, ApprovalRequest>();
   private readonly lastHeartbeatAt = new Map<string, number>();
   private readonly lastClientUpdatedAt = new Map<string, number>();
-  private readonly probedRepoRootCwds = new Map<string, string>();
+  private readonly probedGitCwds = new Map<string, string>();
   private projects = new Map<string, CachedProjectInfo>();
 
   constructor(options: DaemonStoreOptions) {
@@ -134,7 +134,7 @@ export class DaemonStore {
     this.approvals.clear();
     this.lastHeartbeatAt.clear();
     this.lastClientUpdatedAt.clear();
-    this.probedRepoRootCwds.clear();
+    this.probedGitCwds.clear();
 
     const hydratedAt = this.now();
     const persistedSessions = this.db.listSessions();
@@ -182,6 +182,12 @@ export class DaemonStore {
       }
 
       this.sessions.set(enriched.id, enriched);
+      if (
+        enriched.status !== 'archived' &&
+        (session.isWorktree || session.repoRoot !== undefined)
+      ) {
+        this.probedGitCwds.set(enriched.id, path.resolve(enriched.cwd));
+      }
       if (enriched.status === 'running') {
         this.lastHeartbeatAt.set(
           enriched.id,
@@ -316,12 +322,11 @@ export class DaemonStore {
       updatedAt,
     };
 
-    const hasProbedRepoRoot =
+    const hasProbedGitState =
       existing !== undefined &&
       !cwdChanged &&
-      existing.repoRoot !== undefined &&
-      this.probedRepoRootCwds.get(normalized.id) === resolvedCwd;
-    const repoRoot = hasProbedRepoRoot
+      this.probedGitCwds.get(normalized.id) === resolvedCwd;
+    const repoRoot = hasProbedGitState
       ? existing.repoRoot
       : (normalized.repoRoot ??
         (!cwdChanged ? existing?.repoRoot : undefined) ??
@@ -333,7 +338,7 @@ export class DaemonStore {
     const branch =
       normalized.branch ??
       (!cwdChanged ? existing?.branch : undefined) ??
-      cachedProject?.branch;
+      (!hasProbedGitState ? cachedProject?.branch : undefined);
     if (branch !== undefined) {
       session.branch = branch;
     }
@@ -391,8 +396,8 @@ export class DaemonStore {
     }
 
     this.sessions.set(session.id, session);
-    if (cwdChanged) {
-      this.probedRepoRootCwds.delete(session.id);
+    if (cwdChanged || session.status === 'archived') {
+      this.probedGitCwds.delete(session.id);
     }
     if (clientUpdatedAt !== undefined) {
       // Bound ordering key by daemon receipt time so future-skewed timestamps
@@ -443,7 +448,7 @@ export class DaemonStore {
     }
 
     const candidates = new Map<string, SessionState>();
-    const probedRepoRootUpdates: Array<[string, string | undefined]> = [];
+    const probedGitCwdUpdates: Array<[string, string]> = [];
     for (const [id, session] of this.sessions.entries()) {
       if (session.status === 'archived') {
         candidates.set(id, session);
@@ -452,46 +457,52 @@ export class DaemonStore {
 
       const resolvedCwd = path.resolve(session.cwd);
       const probe = resultsByCwd.get(resolvedCwd);
-      if (!probe || probe.kind === 'error') {
+      if (!probe) {
         candidates.set(id, session);
         continue;
       }
 
-      if (probe.kind === 'git') {
-        probedRepoRootUpdates.push([
-          id,
-          probe.repoRoot !== undefined ? resolvedCwd : undefined,
-        ]);
-        const next: SessionState = {
-          ...session,
-          isWorktree: probe.isWorktree,
-          dirtyFiles: [...probe.dirtyFiles],
-          conflictWithSessionIds: [...session.conflictWithSessionIds],
-        };
-        if (probe.repoRoot !== undefined) {
-          next.repoRoot = probe.repoRoot;
-        } else {
-          delete next.repoRoot;
+      switch (probe.kind) {
+        case 'error': {
+          candidates.set(id, session);
+          break;
         }
-        if (probe.branch !== undefined) {
-          next.branch = probe.branch;
-        } else {
-          delete next.branch;
+        case 'git': {
+          probedGitCwdUpdates.push([id, resolvedCwd]);
+          const next: SessionState = {
+            ...session,
+            isWorktree: probe.isWorktree,
+            dirtyFiles: [...probe.dirtyFiles],
+            conflictWithSessionIds: [...session.conflictWithSessionIds],
+          };
+          if (probe.repoRoot !== undefined) {
+            next.repoRoot = probe.repoRoot;
+          } else {
+            delete next.repoRoot;
+          }
+          if (probe.branch !== undefined) {
+            next.branch = probe.branch;
+          } else {
+            delete next.branch;
+          }
+          candidates.set(id, next);
+          break;
         }
-        candidates.set(id, next);
-        continue;
+        case 'not_git':
+        case 'invalid_cwd': {
+          probedGitCwdUpdates.push([id, resolvedCwd]);
+          const notGit: SessionState = {
+            ...session,
+            isWorktree: false,
+            dirtyFiles: [],
+            conflictWithSessionIds: [...session.conflictWithSessionIds],
+          };
+          delete notGit.repoRoot;
+          delete notGit.branch;
+          candidates.set(id, notGit);
+          break;
+        }
       }
-
-      probedRepoRootUpdates.push([id, undefined]);
-      const notGit: SessionState = {
-        ...session,
-        isWorktree: false,
-        dirtyFiles: [],
-        conflictWithSessionIds: [...session.conflictWithSessionIds],
-      };
-      delete notGit.repoRoot;
-      delete notGit.branch;
-      candidates.set(id, notGit);
     }
 
     const conflictsById = computeSessionConflicts(candidates.values());
@@ -523,18 +534,14 @@ export class DaemonStore {
       });
     }
 
-    const applyProbedRepoRootUpdates = (): void => {
-      for (const [id, probedCwd] of probedRepoRootUpdates) {
-        if (probedCwd !== undefined) {
-          this.probedRepoRootCwds.set(id, probedCwd);
-        } else {
-          this.probedRepoRootCwds.delete(id);
-        }
+    const applyProbedGitCwdUpdates = (): void => {
+      for (const [id, probedCwd] of probedGitCwdUpdates) {
+        this.probedGitCwds.set(id, probedCwd);
       }
     };
 
     if (changedSessions.length === 0) {
-      applyProbedRepoRootUpdates();
+      applyProbedGitCwdUpdates();
       return [];
     }
 
@@ -544,7 +551,7 @@ export class DaemonStore {
       }
     });
 
-    applyProbedRepoRootUpdates();
+    applyProbedGitCwdUpdates();
     for (const session of changedSessions) {
       this.sessions.set(session.id, session);
       this.emit({ type: 'SESSION_UPSERT', payload: session });
@@ -611,6 +618,7 @@ export class DaemonStore {
     this.sessions.set(archived.id, archived);
     this.lastHeartbeatAt.delete(archived.id);
     this.lastClientUpdatedAt.delete(archived.id);
+    this.probedGitCwds.delete(archived.id);
     this.emit({ type: 'SESSION_UPSERT', payload: archived });
     for (const peer of updatedPeers) {
       this.sessions.set(peer.id, peer);
@@ -980,7 +988,7 @@ export class DaemonStore {
     for (const session of mockSessions) {
       this.sessions.set(session.id, session);
       this.lastClientUpdatedAt.delete(session.id);
-      this.probedRepoRootCwds.delete(session.id);
+      this.probedGitCwds.delete(session.id);
       if (session.status === 'running') {
         this.lastHeartbeatAt.set(session.id, timestamp);
       } else {
