@@ -12,6 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   formatStatusLine,
   parseStatusInput,
+  postStatusToDaemon,
   readStdin,
   resolveStatusEndpoint,
   resolveStatusTimeoutMs,
@@ -720,5 +721,94 @@ describe('bundled status-reporter CLI E2E', () => {
         });
       });
     }
+  });
+});
+
+describe('Issue #24 hook edge cases', () => {
+  it('postStatusToDaemon returns false for invalid URLs and protocols', async () => {
+    const payload = { id: 'edge-1', cwd: '/tmp/agy-deck' };
+
+    expect(
+      await postStatusToDaemon(payload, { endpoint: 'not-a-valid-url' }),
+    ).toBe(false);
+    expect(
+      await postStatusToDaemon(payload, {
+        endpoint: 'ftp://127.0.0.1:4099/api/ingest/status',
+      }),
+    ).toBe(false);
+
+    const closedUrl = await getClosedLocalhostUrl();
+    const httpsEndpoint = closedUrl.replace('http://', 'https://');
+    expect(
+      await postStatusToDaemon(payload, {
+        endpoint: `${httpsEndpoint}/api/ingest/status`,
+        timeoutMs: 200,
+      }),
+    ).toBe(false);
+  });
+
+  it('runStatusReporter stays fail-open when stdout.write throws', async () => {
+    const stdin = new PassThrough();
+    stdin.end(JSON.stringify({ id: 'epipe-1', cwd: '/tmp/agy-deck' }));
+
+    const stdout = new PassThrough();
+    stdout.write = (() => {
+      throw new Error('EPIPE');
+    }) as typeof stdout.write;
+
+    let transported = false;
+    const result = await runStatusReporter({
+      stdin,
+      stdout,
+      transport: () => {
+        transported = true;
+        return Promise.resolve(true);
+      },
+    });
+
+    expect(transported).toBe(true);
+    expect(result.posted).toBe(true);
+    expect(result.statusLine).toBe('agy-deck');
+    expect(result.parsed.ingestPayload?.id).toBe('epipe-1');
+  });
+
+  it('formatStatusLine handles non-finite pct, OSC sequences, and empty fields', () => {
+    for (const pct of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ]) {
+      const line = formatStatusLine({
+        projectName: 'agy-deck',
+        contextUsagePct: pct,
+      });
+      expect(line).toBe('agy-deck');
+    }
+
+    const oscLine = formatStatusLine({
+      projectName: '\u001b]0;title\u0007agy-deck',
+      branch: '\u001b]8;;https://example.com\u001b\\main\u001b]8;;\u001b\\',
+      currentAction: '\u001b]0;hidden\u0007',
+    });
+    expect(oscLine).toBe('agy-deck (main)');
+
+    const emptyAfterStrip = formatStatusLine({
+      projectName: '\u001b[31m\u001b[0m',
+      branch: '\u001b[32m\u001b[0m',
+      currentAction: '\u0000\u0007',
+    });
+    expect(emptyAfterStrip).toBe('agy-deck');
+  });
+
+  it('readStdin returns empty for maxBytes <= 0 and joins UTF-8 strings', async () => {
+    const zeroStream = new PassThrough();
+    zeroStream.end('hello');
+    expect(await readStdin(zeroStream, 0)).toBe('');
+    expect(await readStdin(zeroStream, -5)).toBe('');
+
+    const utf8Stream = new PassThrough();
+    utf8Stream.write('héllo ', 'utf8');
+    utf8Stream.end('wörld 🚀', 'utf8');
+    expect(await readStdin(utf8Stream)).toBe('héllo wörld 🚀');
   });
 });
