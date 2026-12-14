@@ -208,13 +208,14 @@ export class DaemonDatabase {
     }
 
     this.db = new Database(dbPath);
-    if (dbPath !== ':memory:') {
-      this.db.pragma('journal_mode = WAL');
-    }
-    this.db.pragma('foreign_keys = ON');
-    this.db.exec(SCHEMA_SQL);
+    try {
+      if (dbPath !== ':memory:') {
+        this.db.pragma('journal_mode = WAL');
+      }
+      this.db.pragma('foreign_keys = ON');
+      this.db.exec(SCHEMA_SQL);
 
-    this.upsertSessionStmt = this.db.prepare(`
+      this.upsertSessionStmt = this.db.prepare(`
       INSERT INTO sessions (
         id,
         title,
@@ -262,14 +263,14 @@ export class DaemonDatabase {
         updated_at = excluded.updated_at
     `);
 
-    this.getSessionStmt = this.db.prepare(
-      'SELECT * FROM sessions WHERE id = ?',
-    );
-    this.listSessionsStmt = this.db.prepare(
-      'SELECT * FROM sessions ORDER BY updated_at DESC, id ASC',
-    );
+      this.getSessionStmt = this.db.prepare(
+        'SELECT * FROM sessions WHERE id = ?',
+      );
+      this.listSessionsStmt = this.db.prepare(
+        'SELECT * FROM sessions ORDER BY updated_at DESC, id ASC',
+      );
 
-    this.upsertApprovalStmt = this.db.prepare(`
+      this.upsertApprovalStmt = this.db.prepare(`
       INSERT INTO approvals (
         id,
         session_id,
@@ -299,22 +300,26 @@ export class DaemonDatabase {
         created_at = excluded.created_at
     `);
 
-    this.listApprovalsStmt = this.db.prepare(
-      'SELECT * FROM approvals ORDER BY created_at DESC, id ASC',
-    );
+      this.listApprovalsStmt = this.db.prepare(
+        'SELECT * FROM approvals ORDER BY created_at DESC, id ASC',
+      );
 
-    this.insertActivityStmt = this.db.prepare(`
+      this.insertActivityStmt = this.db.prepare(`
       INSERT INTO activity_log (session_id, event_type, payload, created_at)
       VALUES (@session_id, @event_type, @payload, @created_at)
     `);
 
-    this.listActivityStmt = this.db.prepare(`
+      this.listActivityStmt = this.db.prepare(`
       SELECT id, session_id, event_type, payload, created_at
       FROM activity_log
       WHERE session_id = ?
       ORDER BY created_at DESC, id DESC
       LIMIT ?
     `);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   /** Inserts or updates a session record in SQLite. */
@@ -447,6 +452,8 @@ export class DaemonDatabase {
 
   /** Closes the underlying SQLite database connection. */
   close(): void {
-    this.db.close();
+    if (this.db.open) {
+      this.db.close();
+    }
   }
 }
