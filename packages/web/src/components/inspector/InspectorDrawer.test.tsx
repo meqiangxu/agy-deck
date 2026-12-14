@@ -2,8 +2,8 @@ import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DaemonApiError } from '../../api/client.js';
 import { App } from '../../App.js';
-import { SessionEndpointError } from '../../lib/session-actions-api.js';
 import { dashboardStore } from '../../store/dashboard-store.js';
 import { InspectorDrawer } from './InspectorDrawer.js';
 
@@ -210,9 +210,7 @@ describe('InspectorDrawer', () => {
 
     const diffFetcher = vi
       .fn()
-      .mockRejectedValueOnce(
-        new SessionEndpointError('Not found', { status: 404 }),
-      )
+      .mockRejectedValueOnce(new DaemonApiError('Not found', 404))
       .mockResolvedValueOnce({
         sessionId: 'dirty-1',
         diff: 'diff --git a/src/auth/session.ts b/src/auth/session.ts\n+const ok = true;',
@@ -255,6 +253,7 @@ describe('InspectorDrawer', () => {
     const onSendReply = vi
       .fn()
       .mockRejectedValueOnce(new Error('Daemon offline'))
+      .mockRejectedValueOnce(new DaemonApiError('Not implemented', 501))
       .mockResolvedValueOnce({
         ok: true,
         sessionId: 's-1',
@@ -281,7 +280,16 @@ describe('InspectorDrawer', () => {
     });
     expect(textarea).toHaveValue('Run pnpm test');
 
-    // Second submit via Meta+Enter succeeds and clears draft.
+    // Second submit hits 501 unavailable and shows friendly message.
+    await user.click(sendButton);
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Quick Reply endpoint is not available yet on the daemon.',
+      );
+    });
+    expect(textarea).toHaveValue('Run pnpm test');
+
+    // Third submit via Meta+Enter succeeds and clears draft.
     await user.click(textarea);
     await user.keyboard('{Meta>}{Enter}{/Meta}');
     await waitFor(() => {
