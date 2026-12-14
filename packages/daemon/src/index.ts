@@ -1,4 +1,18 @@
-export { createApp } from './app.js';
+export {
+  AgyExecutor,
+  AgyExecutorError,
+  type AgyExecutorErrorCode,
+  type AgyExecutorOptions,
+  type AgyHandoffInput,
+  type AgyHandoffResult,
+  type AgyReplyInput,
+  type AgyReplyResult,
+  DEFAULT_HANDOFF_SUMMARY_PROMPT,
+  type ParsedAgyJsonOutput,
+  buildHandoffChildPrompt,
+  parseAgyJsonOutput,
+} from './agy-executor.js';
+export { type CreateAppOptions, createApp } from './app.js';
 export {
   ApprovalAbortedError,
   ApprovalQueue,
@@ -7,9 +21,26 @@ export {
   type DecideApprovalResult,
 } from './approval-queue.js';
 export {
+  type CommandRunner,
+  type RunCommandFailure,
+  type RunCommandFailureKind,
+  type RunCommandOptions,
+  type RunCommandResult,
+  type RunCommandSuccess,
+  execFileCommandRunner,
+} from './command-runner.js';
+export {
+  DEFAULT_AGY_BIN,
+  DEFAULT_AGY_COMMAND_TIMEOUT_MS,
+  DEFAULT_AGY_MAX_BUFFER_BYTES,
+  DEFAULT_GIT_DIFF_MAX_BUFFER_BYTES,
+  DEFAULT_GIT_DIFF_TIMEOUT_MS,
   DEFAULT_GIT_PROBE_CONCURRENCY,
   DEFAULT_GIT_PROBE_DEBOUNCE_MS,
   DEFAULT_GIT_PROBE_TIMEOUT_MS,
+  DEFAULT_UNTRACKED_MAX_FILES,
+  DEFAULT_UNTRACKED_MAX_FILE_BYTES,
+  DEFAULT_UNTRACKED_MAX_TOTAL_BYTES,
   DEFAULT_WATCHDOG_INTERVAL_MS,
   type DaemonConfig,
   type DaemonRuntimeConfig,
@@ -33,6 +64,13 @@ export {
   stringArraysEqual,
 } from './git-conflicts.js';
 export {
+  type GetSessionDiffOptions,
+  GitDiffError,
+  type GitDiffErrorCode,
+  GitDiffExecutor,
+  type GitDiffExecutorOptions,
+} from './git-diff.js';
+export {
   GitProbeScheduler,
   type GitProbeSchedulerOptions,
 } from './git-probe-scheduler.js';
@@ -42,8 +80,10 @@ export {
   type GitProbeResult,
   type GitWorktreeInfo,
   type ParsedGitStatus,
+  type ParsedGitStatusDetailed,
   type ProbeGitOptions,
   parseGitStatusPorcelainV2,
+  parseGitStatusPorcelainV2Detailed,
   parseGitWorktreeList,
   probeGitDirectory,
 } from './git-prober.js';
@@ -54,10 +94,12 @@ export {
 } from './projects-cache.js';
 export { type DaemonServer, createDaemonServer } from './server.js';
 export {
+  type CreateHandoffChildSessionInput,
   type CreatePendingApprovalInput,
   type CreatePendingApprovalResult,
   type DaemonStoreOptions,
   DaemonStore,
+  type RecordSessionReplyInput,
   type ResolveApprovalInput,
   type ResolveApprovalResult,
 } from './store.js';

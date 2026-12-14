@@ -1,6 +1,7 @@
 import { type Server as HttpServer } from 'node:http';
 import { createAdaptorServer } from '@hono/node-server';
 import { API_ROUTES, getDaemonBaseUrl, getDaemonWsUrl } from '@agy-deck/shared';
+import { AgyExecutor } from './agy-executor.js';
 import { createApp } from './app.js';
 import { ApprovalQueue } from './approval-queue.js';
 import {
@@ -10,6 +11,7 @@ import {
   resolveDaemonConfig,
 } from './config.js';
 import { DaemonDatabase } from './db.js';
+import { GitDiffExecutor } from './git-diff.js';
 import { GitProbeScheduler } from './git-probe-scheduler.js';
 import { DaemonStore } from './store.js';
 import { HeartbeatWatchdog } from './watchdog.js';
@@ -21,6 +23,8 @@ export interface DaemonServer {
   readonly store: DaemonStore;
   readonly approvalQueue: ApprovalQueue;
   readonly gitProbeScheduler: GitProbeScheduler;
+  readonly gitDiffExecutor: GitDiffExecutor;
+  readonly agyExecutor: AgyExecutor;
   start(): Promise<DaemonRuntimeInfo>;
   stop(): Promise<void>;
 }
@@ -96,7 +100,23 @@ export function createDaemonServer(
     });
     schedulerRef.current = gitProbeScheduler;
 
-    const app = createApp(store, activeApprovalQueue);
+    const shutdownController = new AbortController();
+    const gitDiffExecutor = new GitDiffExecutor({
+      commandRunner: options.commandRunner,
+      timeoutMs: config.gitDiffTimeoutMs,
+    });
+    const agyExecutor = new AgyExecutor({
+      agyBin: config.agyBin,
+      commandRunner: options.commandRunner,
+      timeoutMs: config.agyCommandTimeoutMs,
+    });
+
+    const app = createApp(store, activeApprovalQueue, {
+      gitDiffExecutor,
+      agyExecutor,
+      commandRunner: options.commandRunner,
+      shutdownSignal: shutdownController.signal,
+    });
     const httpServer = createAdaptorServer({
       fetch: app.fetch,
     }) as HttpServer;
@@ -123,6 +143,7 @@ export function createDaemonServer(
 
         let firstError: unknown;
         try {
+          shutdownController.abort();
           watchdog.stop();
           activeApprovalQueue.shutdown();
           try {
@@ -250,6 +271,8 @@ export function createDaemonServer(
       store,
       approvalQueue: activeApprovalQueue,
       gitProbeScheduler,
+      gitDiffExecutor,
+      agyExecutor,
       start,
       stop,
     };
