@@ -177,49 +177,34 @@ export function parseGitStatusPorcelainV2(stdout: string): ParsedGitStatus {
   return parsed;
 }
 
+/** Classification of a probed Git working tree against its worktree list. */
+export interface WorktreeClassification {
+  repoRoot: string;
+  isWorktree: boolean;
+}
+
 /**
- * Parses `git status --porcelain -z -uall` output into sorted, deduplicated
- * repo-relative POSIX file paths.
+ * Determines the canonical repository root and whether `toplevel` is a linked
+ * worktree, avoiding false positives when Git reports an external gitdir (such
+ * as submodules or `--separate-git-dir` repositories) as the main stanza.
  */
-export function parseGitStatusPorcelain(stdout: string): string[] {
-  const tokens = stdout.split('\0');
-  const files = new Set<string>();
-
-  for (let index = 0; index < tokens.length; index += 1) {
-    const entry = tokens[index];
-    if (entry === undefined || entry.length < 4) {
-      continue;
-    }
-
-    const statusX = entry[0];
-    const statusY = entry[1];
-    if (statusX === '!' && statusY === '!') {
-      continue;
-    }
-
-    const filePath = normalizePorcelainPath(entry.slice(3));
-    if (filePath !== undefined) {
-      files.add(filePath);
-    }
-
-    if (
-      statusX === 'R' ||
-      statusY === 'R' ||
-      statusX === 'C' ||
-      statusY === 'C'
-    ) {
-      index += 1;
-      const origRaw = tokens[index];
-      if (origRaw !== undefined) {
-        const origPath = normalizePorcelainPath(origRaw);
-        if (origPath !== undefined) {
-          files.add(origPath);
-        }
-      }
-    }
+export function classifyGitWorktree(
+  toplevel: string,
+  worktrees: readonly GitWorktreeInfo[],
+): WorktreeClassification {
+  const mainWorktree = worktrees.find((wt) => wt.isMain) ?? worktrees[0];
+  if (mainWorktree === undefined || mainWorktree.path === toplevel) {
+    return { repoRoot: toplevel, isWorktree: false };
   }
 
-  return [...files].sort();
+  const matchesLinkedWorktree = worktrees.some(
+    (wt) => wt !== mainWorktree && !wt.bare && wt.path === toplevel,
+  );
+  if (matchesLinkedWorktree || mainWorktree.bare) {
+    return { repoRoot: mainWorktree.path, isWorktree: true };
+  }
+
+  return { repoRoot: toplevel, isWorktree: false };
 }
 
 /**
@@ -511,10 +496,7 @@ export async function probeGitDirectory(
     ),
   ]);
 
-  const mainWorktree = worktrees.find((wt) => wt.isMain) ?? worktrees[0];
-  const repoRoot = mainWorktree?.path ?? toplevel;
-  const isWorktree =
-    mainWorktree !== undefined && mainWorktree.path !== toplevel;
+  const { repoRoot, isWorktree } = classifyGitWorktree(toplevel, worktrees);
 
   const result: GitProbeResult = {
     kind: 'git',

@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  type GitWorktreeInfo,
   buildGitEnv,
-  parseGitStatusPorcelain,
+  classifyGitWorktree,
   parseGitStatusPorcelainV2,
   parseGitWorktreeList,
   probeGitDirectory,
@@ -89,33 +90,127 @@ describe('buildGitEnv', () => {
   });
 });
 
-describe('parseGitStatusPorcelain', () => {
-  it('parses leading spaces, staged+unstaged, spaces, renames, and skips !!', () => {
-    const raw = [
-      ' M src/unstaged.ts',
-      'MM src/both.ts',
-      '?? dir with spaces/new file.ts',
-      'R  src/new-name.ts',
-      'src/old-name.ts',
-      'C  src/copy.ts',
-      'src/original.ts',
-      '!! ignored.log',
-      '',
-    ].join('\0');
+function makeWorktree(
+  overrides: Partial<GitWorktreeInfo> & { path: string },
+): GitWorktreeInfo {
+  return {
+    bare: false,
+    detached: false,
+    isMain: false,
+    ...overrides,
+  };
+}
 
-    expect(parseGitStatusPorcelain(raw)).toEqual([
-      'dir with spaces/new file.ts',
-      'src/both.ts',
-      'src/copy.ts',
-      'src/new-name.ts',
-      'src/old-name.ts',
-      'src/original.ts',
-      'src/unstaged.ts',
-    ]);
+describe('classifyGitWorktree', () => {
+  it('returns isWorktree=false for normal single-stanza repos', () => {
+    const worktrees = [makeWorktree({ path: '/repos/main', isMain: true })];
+
+    expect(classifyGitWorktree('/repos/main', worktrees)).toEqual({
+      repoRoot: '/repos/main',
+      isWorktree: false,
+    });
   });
 
-  it('returns empty array for empty stdout', () => {
-    expect(parseGitStatusPorcelain('')).toEqual([]);
+  it('classifies main and linked worktrees for normal repos', () => {
+    const worktrees = [
+      makeWorktree({ path: '/repos/main', isMain: true }),
+      makeWorktree({ path: '/repos/wt-feat' }),
+    ];
+
+    expect(classifyGitWorktree('/repos/main', worktrees)).toEqual({
+      repoRoot: '/repos/main',
+      isWorktree: false,
+    });
+    expect(classifyGitWorktree('/repos/wt-feat', worktrees)).toEqual({
+      repoRoot: '/repos/main',
+      isWorktree: true,
+    });
+  });
+
+  it('does not misclassify submodules or nested submodules as worktrees', () => {
+    const subWorktrees = [
+      makeWorktree({ path: '/parent/.git/modules/libs/sub', isMain: true }),
+    ];
+    expect(classifyGitWorktree('/parent/libs/sub', subWorktrees)).toEqual({
+      repoRoot: '/parent/libs/sub',
+      isWorktree: false,
+    });
+
+    const nestedWorktrees = [
+      makeWorktree({
+        path: '/parent/.git/modules/libs/sub/modules/nested',
+        isMain: true,
+      }),
+    ];
+    expect(
+      classifyGitWorktree('/parent/libs/sub/nested', nestedWorktrees),
+    ).toEqual({
+      repoRoot: '/parent/libs/sub/nested',
+      isWorktree: false,
+    });
+  });
+
+  it('handles submodules that have their own linked worktrees', () => {
+    const worktrees = [
+      makeWorktree({ path: '/parent/.git/modules/libs/sub', isMain: true }),
+      makeWorktree({ path: '/tmp/sub-wt' }),
+    ];
+
+    expect(classifyGitWorktree('/parent/libs/sub', worktrees)).toEqual({
+      repoRoot: '/parent/libs/sub',
+      isWorktree: false,
+    });
+    expect(classifyGitWorktree('/tmp/sub-wt', worktrees)).toEqual({
+      repoRoot: '/parent/.git/modules/libs/sub',
+      isWorktree: true,
+    });
+  });
+
+  it('classifies linked worktrees of bare repos and bare-only fallbacks', () => {
+    const worktrees = [
+      makeWorktree({ path: '/repos/bare.git', bare: true, isMain: true }),
+      makeWorktree({ path: '/repos/bare-wt' }),
+    ];
+
+    expect(classifyGitWorktree('/repos/bare-wt', worktrees)).toEqual({
+      repoRoot: '/repos/bare.git',
+      isWorktree: true,
+    });
+
+    const bareOnly = [
+      makeWorktree({ path: '/repos/bare.git', bare: true, isMain: true }),
+    ];
+    expect(classifyGitWorktree('/repos/bare-wt', bareOnly)).toEqual({
+      repoRoot: '/repos/bare.git',
+      isWorktree: true,
+    });
+  });
+
+  it('does not misclassify --separate-git-dir repos as worktrees', () => {
+    const worktrees = [
+      makeWorktree({ path: '/external/gitdir', isMain: true }),
+    ];
+
+    expect(classifyGitWorktree('/repos/checkout', worktrees)).toEqual({
+      repoRoot: '/repos/checkout',
+      isWorktree: false,
+    });
+  });
+
+  it('handles empty worktrees and ignores bare non-main stanzas', () => {
+    expect(classifyGitWorktree('/repos/main', [])).toEqual({
+      repoRoot: '/repos/main',
+      isWorktree: false,
+    });
+
+    const bareNonMain = [
+      makeWorktree({ path: '/external/gitdir', isMain: true }),
+      makeWorktree({ path: '/repos/weird', bare: true }),
+    ];
+    expect(classifyGitWorktree('/repos/weird', bareNonMain)).toEqual({
+      repoRoot: '/repos/weird',
+      isWorktree: false,
+    });
   });
 });
 
@@ -430,5 +525,174 @@ describe('probeGitDirectory', () => {
       'moved/app.ts',
       'src/app.ts',
     ]);
+  });
+
+  it('classifies submodules, nested submodules, and submodule worktrees accurately', async () => {
+    const baseDir = createTempDir('agy-submodule-');
+    const leafSrcDir = path.join(baseDir, 'leaf-src');
+    const subSrcDir = path.join(baseDir, 'sub-src');
+    const parentDir = path.join(baseDir, 'parent');
+    const subWtDir = path.join(baseDir, 'sub-wt');
+
+    fs.mkdirSync(leafSrcDir);
+    initRepoWithCommit(leafSrcDir);
+
+    fs.mkdirSync(subSrcDir);
+    initRepoWithCommit(subSrcDir);
+    runGit(subSrcDir, [
+      '-c',
+      'protocol.file.allow=always',
+      'submodule',
+      'add',
+      leafSrcDir,
+      'nested-leaf',
+    ]);
+    runGit(subSrcDir, ['commit', '-m', 'add nested submodule']);
+
+    fs.mkdirSync(parentDir);
+    initRepoWithCommit(parentDir);
+    runGit(parentDir, [
+      '-c',
+      'protocol.file.allow=always',
+      'submodule',
+      'add',
+      subSrcDir,
+      'libs/sub',
+    ]);
+    runGit(parentDir, ['commit', '-m', 'add sub submodule']);
+    runGit(parentDir, [
+      '-c',
+      'protocol.file.allow=always',
+      'submodule',
+      'update',
+      '--init',
+      '--recursive',
+    ]);
+
+    const subDir = path.join(parentDir, 'libs', 'sub');
+    const nestedDir = path.join(subDir, 'nested-leaf');
+    fs.writeFileSync(
+      path.join(subDir, 'src', 'app.ts'),
+      'export const a = 42;\n',
+    );
+
+    const canonicalSub = fs.realpathSync(subDir);
+    const canonicalNested = fs.realpathSync(nestedDir);
+
+    const subResult = await probeGitDirectory(subDir);
+    expect(subResult.kind).toBe('git');
+    expect(subResult.isGitRepo).toBe(true);
+    expect(subResult.isWorktree).toBe(false);
+    expect(subResult.repoRoot).toBe(canonicalSub);
+    expect(subResult.worktreeRoot).toBe(canonicalSub);
+    expect(subResult.repoRoot).not.toContain('.git/modules');
+    expect(subResult.branch).toBe('main');
+    expect(subResult.dirtyFiles).toEqual(['src/app.ts']);
+
+    const subNestedCwdResult = await probeGitDirectory(
+      path.join(subDir, 'src'),
+    );
+    expect(subNestedCwdResult.kind).toBe('git');
+    expect(subNestedCwdResult.isWorktree).toBe(false);
+    expect(subNestedCwdResult.repoRoot).toBe(canonicalSub);
+    expect(subNestedCwdResult.worktreeRoot).toBe(canonicalSub);
+
+    const nestedSubResult = await probeGitDirectory(nestedDir);
+    expect(nestedSubResult.kind).toBe('git');
+    expect(nestedSubResult.isGitRepo).toBe(true);
+    expect(nestedSubResult.isWorktree).toBe(false);
+    expect(nestedSubResult.repoRoot).toBe(canonicalNested);
+    expect(nestedSubResult.worktreeRoot).toBe(canonicalNested);
+    expect(nestedSubResult.repoRoot).not.toContain('.git/modules');
+
+    runGit(subDir, ['worktree', 'add', '-b', 'feat/sub-wt', subWtDir]);
+    const canonicalSubWt = fs.realpathSync(subWtDir);
+    const canonicalSubGitDir = fs.realpathSync(
+      path.join(parentDir, '.git', 'modules', 'libs', 'sub'),
+    );
+
+    const subWithWtResult = await probeGitDirectory(subDir);
+    expect(subWithWtResult.isWorktree).toBe(false);
+    expect(subWithWtResult.repoRoot).toBe(canonicalSub);
+    expect(subWithWtResult.worktreeRoot).toBe(canonicalSub);
+
+    const subWtResult = await probeGitDirectory(subWtDir);
+    expect(subWtResult.kind).toBe('git');
+    expect(subWtResult.isWorktree).toBe(true);
+    expect(subWtResult.repoRoot).toBe(canonicalSubGitDir);
+    expect(subWtResult.worktreeRoot).toBe(canonicalSubWt);
+    expect(subWtResult.branch).toBe('feat/sub-wt');
+  });
+
+  it('classifies a linked worktree of a bare repository with bare repoRoot', async () => {
+    const baseDir = createTempDir('agy-bare-wt-');
+    const srcDir = path.join(baseDir, 'src-repo');
+    const bareDir = path.join(baseDir, 'bare-repo.git');
+    const wtDir = path.join(baseDir, 'bare-wt');
+
+    fs.mkdirSync(srcDir);
+    initRepoWithCommit(srcDir);
+    runGit(baseDir, ['clone', '--bare', srcDir, bareDir]);
+    runGit(bareDir, ['worktree', 'add', '-b', 'feat/bare-wt', wtDir]);
+
+    const canonicalBare = fs.realpathSync(bareDir);
+    const canonicalWt = fs.realpathSync(wtDir);
+
+    const result = await probeGitDirectory(wtDir);
+    expect(result.kind).toBe('git');
+    expect(result.isGitRepo).toBe(true);
+    expect(result.isWorktree).toBe(true);
+    expect(result.repoRoot).toBe(canonicalBare);
+    expect(result.worktreeRoot).toBe(canonicalWt);
+    expect(result.branch).toBe('feat/bare-wt');
+  });
+
+  it('classifies submodule inside a linked worktree of a superproject', async () => {
+    const baseDir = createTempDir('agy-super-wt-sub-');
+    const subSrcDir = path.join(baseDir, 'sub-src');
+    const parentDir = path.join(baseDir, 'parent');
+    const parentWtDir = path.join(baseDir, 'parent-wt');
+
+    fs.mkdirSync(subSrcDir);
+    initRepoWithCommit(subSrcDir);
+
+    fs.mkdirSync(parentDir);
+    initRepoWithCommit(parentDir);
+    runGit(parentDir, [
+      '-c',
+      'protocol.file.allow=always',
+      'submodule',
+      'add',
+      subSrcDir,
+      'libs/sub',
+    ]);
+    runGit(parentDir, ['commit', '-m', 'add submodule']);
+
+    runGit(parentDir, ['worktree', 'add', '-b', 'feat/parent-wt', parentWtDir]);
+    runGit(parentWtDir, [
+      '-c',
+      'protocol.file.allow=always',
+      'submodule',
+      'update',
+      '--init',
+    ]);
+
+    const canonicalParent = fs.realpathSync(parentDir);
+    const canonicalParentWt = fs.realpathSync(parentWtDir);
+    const parentWtSubDir = path.join(parentWtDir, 'libs', 'sub');
+    const canonicalParentWtSub = fs.realpathSync(parentWtSubDir);
+
+    const parentWtResult = await probeGitDirectory(parentWtDir);
+    expect(parentWtResult.kind).toBe('git');
+    expect(parentWtResult.isWorktree).toBe(true);
+    expect(parentWtResult.repoRoot).toBe(canonicalParent);
+    expect(parentWtResult.worktreeRoot).toBe(canonicalParentWt);
+
+    const subInWtResult = await probeGitDirectory(parentWtSubDir);
+    expect(subInWtResult.kind).toBe('git');
+    expect(subInWtResult.isWorktree).toBe(false);
+    expect(subInWtResult.repoRoot).toBe(canonicalParentWtSub);
+    expect(subInWtResult.worktreeRoot).toBe(canonicalParentWtSub);
+    expect(subInWtResult.repoRoot).not.toContain('.git/worktrees');
   });
 });
