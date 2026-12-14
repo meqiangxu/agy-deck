@@ -1,0 +1,566 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
+import {
+  API_ROUTES,
+  type WsEvent,
+  apiErrorResponseSchema,
+  debugMockResponseSchema,
+  getSessionArchivePath,
+  getSessionsResponseSchema,
+  ingestStatusResponseSchema,
+  initStateEventSchema,
+  sessionArchiveResponseSchema,
+  sessionUpsertEventSchema,
+  wsEventSchema,
+} from '@agy-deck/shared';
+import { type DaemonServer, createDaemonServer } from './server.js';
+
+interface TestContext {
+  tempDirs: string[];
+  servers: DaemonServer[];
+  sockets: WebSocket[];
+}
+
+const ctx: TestContext = {
+  tempDirs: [],
+  servers: [],
+  sockets: [],
+};
+
+function createTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-daemon-int-'));
+  ctx.tempDirs.push(dir);
+  return dir;
+}
+
+function connectWs(wsUrl: string): {
+  ws: WebSocket;
+  nextEvent: (predicate?: (event: WsEvent) => boolean) => Promise<WsEvent>;
+} {
+  const queue: WsEvent[] = [];
+  const waiters: Array<{
+    predicate: (event: WsEvent) => boolean;
+    resolve: (event: WsEvent) => void;
+    reject: (error: Error) => void;
+  }> = [];
+
+  const ws = new WebSocket(wsUrl);
+  ctx.sockets.push(ws);
+
+  ws.on('message', (data) => {
+    const rawText = Buffer.isBuffer(data)
+      ? data.toString('utf8')
+      : Array.isArray(data)
+        ? Buffer.concat(data).toString('utf8')
+        : Buffer.from(data).toString('utf8');
+    const parsed = wsEventSchema.parse(JSON.parse(rawText));
+    const waiterIdx = waiters.findIndex((waiter) => waiter.predicate(parsed));
+    if (waiterIdx !== -1) {
+      const [waiter] = waiters.splice(waiterIdx, 1);
+      waiter?.resolve(parsed);
+      return;
+    }
+    queue.push(parsed);
+  });
+
+  ws.on('error', (error) => {
+    for (const waiter of waiters.splice(0)) {
+      waiter.reject(error);
+    }
+  });
+
+  const nextEvent = (
+    predicate: (event: WsEvent) => boolean = () => true,
+  ): Promise<WsEvent> => {
+    const queuedIdx = queue.findIndex(predicate);
+    if (queuedIdx !== -1) {
+      const [event] = queue.splice(queuedIdx, 1);
+      if (event) {
+        return Promise.resolve(event);
+      }
+    }
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error('Timed out waiting for WebSocket event'));
+      }, 5_000);
+      waiters.push({
+        predicate,
+        resolve: (event) => {
+          clearTimeout(timer);
+          resolve(event);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+    });
+  };
+
+  return { ws, nextEvent };
+}
+
+afterEach(async () => {
+  for (const ws of ctx.sockets.splice(0)) {
+    if (
+      ws.readyState === WebSocket.OPEN ||
+      ws.readyState === WebSocket.CONNECTING
+    ) {
+      ws.terminate();
+    }
+  }
+  for (const server of ctx.servers.splice(0)) {
+    await server.stop();
+  }
+  for (const dir of ctx.tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('daemon integration', () => {
+  it('ingests status, persists to SQLite, and broadcasts SESSION_UPSERT', async () => {
+    const dir = createTempDir();
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+    const { nextEvent } = connectWs(info.wsUrl);
+
+    const initEvent = await nextEvent((e) => e.type === 'INIT_STATE');
+    expect(initStateEventSchema.parse(initEvent).payload).toEqual({
+      sessions: [],
+      approvals: [],
+    });
+
+    const ingestRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'session-1',
+        cwd: '/workspace/acme-api',
+        title: 'Acme API',
+        status: 'running',
+        currentAction: 'Running vitest',
+        contextUsagePct: 42,
+        dirtyFiles: ['src/app.ts'],
+      }),
+    });
+
+    expect(ingestRes.status).toBe(200);
+    const ingestBody = ingestStatusResponseSchema.parse(await ingestRes.json());
+    expect(ingestBody.session.id).toBe('session-1');
+
+    const upsertEvent = await nextEvent(
+      (e) => e.type === 'SESSION_UPSERT' && e.payload.id === 'session-1',
+    );
+    expect(sessionUpsertEventSchema.parse(upsertEvent).payload).toEqual(
+      ingestBody.session,
+    );
+
+    const listRes = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`);
+    expect(listRes.status).toBe(200);
+    const listBody = getSessionsResponseSchema.parse(await listRes.json());
+    expect(listBody.sessions).toHaveLength(1);
+    expect(listBody.sessions[0]?.id).toBe('session-1');
+  });
+
+  it('validates HTTP payloads and rejects non-/ws WebSocket upgrades', async () => {
+    const dir = createTempDir();
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+
+    const badJsonRes = await fetch(
+      `${info.baseUrl}${API_ROUTES.ingestStatus}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{invalid',
+      },
+    );
+    expect(badJsonRes.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await badJsonRes.json()).code).toBe(
+      'INVALID_JSON',
+    );
+
+    const invalidPayloadRes = await fetch(
+      `${info.baseUrl}${API_ROUTES.ingestStatus}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: '   ', cwd: '' }),
+      },
+    );
+    expect(invalidPayloadRes.status).toBe(400);
+    expect(
+      apiErrorResponseSchema.parse(await invalidPayloadRes.json()).code,
+    ).toBe('VALIDATION_ERROR');
+
+    const missingArchiveRes = await fetch(
+      `${info.baseUrl}${getSessionArchivePath('does-not-exist')}`,
+      { method: 'POST' },
+    );
+    expect(missingArchiveRes.status).toBe(404);
+    expect(
+      apiErrorResponseSchema.parse(await missingArchiveRes.json()).code,
+    ).toBe('NOT_FOUND');
+
+    const badWsUrl = info.wsUrl.replace(/\/ws$/, '/invalid-ws');
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(badWsUrl);
+        ws.on('open', () => {
+          ws.terminate();
+          reject(new Error('Expected non-/ws upgrade to fail'));
+        });
+        ws.on('unexpected-response', () => {
+          resolve();
+        });
+        ws.on('error', () => {
+          resolve();
+        });
+      }),
+    ).resolves.toBeUndefined();
+  });
+
+  it('archives sessions and clears conflict links on peers', async () => {
+    const dir = createTempDir();
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((e) => e.type === 'INIT_STATE');
+
+    const mockRes = await fetch(`${info.baseUrl}${API_ROUTES.debugMock}`, {
+      method: 'POST',
+    });
+    expect(mockRes.status).toBe(200);
+
+    const archiveRes = await fetch(
+      `${info.baseUrl}${getSessionArchivePath('mock-session-auth')}`,
+      { method: 'POST' },
+    );
+    expect(archiveRes.status).toBe(200);
+    const archived = sessionArchiveResponseSchema.parse(
+      await archiveRes.json(),
+    );
+    expect(archived.session.status).toBe('archived');
+    expect(archived.session.conflictWithSessionIds).toEqual([]);
+
+    const peerUpdate = await nextEvent(
+      (e) =>
+        e.type === 'SESSION_UPSERT' &&
+        e.payload.id === 'mock-session-billing' &&
+        e.payload.conflictWithSessionIds.length === 0,
+    );
+    expect(peerUpdate.type).toBe('SESSION_UPSERT');
+
+    const listRes = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`);
+    const listBody = getSessionsResponseSchema.parse(await listRes.json());
+    const billing = listBody.sessions.find(
+      (s) => s.id === 'mock-session-billing',
+    );
+    expect(billing?.conflictWithSessionIds).toEqual([]);
+  });
+
+  it('downgrades stale running sessions after 15s while keeping blocked', async () => {
+    const dir = createTempDir();
+    let currentTime = 100_000;
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+      heartbeatIdleTimeoutMs: 15_000,
+      watchdogIntervalMs: 50,
+      now: () => currentTime,
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((e) => e.type === 'INIT_STATE');
+
+    await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'runner-1',
+        cwd: '/workspace/runner',
+        status: 'running',
+      }),
+    });
+
+    await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'blocker-1',
+        cwd: '/workspace/blocker',
+        status: 'blocked',
+      }),
+    });
+
+    // Advance 10s and send fresh heartbeat on runner-1 -> should stay running.
+    currentTime += 10_000;
+    await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'runner-1',
+        cwd: '/workspace/runner',
+        currentAction: 'Still working',
+      }),
+    });
+
+    // Fresh heartbeat with omitted status on blocked session stays blocked.
+    await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'blocker-1',
+        cwd: '/workspace/blocker',
+      }),
+    });
+    expect(server.store.getSession('blocker-1')?.status).toBe('blocked');
+
+    // Advance 15s without heartbeat -> runner-1 becomes idle,
+    // blocker-1 stays blocked.
+    currentTime += 15_000;
+
+    const idleEvent = await nextEvent(
+      (e) =>
+        e.type === 'SESSION_UPSERT' &&
+        e.payload.id === 'runner-1' &&
+        e.payload.status === 'idle',
+    );
+    expect(idleEvent.type).toBe('SESSION_UPSERT');
+    expect(server.store.getSession('blocker-1')?.status).toBe('blocked');
+
+    // Fresh heartbeat on idle session restores running.
+    currentTime += 1_000;
+    const resumeRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'runner-1',
+        cwd: '/workspace/runner',
+      }),
+    });
+    const resumed = ingestStatusResponseSchema.parse(await resumeRes.json());
+    expect(resumed.session.status).toBe('running');
+  });
+
+  it('recovers sessions and lineage on restart and enriches from projects.json', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const projectsCachePath = path.join(dir, 'projects.json');
+
+    const server1 = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: path.join(dir, 'missing.json'),
+    });
+    ctx.servers.push(server1);
+    const info1 = await server1.start();
+
+    await fetch(`${info1.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'parent-session',
+        cwd: '/workspace/acme-api',
+        title: '',
+        status: 'running',
+      }),
+    });
+
+    await fetch(`${info1.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'child-session',
+        cwd: '/workspace/acme-api/packages/worker',
+        title: 'Worker Handoff',
+        parentSessionId: 'parent-session',
+        status: 'idle',
+      }),
+    });
+
+    await server1.stop();
+
+    fs.writeFileSync(
+      projectsCachePath,
+      JSON.stringify([
+        {
+          path: '/workspace/acme-api',
+          title: 'Acme Monorepo',
+          repoRoot: '/workspace/acme-api',
+          branch: 'main',
+        },
+      ]),
+      'utf8',
+    );
+
+    const server2 = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath,
+    });
+    ctx.servers.push(server2);
+    const info2 = await server2.start();
+
+    const { nextEvent } = connectWs(info2.wsUrl);
+    const initEvent = initStateEventSchema.parse(
+      await nextEvent((e) => e.type === 'INIT_STATE'),
+    );
+
+    expect(initEvent.payload.sessions).toHaveLength(2);
+    const parent = initEvent.payload.sessions.find(
+      (s) => s.id === 'parent-session',
+    );
+    const child = initEvent.payload.sessions.find(
+      (s) => s.id === 'child-session',
+    );
+    expect(parent?.repoRoot).toBe(path.resolve('/workspace/acme-api'));
+    expect(parent?.branch).toBe('main');
+    expect(child?.parentSessionId).toBe('parent-session');
+    expect(child?.repoRoot).toBe(path.resolve('/workspace/acme-api'));
+  });
+
+  it('seeds deterministic mock data idempotently and broadcasts WS events', async () => {
+    const dir = createTempDir();
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing.json'),
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((e) => e.type === 'INIT_STATE');
+
+    const res1 = await fetch(`${info.baseUrl}${API_ROUTES.debugMock}`, {
+      method: 'POST',
+    });
+    expect(res1.status).toBe(200);
+    const body1 = debugMockResponseSchema.parse(await res1.json());
+    expect(body1.sessions).toHaveLength(3);
+    expect(body1.approvals).toHaveLength(1);
+
+    const approvalEvent = await nextEvent((e) => e.type === 'APPROVAL_CREATED');
+    expect(approvalEvent.type).toBe('APPROVAL_CREATED');
+
+    const res2 = await fetch(`${info.baseUrl}${API_ROUTES.debugMock}`, {
+      method: 'POST',
+    });
+    expect(res2.status).toBe(200);
+    debugMockResponseSchema.parse(await res2.json());
+
+    const snapshotRes = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`);
+    const snapshot = getSessionsResponseSchema.parse(await snapshotRes.json());
+    expect(snapshot.sessions).toHaveLength(3);
+    expect(snapshot.approvals).toHaveLength(1);
+  });
+
+  it('rejects non-loopback Origin headers on HTTP and WS requests', async () => {
+    const dir = createTempDir();
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+
+    const evilPost = await fetch(`${info.baseUrl}${API_ROUTES.debugMock}`, {
+      method: 'POST',
+      headers: { Origin: 'https://evil.com' },
+    });
+    expect(evilPost.status).toBe(403);
+    expect(apiErrorResponseSchema.parse(await evilPost.json()).code).toBe(
+      'FORBIDDEN',
+    );
+    expect(server.store.getSnapshot().sessions).toHaveLength(0);
+
+    const loopbackPost = await fetch(
+      `${info.baseUrl}${API_ROUTES.ingestStatus}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'http://[::1]:5173',
+        },
+        body: JSON.stringify({
+          id: 'loopback-ok',
+          cwd: '/workspace/loopback',
+        }),
+      },
+    );
+    expect(loopbackPost.status).toBe(200);
+
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(info.wsUrl, {
+          headers: { Origin: 'https://evil.com' },
+        });
+        ws.on('open', () => {
+          ws.terminate();
+          reject(new Error('Expected non-loopback WS Origin to fail'));
+        });
+        ws.on('unexpected-response', (_req, res) => {
+          expect(res.statusCode).toBe(403);
+          resolve();
+        });
+        ws.on('error', () => {
+          resolve();
+        });
+      }),
+    ).resolves.toBeUndefined();
+
+    const allowedWs = new WebSocket(info.wsUrl, {
+      headers: { Origin: 'http://localhost:3000' },
+    });
+    ctx.sockets.push(allowedWs);
+    await new Promise<void>((resolve, reject) => {
+      allowedWs.once('message', (data) => {
+        const raw = Buffer.isBuffer(data)
+          ? data.toString('utf8')
+          : Array.isArray(data)
+            ? Buffer.concat(data).toString('utf8')
+            : Buffer.from(data).toString('utf8');
+        const parsed = initStateEventSchema.parse(JSON.parse(raw));
+        expect(parsed.payload.sessions).toHaveLength(1);
+        resolve();
+      });
+      allowedWs.once('error', reject);
+    });
+  });
+});

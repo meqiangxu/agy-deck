@@ -1,0 +1,434 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import {
+  type ApprovalRequest,
+  type SessionState,
+  approvalRequestSchema,
+  sessionStateSchema,
+} from '@agy-deck/shared';
+
+/** Persisted activity audit entry stored in SQLite. */
+export interface ActivityLogEntry {
+  id: number;
+  sessionId: string;
+  eventType: string;
+  payload: Record<string, unknown>;
+  createdAt: number;
+}
+
+interface SessionRow {
+  id: string;
+  title: string;
+  cwd: string;
+  repo_root: string | null;
+  branch: string | null;
+  is_worktree: number;
+  status: string;
+  current_action: string;
+  context_usage_pct: number;
+  token_count: number | null;
+  dirty_files: string;
+  conflict_with_session_ids: string;
+  parent_session_id: string | null;
+  updated_at: number;
+}
+
+interface ApprovalRow {
+  id: string;
+  session_id: string;
+  cwd: string;
+  tool_name: string;
+  tool_input: string;
+  status: string;
+  reason: string | null;
+  created_at: number;
+}
+
+interface ActivityRow {
+  id: number;
+  session_id: string;
+  event_type: string;
+  payload: string;
+  created_at: number;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  repo_root TEXT,
+  branch TEXT,
+  is_worktree INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  current_action TEXT NOT NULL DEFAULT '',
+  context_usage_pct REAL NOT NULL DEFAULT 0,
+  token_count INTEGER,
+  dirty_files TEXT NOT NULL DEFAULT '[]',
+  conflict_with_session_ids TEXT NOT NULL DEFAULT '[]',
+  parent_session_id TEXT,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_updated_at
+  ON sessions (updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  tool_name TEXT NOT NULL,
+  tool_input TEXT NOT NULL,
+  status TEXT NOT NULL,
+  reason TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_session_id
+  ON approvals (session_id);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_status
+  ON approvals (status);
+
+CREATE TABLE IF NOT EXISTS activity_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  event_type TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_log_session_created
+  ON activity_log (session_id, created_at DESC);
+`;
+
+function parseJsonSafe(raw: string, context: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    console.warn(`[daemon] Failed to parse JSON for ${context}:`, error);
+    return undefined;
+  }
+}
+
+function mapSessionRow(row: SessionRow): SessionState | undefined {
+  const dirtyFiles = parseJsonSafe(
+    row.dirty_files,
+    `session "${row.id}" dirty_files`,
+  );
+  const conflictIds = parseJsonSafe(
+    row.conflict_with_session_ids,
+    `session "${row.id}" conflict_with_session_ids`,
+  );
+
+  const candidate: Record<string, unknown> = {
+    id: row.id,
+    title: row.title,
+    cwd: row.cwd,
+    isWorktree: row.is_worktree === 1,
+    status: row.status,
+    currentAction: row.current_action,
+    contextUsagePct: row.context_usage_pct,
+    dirtyFiles,
+    conflictWithSessionIds: conflictIds,
+    updatedAt: row.updated_at,
+  };
+
+  if (row.repo_root !== null) {
+    candidate.repoRoot = row.repo_root;
+  }
+  if (row.branch !== null) {
+    candidate.branch = row.branch;
+  }
+  if (row.token_count !== null) {
+    candidate.tokenCount = row.token_count;
+  }
+  if (row.parent_session_id !== null) {
+    candidate.parentSessionId = row.parent_session_id;
+  }
+
+  const parsed = sessionStateSchema.safeParse(candidate);
+  if (!parsed.success) {
+    console.warn(
+      `[daemon] Skipping malformed session row "${row.id}":`,
+      parsed.error.flatten(),
+    );
+    return undefined;
+  }
+  return parsed.data;
+}
+
+function mapApprovalRow(row: ApprovalRow): ApprovalRequest | undefined {
+  const toolInput = parseJsonSafe(
+    row.tool_input,
+    `approval "${row.id}" tool_input`,
+  );
+
+  const candidate: Record<string, unknown> = {
+    id: row.id,
+    sessionId: row.session_id,
+    cwd: row.cwd,
+    toolName: row.tool_name,
+    toolInput,
+    status: row.status,
+    createdAt: row.created_at,
+  };
+
+  if (row.reason !== null) {
+    candidate.reason = row.reason;
+  }
+
+  const parsed = approvalRequestSchema.safeParse(candidate);
+  if (!parsed.success) {
+    console.warn(
+      `[daemon] Skipping malformed approval row "${row.id}":`,
+      parsed.error.flatten(),
+    );
+    return undefined;
+  }
+  return parsed.data;
+}
+
+/** SQLite persistence layer for sessions, approvals, and activity logs. */
+export class DaemonDatabase {
+  private readonly db: Database.Database;
+  private readonly upsertSessionStmt: Database.Statement;
+  private readonly getSessionStmt: Database.Statement;
+  private readonly listSessionsStmt: Database.Statement;
+  private readonly upsertApprovalStmt: Database.Statement;
+  private readonly listApprovalsStmt: Database.Statement;
+  private readonly insertActivityStmt: Database.Statement;
+  private readonly listActivityStmt: Database.Statement;
+
+  constructor(dbPath: string) {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+
+    this.db = new Database(dbPath);
+    if (dbPath !== ':memory:') {
+      this.db.pragma('journal_mode = WAL');
+    }
+    this.db.pragma('foreign_keys = ON');
+    this.db.exec(SCHEMA_SQL);
+
+    this.upsertSessionStmt = this.db.prepare(`
+      INSERT INTO sessions (
+        id,
+        title,
+        cwd,
+        repo_root,
+        branch,
+        is_worktree,
+        status,
+        current_action,
+        context_usage_pct,
+        token_count,
+        dirty_files,
+        conflict_with_session_ids,
+        parent_session_id,
+        updated_at
+      ) VALUES (
+        @id,
+        @title,
+        @cwd,
+        @repo_root,
+        @branch,
+        @is_worktree,
+        @status,
+        @current_action,
+        @context_usage_pct,
+        @token_count,
+        @dirty_files,
+        @conflict_with_session_ids,
+        @parent_session_id,
+        @updated_at
+      )
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        cwd = excluded.cwd,
+        repo_root = excluded.repo_root,
+        branch = excluded.branch,
+        is_worktree = excluded.is_worktree,
+        status = excluded.status,
+        current_action = excluded.current_action,
+        context_usage_pct = excluded.context_usage_pct,
+        token_count = excluded.token_count,
+        dirty_files = excluded.dirty_files,
+        conflict_with_session_ids = excluded.conflict_with_session_ids,
+        parent_session_id = excluded.parent_session_id,
+        updated_at = excluded.updated_at
+    `);
+
+    this.getSessionStmt = this.db.prepare(
+      'SELECT * FROM sessions WHERE id = ?',
+    );
+    this.listSessionsStmt = this.db.prepare(
+      'SELECT * FROM sessions ORDER BY updated_at DESC, id ASC',
+    );
+
+    this.upsertApprovalStmt = this.db.prepare(`
+      INSERT INTO approvals (
+        id,
+        session_id,
+        cwd,
+        tool_name,
+        tool_input,
+        status,
+        reason,
+        created_at
+      ) VALUES (
+        @id,
+        @session_id,
+        @cwd,
+        @tool_name,
+        @tool_input,
+        @status,
+        @reason,
+        @created_at
+      )
+      ON CONFLICT(id) DO UPDATE SET
+        session_id = excluded.session_id,
+        cwd = excluded.cwd,
+        tool_name = excluded.tool_name,
+        tool_input = excluded.tool_input,
+        status = excluded.status,
+        reason = excluded.reason,
+        created_at = excluded.created_at
+    `);
+
+    this.listApprovalsStmt = this.db.prepare(
+      'SELECT * FROM approvals ORDER BY created_at DESC, id ASC',
+    );
+
+    this.insertActivityStmt = this.db.prepare(`
+      INSERT INTO activity_log (session_id, event_type, payload, created_at)
+      VALUES (@session_id, @event_type, @payload, @created_at)
+    `);
+
+    this.listActivityStmt = this.db.prepare(`
+      SELECT id, session_id, event_type, payload, created_at
+      FROM activity_log
+      WHERE session_id = ?
+      ORDER BY created_at DESC, id DESC
+      LIMIT ?
+    `);
+  }
+
+  /** Inserts or updates a session record in SQLite. */
+  upsertSession(session: SessionState): void {
+    this.upsertSessionStmt.run({
+      id: session.id,
+      title: session.title,
+      cwd: session.cwd,
+      repo_root: session.repoRoot ?? null,
+      branch: session.branch ?? null,
+      is_worktree: session.isWorktree ? 1 : 0,
+      status: session.status,
+      current_action: session.currentAction,
+      context_usage_pct: session.contextUsagePct,
+      token_count: session.tokenCount ?? null,
+      dirty_files: JSON.stringify(session.dirtyFiles),
+      conflict_with_session_ids: JSON.stringify(session.conflictWithSessionIds),
+      parent_session_id: session.parentSessionId ?? null,
+      updated_at: session.updatedAt,
+    });
+  }
+
+  /** Retrieves a single validated session by ID, if present and valid. */
+  getSession(id: string): SessionState | undefined {
+    const row = this.getSessionStmt.get(id) as SessionRow | undefined;
+    return row ? mapSessionRow(row) : undefined;
+  }
+
+  /** Lists all valid persisted sessions sorted by most recent update. */
+  listSessions(): SessionState[] {
+    const rows = this.listSessionsStmt.all() as SessionRow[];
+    const sessions: SessionState[] = [];
+    for (const row of rows) {
+      const session = mapSessionRow(row);
+      if (session) {
+        sessions.push(session);
+      }
+    }
+    return sessions;
+  }
+
+  /** Inserts or updates an approval record in SQLite. */
+  upsertApproval(approval: ApprovalRequest): void {
+    this.upsertApprovalStmt.run({
+      id: approval.id,
+      session_id: approval.sessionId,
+      cwd: approval.cwd,
+      tool_name: approval.toolName,
+      tool_input: JSON.stringify(approval.toolInput),
+      status: approval.status,
+      reason: approval.reason ?? null,
+      created_at: approval.createdAt,
+    });
+  }
+
+  /** Lists all valid persisted approval requests sorted newest first. */
+  listApprovals(): ApprovalRequest[] {
+    const rows = this.listApprovalsStmt.all() as ApprovalRow[];
+    const approvals: ApprovalRequest[] = [];
+    for (const row of rows) {
+      const approval = mapApprovalRow(row);
+      if (approval) {
+        approvals.push(approval);
+      }
+    }
+    return approvals;
+  }
+
+  /** Appends an audit entry to the activity_log table. */
+  appendActivity(
+    sessionId: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+    createdAt: number,
+  ): void {
+    this.insertActivityStmt.run({
+      session_id: sessionId,
+      event_type: eventType,
+      payload: JSON.stringify(payload),
+      created_at: createdAt,
+    });
+  }
+
+  /** Lists recent activity log entries for a session. */
+  listActivity(sessionId: string, limit = 50): ActivityLogEntry[] {
+    const rows = this.listActivityStmt.all(sessionId, limit) as ActivityRow[];
+    const entries: ActivityLogEntry[] = [];
+    for (const row of rows) {
+      const parsed = parseJsonSafe(
+        row.payload,
+        `activity "${String(row.id)}" payload`,
+      );
+      const payload =
+        typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {};
+      entries.push({
+        id: row.id,
+        sessionId: row.session_id,
+        eventType: row.event_type,
+        payload,
+        createdAt: row.created_at,
+      });
+    }
+    return entries;
+  }
+
+  /** Executes a synchronous unit of work inside a SQLite transaction. */
+  runInTransaction<T>(fn: () => T): T {
+    const transaction = this.db.transaction(fn);
+    return transaction();
+  }
+
+  /** Closes the underlying SQLite database connection. */
+  close(): void {
+    this.db.close();
+  }
+}

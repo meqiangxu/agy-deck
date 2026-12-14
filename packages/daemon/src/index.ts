@@ -1,20 +1,24 @@
-import {
-  DEFAULT_DAEMON_HOST,
-  DEFAULT_DAEMON_PORT,
-  type DaemonEndpointConfig,
-  getDaemonBaseUrl,
-} from '@agy-deck/shared';
-
-/** Runtime network configuration for the local agy-deck daemon. */
-export interface DaemonRuntimeConfig extends DaemonEndpointConfig {
-  baseUrl: string;
-}
-
-/** Returns the default runtime host, port, and base URL for the daemon. */
-export function getDefaultDaemonConfig(): DaemonRuntimeConfig {
-  return {
-    host: DEFAULT_DAEMON_HOST,
-    port: DEFAULT_DAEMON_PORT,
-    baseUrl: getDaemonBaseUrl(),
-  };
-}
+export { createApp } from './app.js';
+export {
+  DEFAULT_WATCHDOG_INTERVAL_MS,
+  type DaemonConfig,
+  type DaemonRuntimeConfig,
+  type DaemonRuntimeInfo,
+  type DaemonServerOptions,
+  getDefaultDaemonConfig,
+  isLoopbackOrigin,
+  resolveDaemonConfig,
+} from './config.js';
+export { type ActivityLogEntry, DaemonDatabase } from './db.js';
+export {
+  type CachedProjectInfo,
+  findMatchingProject,
+  loadProjectsCache,
+} from './projects-cache.js';
+export { type DaemonServer, createDaemonServer } from './server.js';
+export { type DaemonStoreOptions, DaemonStore } from './store.js';
+export {
+  type HeartbeatWatchdogOptions,
+  HeartbeatWatchdog,
+} from './watchdog.js';
+export { WsHub } from './ws-hub.js';
