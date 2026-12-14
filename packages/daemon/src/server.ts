@@ -21,6 +21,23 @@ export interface DaemonServer {
   stop(): Promise<void>;
 }
 
+function closeHttpServer(httpServer: HttpServer): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    httpServer.close((error) => {
+      if (error) {
+        reject(error);
+        return;
+      }
+      resolve();
+    });
+    httpServer.closeIdleConnections();
+  });
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
 /**
  * Creates a local agy-deck daemon server backed by SQLite, Hono HTTP routes,
  * a WebSocket hub on /ws, and the 15s idle heartbeat watchdog.
@@ -30,93 +47,177 @@ export function createDaemonServer(
 ): DaemonServer {
   const config = resolveDaemonConfig(options);
   const db = new DaemonDatabase(config.dbPath);
-  const wsHub = new WsHub();
-  const store = new DaemonStore({
-    db,
-    now: options.now,
-    onEvent: (event) => {
-      wsHub.broadcast(event);
-    },
-  });
+  let wsHub: WsHub | undefined;
 
-  store.hydrate(config.projectsCachePath);
+  try {
+    wsHub = new WsHub();
+    const activeWsHub = wsHub;
+    const store = new DaemonStore({
+      db,
+      now: options.now,
+      onEvent: (event) => {
+        activeWsHub.broadcast(event);
+      },
+    });
 
-  const watchdog = new HeartbeatWatchdog({
-    store,
-    idleTimeoutMs: config.heartbeatIdleTimeoutMs,
-    intervalMs: config.watchdogIntervalMs,
-  });
+    store.hydrate(config.projectsCachePath);
 
-  const app = createApp(store);
-  const httpServer = createAdaptorServer({
-    fetch: app.fetch,
-  }) as HttpServer;
+    const watchdog = new HeartbeatWatchdog({
+      store,
+      idleTimeoutMs: config.heartbeatIdleTimeoutMs,
+      intervalMs: config.watchdogIntervalMs,
+    });
 
-  wsHub.attach(httpServer, API_ROUTES.ws, () => store.getSnapshot());
+    const app = createApp(store);
+    const httpServer = createAdaptorServer({
+      fetch: app.fetch,
+    }) as HttpServer;
 
-  let started = false;
-  let stopped = false;
+    activeWsHub.attach(httpServer, API_ROUTES.ws, () => store.getSnapshot());
 
-  return {
-    config,
-    store,
-    async start(): Promise<DaemonRuntimeInfo> {
+    let runtimeInfo: DaemonRuntimeInfo | undefined;
+    let listenPromise: Promise<void> | undefined;
+    let startPromise: Promise<DaemonRuntimeInfo> | undefined;
+    let stopped = false;
+    let stopPromise: Promise<void> | undefined;
+    const isStopped = (): boolean => stopped;
+
+    const stop = (): Promise<void> => {
+      if (stopPromise) {
+        return stopPromise;
+      }
+      stopped = true;
+      stopPromise = (async () => {
+        if (listenPromise) {
+          await listenPromise.catch(() => undefined);
+        }
+
+        let firstError: unknown;
+        try {
+          watchdog.stop();
+          try {
+            await activeWsHub.close();
+          } catch (error) {
+            firstError ??= error;
+          }
+
+          if (httpServer.listening) {
+            try {
+              await closeHttpServer(httpServer);
+            } catch (error) {
+              firstError ??= error;
+            }
+          }
+        } finally {
+          try {
+            db.close();
+          } catch (error) {
+            firstError ??= error;
+          }
+        }
+
+        if (firstError !== undefined) {
+          throw toError(firstError);
+        }
+      })();
+
+      return stopPromise;
+    };
+
+    const start = async (): Promise<DaemonRuntimeInfo> => {
       if (stopped) {
         throw new Error('Cannot start a daemon server that has been stopped');
       }
-      if (!started) {
-        await new Promise<void>((resolve, reject) => {
-          const onError = (error: Error): void => {
-            httpServer.off('listening', onListening);
-            reject(error);
-          };
-          const onListening = (): void => {
-            httpServer.off('error', onError);
-            resolve();
-          };
-          httpServer.once('error', onError);
-          httpServer.once('listening', onListening);
-          httpServer.listen(config.port, config.host);
-        });
-        started = true;
-        watchdog.start();
+      if (runtimeInfo) {
+        return runtimeInfo;
+      }
+      if (startPromise) {
+        return await startPromise;
       }
 
-      const address = httpServer.address();
-      if (!address || typeof address === 'string') {
-        throw new Error('Daemon server did not bind to an IP/port');
-      }
-
-      const boundPort = address.port;
-      return {
-        host: config.host,
-        port: boundPort,
-        baseUrl: getDaemonBaseUrl(config.host, boundPort),
-        wsUrl: getDaemonWsUrl(config.host, boundPort, API_ROUTES.ws),
-      };
-    },
-    async stop(): Promise<void> {
-      if (stopped) {
-        return;
-      }
-      stopped = true;
-
-      watchdog.stop();
-      await wsHub.close();
-
-      if (httpServer.listening) {
-        await new Promise<void>((resolve, reject) => {
-          httpServer.close((error) => {
-            if (error) {
+      const currentStart = (async (): Promise<DaemonRuntimeInfo> => {
+        try {
+          listenPromise = new Promise<void>((resolve, reject) => {
+            const cleanup = (): void => {
+              httpServer.off('error', onError);
+              httpServer.off('listening', onListening);
+            };
+            const onError = (error: Error): void => {
+              cleanup();
               reject(error);
-              return;
-            }
-            resolve();
-          });
-        });
-      }
+            };
+            const onListening = (): void => {
+              cleanup();
+              resolve();
+            };
 
-      db.close();
-    },
-  };
+            httpServer.once('error', onError);
+            httpServer.once('listening', onListening);
+            try {
+              httpServer.listen(config.port, config.host);
+            } catch (error) {
+              cleanup();
+              reject(toError(error));
+            }
+          });
+
+          try {
+            await listenPromise;
+          } finally {
+            listenPromise = undefined;
+          }
+
+          if (isStopped()) {
+            throw new Error(
+              'Cannot start a daemon server that has been stopped',
+            );
+          }
+
+          const address = httpServer.address();
+          if (!address || typeof address === 'string') {
+            throw new Error('Daemon server did not bind to an IP/port');
+          }
+
+          const boundPort = address.port;
+          const info: DaemonRuntimeInfo = {
+            host: config.host,
+            port: boundPort,
+            baseUrl: getDaemonBaseUrl(config.host, boundPort),
+            wsUrl: getDaemonWsUrl(config.host, boundPort, API_ROUTES.ws),
+          };
+          watchdog.start();
+          runtimeInfo = info;
+          return info;
+        } catch (error) {
+          if (!isStopped()) {
+            try {
+              await stop();
+            } catch (stopError) {
+              console.warn(
+                '[daemon] Error during failed start cleanup:',
+                stopError,
+              );
+            }
+          }
+          throw error;
+        } finally {
+          startPromise = undefined;
+        }
+      })();
+
+      startPromise = currentStart;
+      return await currentStart;
+    };
+
+    return {
+      config,
+      store,
+      start,
+      stop,
+    };
+  } catch (error) {
+    db.close();
+    void wsHub?.close().catch(() => undefined);
+    throw error;
+  }
 }
