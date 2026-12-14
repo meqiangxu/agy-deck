@@ -1,4 +1,30 @@
-export { resolveDaemonEndpoint } from './endpoint.js';
+export {
+  resolveDaemonEndpoint,
+  resolveDaemonRouteEndpoint,
+} from './endpoint.js';
+export {
+  APPROVAL_FALLBACK_MODES,
+  type ApprovalFallbackMode,
+  type ApprovalGateOptions,
+  type ApprovalGateOutcome,
+  type ApprovalGateResult,
+  type ApprovalTransport,
+  type ApprovalTransportErrorCode,
+  type ApprovalTransportResult,
+  DEFAULT_APPROVAL_TRANSPORT_GRACE_MS,
+  DEFAULT_MAX_APPROVAL_RESPONSE_BYTES,
+  buildFallbackDecision,
+  computeTransportTimeoutMs,
+  parseApprovalInput,
+  parseApprovalWaitResponse,
+  requestApprovalFromDaemon,
+  resolveApprovalEndpoint,
+  resolveApprovalFallbackMode,
+  resolveApprovalTimeoutMs,
+  runApprovalGate,
+  serializeHookDecisionOutput,
+  toHookDecisionOutput,
+} from './approval-gate.js';
 export {
   DEFAULT_MAX_STDIN_BYTES,
   type ParsedStatusInput,
