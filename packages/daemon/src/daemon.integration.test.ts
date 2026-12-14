@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import {
   API_ROUTES,
@@ -1801,5 +1801,48 @@ describe('daemon integration', () => {
       },
     );
     await wait2;
+  });
+
+  it('configures ApprovalQueue timeout from AGY_DECK_APPROVAL_TIMEOUT_MS', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const missingCache = path.join(dir, 'missing.json');
+
+    vi.stubEnv('AGY_DECK_APPROVAL_TIMEOUT_MS', '60');
+    try {
+      const server = createDaemonServer({
+        host: '127.0.0.1',
+        port: 0,
+        dbPath,
+        projectsCachePath: missingCache,
+      });
+      ctx.servers.push(server);
+      expect(server.config.approvalTimeoutMs).toBe(60);
+
+      const info = await server.start();
+      const waitRes = await fetch(
+        `${info.baseUrl}${API_ROUTES.approvalsWait}`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessionId: 'sess-env-timeout',
+            cwd: '/workspace/app',
+            toolName: 'run_command',
+            toolInput: { command: 'ls' },
+          }),
+        },
+      );
+
+      expect(waitRes.status).toBe(200);
+      const parsed = approvalWaitResponseSchema.parse(await waitRes.json());
+      expect(parsed).toMatchObject({
+        status: 'timeout',
+        decision: 'deny',
+        reason: 'Approval timed out',
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
