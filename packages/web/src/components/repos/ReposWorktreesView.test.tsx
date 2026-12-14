@@ -166,4 +166,49 @@ describe('ReposWorktreesView', () => {
     expect(dashboardStore.getState().selectedSessionId).toBe('b-dirty');
     expect(dashboardStore.getState().inspectorTab).toBe('diff');
   });
+
+  it('persists showArchivedSessions across view switches and stays synced', async () => {
+    const user = userEvent.setup();
+    const active = makeSession({
+      id: 'active-1',
+      title: 'Active Session',
+      cwd: '/repos/app',
+      repoRoot: '/repos/app',
+      status: 'running',
+    });
+    const archived = makeSession({
+      id: 'arch-1',
+      title: 'Archived Session',
+      cwd: '/repos/app',
+      repoRoot: '/repos/app',
+      status: 'archived',
+    });
+
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [active, archived], approvals: [] },
+    });
+
+    render(<App connectWs={false} showDevTools={false} />);
+
+    await user.click(screen.getByRole('button', { name: 'Repos & Worktrees' }));
+    const checkbox = screen.getByLabelText(/Show archived \(1\)/i);
+    expect(checkbox).not.toBeChecked();
+
+    await user.click(checkbox);
+    expect(dashboardStore.getState().showArchivedSessions).toBe(true);
+    expect(screen.getByText('Archived Session')).toBeInTheDocument();
+
+    // Switch to Mission Control: toggle stays enabled and shows Archived lane.
+    await user.click(screen.getByRole('button', { name: 'Mission Control' }));
+    expect(
+      screen.getByRole('button', { name: /Show Archived/i }),
+    ).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('Archived Session')).toBeInTheDocument();
+
+    // Switch back to Repos & Worktrees: toggle and archived session persist.
+    await user.click(screen.getByRole('button', { name: 'Repos & Worktrees' }));
+    expect(screen.getByLabelText(/Show archived \(1\)/i)).toBeChecked();
+    expect(screen.getByText('Archived Session')).toBeInTheDocument();
+  });
 });

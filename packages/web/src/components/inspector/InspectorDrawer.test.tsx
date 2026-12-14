@@ -62,7 +62,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [parent, child, orphan], approvals: [] },
     });
-    dashboardStore.getState().openInspector('child-1');
+    dashboardStore.getState().selectSession('child-1', 'diff');
 
     render(<InspectorDrawer />);
 
@@ -77,15 +77,16 @@ describe('InspectorDrawer', () => {
       '1 conflict',
     );
 
-    // Clicking parent lineage switches to parent session.
+    // Clicking parent lineage switches to parent session while preserving tab.
     await user.click(
       screen.getByRole('button', { name: /Parent: Parent Session/i }),
     );
     expect(dashboardStore.getState().selectedSessionId).toBe('parent-1');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
 
     // Missing parent renders non-interactive badge.
     act(() => {
-      dashboardStore.getState().openInspector('orphan-1');
+      dashboardStore.getState().selectSession('orphan-1');
     });
     expect(
       screen.queryByRole('button', { name: /missing-parent/i }),
@@ -98,7 +99,7 @@ describe('InspectorDrawer', () => {
 
     // Re-open and close via button.
     act(() => {
-      dashboardStore.getState().openInspector('child-1');
+      dashboardStore.getState().selectSession('child-1');
     });
     await user.click(screen.getByRole('button', { name: 'Close inspector' }));
     expect(dashboardStore.getState().selectedSessionId).toBeNull();
@@ -111,7 +112,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [session], approvals: [] },
     });
-    dashboardStore.getState().openInspector('s-1');
+    dashboardStore.getState().selectSession('s-1');
 
     render(<InspectorDrawer />);
 
@@ -168,7 +169,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [session], approvals },
     });
-    dashboardStore.getState().openInspector('s-1', 'activity');
+    dashboardStore.getState().selectSession('s-1', 'activity');
 
     render(<InspectorDrawer />);
 
@@ -206,7 +207,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [clean, dirty, peer], approvals: [] },
     });
-    dashboardStore.getState().openInspector('clean-1', 'diff');
+    dashboardStore.getState().selectSession('clean-1', 'diff');
 
     const diffFetcher = vi
       .fn()
@@ -225,7 +226,7 @@ describe('InspectorDrawer', () => {
 
     // Switch to dirty session -> hits 404 fallback while keeping dirtyFiles.
     act(() => {
-      dashboardStore.getState().openInspector('dirty-1', 'diff');
+      dashboardStore.getState().selectSession('dirty-1', 'diff');
     });
     await waitFor(() => {
       expect(screen.getByText('Diff preview unavailable')).toBeInTheDocument();
@@ -250,7 +251,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [active, archived], approvals: [] },
     });
-    dashboardStore.getState().openInspector('s-1', 'reply');
+    dashboardStore.getState().selectSession('s-1', 'reply');
 
     const onSendReply = vi
       .fn()
@@ -293,7 +294,7 @@ describe('InspectorDrawer', () => {
 
     // Archived session disables input and submit.
     act(() => {
-      dashboardStore.getState().openInspector('s-arch', 'reply');
+      dashboardStore.getState().selectSession('s-arch', 'reply');
     });
     expect(
       screen.getByText(/archived and cannot receive new replies/i),
@@ -335,7 +336,7 @@ describe('InspectorDrawer', () => {
   });
 
   it('renders missing-session fallback when selectedSessionId is absent', () => {
-    dashboardStore.getState().openInspector('nonexistent-id');
+    dashboardStore.getState().selectSession('nonexistent-id');
     render(<InspectorDrawer />);
 
     expect(
@@ -349,7 +350,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [s1], approvals: [] },
     });
-    dashboardStore.getState().openInspector('diff-1', 'diff');
+    dashboardStore.getState().selectSession('diff-1', 'diff');
 
     const diffFetcher = vi
       .fn()
@@ -394,7 +395,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [s1, s2], approvals: [] },
     });
-    dashboardStore.getState().openInspector('s-1', 'reply');
+    dashboardStore.getState().selectSession('s-1', 'reply');
 
     let resolveReply!: (value: {
       ok: true;
@@ -418,7 +419,7 @@ describe('InspectorDrawer', () => {
 
     // Switch to Session B while Session A's reply is still in-flight.
     act(() => {
-      dashboardStore.getState().openInspector('s-2', 'reply');
+      dashboardStore.getState().selectSession('s-2', 'reply');
     });
     expect(screen.getByLabelText('Send Instruction to Session')).toBeEnabled();
 
@@ -432,7 +433,7 @@ describe('InspectorDrawer', () => {
 
     // Switch back to Session A and verify its success state and cleared draft.
     act(() => {
-      dashboardStore.getState().openInspector('s-1', 'reply');
+      dashboardStore.getState().selectSession('s-1', 'reply');
     });
     expect(screen.getByRole('status')).toHaveTextContent(
       'Reply dispatched to session.',

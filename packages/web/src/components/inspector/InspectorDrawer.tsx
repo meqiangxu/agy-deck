@@ -40,7 +40,7 @@ export function InspectorDrawer({
   const isNewSessionModalOpen = useDashboardStore(
     (s) => s.isNewSessionModalOpen,
   );
-  const openInspector = useDashboardStore((s) => s.openInspector);
+  const selectSession = useDashboardStore((s) => s.selectSession);
   const setInspectorTab = useDashboardStore((s) => s.setInspectorTab);
   const closeInspector = useDashboardStore((s) => s.closeInspector);
   const recordQuickReply = useDashboardStore((s) => s.recordQuickReply);
@@ -147,7 +147,7 @@ export function InspectorDrawer({
                 : undefined
             }
             onSelectSession={(parentId) => {
-              openInspector(parentId, inspectorTab);
+              selectSession(parentId);
             }}
             onClose={closeInspector}
           />

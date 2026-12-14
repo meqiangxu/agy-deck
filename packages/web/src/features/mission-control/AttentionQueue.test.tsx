@@ -306,6 +306,10 @@ describe('AttentionQueue', () => {
       />,
     );
 
+    const errorBadge = screen.getByText('Error');
+    expect(errorBadge.className).toContain('text-rose-300');
+    expect(errorBadge.className).toContain('rounded-full');
+
     await user.click(screen.getByRole('button', { name: 'Inspect' }));
     expect(onSelectSession).toHaveBeenCalledWith('err-2');
 

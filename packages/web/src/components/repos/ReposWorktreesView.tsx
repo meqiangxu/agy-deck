@@ -1,6 +1,6 @@
 import { type SessionState } from '@agy-deck/shared';
 import { AlertTriangle, Folder, FolderGit2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import {
   type NonGitDirectoryGroup,
   buildRepoWorktreeModel,
@@ -168,8 +168,11 @@ function NonGitSection({
  */
 export function ReposWorktreesView() {
   const sessionsById = useDashboardStore((s) => s.sessions);
-  const openInspector = useDashboardStore((s) => s.openInspector);
-  const [includeArchived, setIncludeArchived] = useState(false);
+  const selectSession = useDashboardStore((s) => s.selectSession);
+  const showArchivedSessions = useDashboardStore((s) => s.showArchivedSessions);
+  const setShowArchivedSessions = useDashboardStore(
+    (s) => s.setShowArchivedSessions,
+  );
 
   const allSessions = useMemo(
     () => Object.values(sessionsById),
@@ -177,8 +180,11 @@ export function ReposWorktreesView() {
   );
 
   const model = useMemo(
-    () => buildRepoWorktreeModel(allSessions, { includeArchived }),
-    [allSessions, includeArchived],
+    () =>
+      buildRepoWorktreeModel(allSessions, {
+        includeArchived: showArchivedSessions,
+      }),
+    [allSessions, showArchivedSessions],
   );
 
   const hasVisibleGroups =
@@ -206,9 +212,9 @@ export function ReposWorktreesView() {
           <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300">
             <input
               type="checkbox"
-              checked={includeArchived}
+              checked={showArchivedSessions}
               onChange={(event) => {
-                setIncludeArchived(event.target.checked);
+                setShowArchivedSessions(event.target.checked);
               }}
               className="rounded border-slate-700 bg-slate-900 text-sky-500"
             />
@@ -237,7 +243,7 @@ export function ReposWorktreesView() {
                   key={repo.repoRoot}
                   repo={repo}
                   sessionsById={sessionsById}
-                  onOpenSession={openInspector}
+                  onOpenSession={selectSession}
                 />
               ))}
             </div>
@@ -246,7 +252,7 @@ export function ReposWorktreesView() {
           <NonGitSection
             groups={model.nonGitGroups}
             sessionsById={sessionsById}
-            onOpenSession={openInspector}
+            onOpenSession={selectSession}
           />
         </div>
       )}

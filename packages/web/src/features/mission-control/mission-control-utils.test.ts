@@ -213,6 +213,30 @@ describe('groupSessionsByRepo', () => {
     expect(groups[0]?.label).toBe('alpha');
     expect(groups[0]?.sessions.map((s) => s.id)).toEqual(['s2', 's1']);
   });
+
+  it('normalizes Windows separators, duplicate slashes, and dot segments', () => {
+    const winSessions = [
+      makeSession({ id: 'w1', repoRoot: 'C:\\repo\\app', updatedAt: 100 }),
+      makeSession({ id: 'w2', repoRoot: 'C:/repo/app/', updatedAt: 200 }),
+    ];
+    const winGroups = groupSessionsByRepo(winSessions, false);
+    expect(winGroups).toHaveLength(1);
+    expect(winGroups[0]?.id).toBe('C:/repo/app');
+    expect(winGroups[0]?.label).toBe('app');
+
+    const posixSessions = [
+      makeSession({ id: 'p1', repoRoot: '/workspace//app', updatedAt: 100 }),
+      makeSession({
+        id: 'p2',
+        repoRoot: '/workspace/tmp/../app/',
+        updatedAt: 200,
+      }),
+    ];
+    const posixGroups = groupSessionsByRepo(posixSessions, false);
+    expect(posixGroups).toHaveLength(1);
+    expect(posixGroups[0]?.id).toBe('/workspace/app');
+    expect(posixGroups[0]?.label).toBe('app');
+  });
 });
 
 describe('resolveConflictPeerTitles', () => {
