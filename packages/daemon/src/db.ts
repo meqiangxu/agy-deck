@@ -8,6 +8,18 @@ import {
   sessionStateSchema,
 } from '@agy-deck/shared';
 
+/** Default maximum activity_log rows retained per session. */
+export const DEFAULT_MAX_ACTIVITY_PER_SESSION = 200;
+
+/** Default maximum activity_log rows retained globally across all sessions. */
+export const DEFAULT_MAX_ACTIVITY_TOTAL = 5_000;
+
+/** Options for configuring DaemonDatabase retention limits. */
+export interface DaemonDatabaseOptions {
+  maxActivityPerSession?: number;
+  maxActivityTotal?: number;
+}
+
 /** Persisted activity audit entry stored in SQLite. */
 export interface ActivityLogEntry {
   id: number;
@@ -100,8 +112,20 @@ CREATE TABLE IF NOT EXISTS activity_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_activity_log_session_created
-  ON activity_log (session_id, created_at DESC);
+  ON activity_log (session_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_activity_log_created_id
+  ON activity_log (created_at DESC, id DESC);
 `;
+
+function validatePositiveInt(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new RangeError(
+      `${name} must be a positive integer, got ${String(value)}`,
+    );
+  }
+  return value;
+}
 
 function parseJsonSafe(raw: string, context: string): unknown {
   try {
@@ -193,15 +217,28 @@ function mapApprovalRow(row: ApprovalRow): ApprovalRequest | undefined {
 /** SQLite persistence layer for sessions, approvals, and activity logs. */
 export class DaemonDatabase {
   private readonly db: Database.Database;
+  private readonly maxActivityPerSession: number;
+  private readonly maxActivityTotal: number;
   private readonly upsertSessionStmt: Database.Statement;
   private readonly getSessionStmt: Database.Statement;
   private readonly listSessionsStmt: Database.Statement;
   private readonly upsertApprovalStmt: Database.Statement;
   private readonly listApprovalsStmt: Database.Statement;
   private readonly insertActivityStmt: Database.Statement;
+  private readonly pruneSessionActivityStmt: Database.Statement;
+  private readonly pruneGlobalActivityStmt: Database.Statement;
   private readonly listActivityStmt: Database.Statement;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: DaemonDatabaseOptions = {}) {
+    this.maxActivityPerSession = validatePositiveInt(
+      options.maxActivityPerSession ?? DEFAULT_MAX_ACTIVITY_PER_SESSION,
+      'maxActivityPerSession',
+    );
+    this.maxActivityTotal = validatePositiveInt(
+      options.maxActivityTotal ?? DEFAULT_MAX_ACTIVITY_TOTAL,
+      'maxActivityTotal',
+    );
+
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
@@ -307,6 +344,27 @@ export class DaemonDatabase {
       VALUES (@session_id, @event_type, @payload, @created_at)
     `);
 
+    this.pruneSessionActivityStmt = this.db.prepare(`
+      DELETE FROM activity_log
+      WHERE id IN (
+        SELECT id
+        FROM activity_log
+        WHERE session_id = @session_id
+        ORDER BY created_at DESC, id DESC
+        LIMIT -1 OFFSET @limit
+      )
+    `);
+
+    this.pruneGlobalActivityStmt = this.db.prepare(`
+      DELETE FROM activity_log
+      WHERE id IN (
+        SELECT id
+        FROM activity_log
+        ORDER BY created_at DESC, id DESC
+        LIMIT -1 OFFSET @limit
+      )
+    `);
+
     this.listActivityStmt = this.db.prepare(`
       SELECT id, session_id, event_type, payload, created_at
       FROM activity_log
@@ -394,6 +452,13 @@ export class DaemonDatabase {
       event_type: eventType,
       payload: JSON.stringify(payload),
       created_at: createdAt,
+    });
+    this.pruneSessionActivityStmt.run({
+      session_id: sessionId,
+      limit: this.maxActivityPerSession,
+    });
+    this.pruneGlobalActivityStmt.run({
+      limit: this.maxActivityTotal,
     });
   }
 

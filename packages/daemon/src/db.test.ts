@@ -147,4 +147,87 @@ describe('DaemonDatabase', () => {
     expect(warnSpy).toHaveBeenCalled();
     reopened.close();
   });
+
+  it('enforces per-session retention cap with tie-breaking and isolates sessions', () => {
+    const db = new DaemonDatabase(':memory:', {
+      maxActivityPerSession: 3,
+      maxActivityTotal: 100,
+    });
+
+    db.appendActivity('s1', 'EVT', { seq: 1 }, 1_000);
+    db.appendActivity('s1', 'EVT', { seq: 2 }, 1_000);
+    db.appendActivity('s1', 'EVT', { seq: 3 }, 1_000);
+    db.appendActivity('s1', 'EVT', { seq: 4 }, 1_000);
+    db.appendActivity('s2', 'EVT', { seq: 1 }, 900);
+
+    const s1Entries = db.listActivity('s1', 10);
+    expect(s1Entries).toHaveLength(3);
+    expect(s1Entries.map((entry) => entry.payload.seq)).toEqual([4, 3, 2]);
+
+    const s2Entries = db.listActivity('s2', 10);
+    expect(s2Entries).toHaveLength(1);
+    expect(s2Entries[0]?.payload.seq).toBe(1);
+
+    db.close();
+  });
+
+  it('enforces global retention cap across multiple sessions', () => {
+    const db = new DaemonDatabase(':memory:', {
+      maxActivityPerSession: 10,
+      maxActivityTotal: 4,
+    });
+
+    db.appendActivity('s1', 'EVT', { label: 'a' }, 100);
+    db.appendActivity('s2', 'EVT', { label: 'b' }, 200);
+    db.appendActivity('s1', 'EVT', { label: 'c' }, 300);
+    db.appendActivity('s3', 'EVT', { label: 'd' }, 400);
+    db.appendActivity('s2', 'EVT', { label: 'e' }, 500);
+
+    expect(db.listActivity('s1', 10).map((e) => e.payload.label)).toEqual([
+      'c',
+    ]);
+    expect(db.listActivity('s2', 10).map((e) => e.payload.label)).toEqual([
+      'e',
+      'b',
+    ]);
+    expect(db.listActivity('s3', 10).map((e) => e.payload.label)).toEqual([
+      'd',
+    ]);
+
+    db.close();
+  });
+
+  it('reverts both activity insert and pruning on transaction rollback', () => {
+    const db = new DaemonDatabase(':memory:', {
+      maxActivityPerSession: 2,
+      maxActivityTotal: 10,
+    });
+
+    db.appendActivity('s1', 'EVT', { seq: 1 }, 100);
+    db.appendActivity('s1', 'EVT', { seq: 2 }, 200);
+
+    expect(() =>
+      db.runInTransaction(() => {
+        db.appendActivity('s1', 'EVT', { seq: 3 }, 300);
+        throw new Error('rollback');
+      }),
+    ).toThrow('rollback');
+
+    const entries = db.listActivity('s1', 10);
+    expect(entries.map((entry) => entry.payload.seq)).toEqual([2, 1]);
+
+    db.close();
+  });
+
+  it('rejects invalid retention options with RangeError', () => {
+    expect(
+      () => new DaemonDatabase(':memory:', { maxActivityPerSession: 0 }),
+    ).toThrow(RangeError);
+    expect(
+      () => new DaemonDatabase(':memory:', { maxActivityPerSession: -5 }),
+    ).toThrow(RangeError);
+    expect(
+      () => new DaemonDatabase(':memory:', { maxActivityTotal: 1.5 }),
+    ).toThrow(RangeError);
+  });
 });

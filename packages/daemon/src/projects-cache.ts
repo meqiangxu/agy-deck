@@ -162,27 +162,21 @@ export function findMatchingProject(
   cwd: string,
   projects: ReadonlyMap<string, CachedProjectInfo>,
 ): CachedProjectInfo | undefined {
-  const normalizedCwd = path.resolve(cwd);
-  const exact = projects.get(normalizedCwd);
-  if (exact) {
-    return exact;
+  if (projects.size === 0) {
+    return undefined;
   }
 
-  let bestMatch: CachedProjectInfo | undefined;
-  for (const project of projects.values()) {
-    const root = path.parse(project.cwd).root;
-    const isAncestor =
-      project.cwd === root
-        ? normalizedCwd.startsWith(project.cwd)
-        : normalizedCwd.startsWith(`${project.cwd}${path.sep}`);
+  let current = path.resolve(cwd);
+  let previous = '';
 
-    if (
-      isAncestor &&
-      (!bestMatch || project.cwd.length > bestMatch.cwd.length)
-    ) {
-      bestMatch = project;
+  while (current !== previous) {
+    const match = projects.get(current);
+    if (match) {
+      return match;
     }
+    previous = current;
+    current = path.dirname(current);
   }
 
-  return bestMatch;
+  return undefined;
 }

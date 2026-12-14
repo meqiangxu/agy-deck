@@ -6,8 +6,6 @@ import {
   type IngestStatusRequest,
   type SessionState,
   type WsEvent,
-  approvalRequestSchema,
-  sessionStateSchema,
 } from '@agy-deck/shared';
 import { type DaemonDatabase } from './db.js';
 import {
@@ -17,6 +15,18 @@ import {
 } from './projects-cache.js';
 
 const MOCK_APPROVAL_ID = '11111111-1111-4111-8111-111111111111';
+
+function hasMeaningfulIngestChange(
+  previous: SessionState | undefined,
+  next: SessionState,
+): boolean {
+  return (
+    previous?.status !== next.status ||
+    previous.currentAction !== next.currentAction ||
+    previous.cwd !== next.cwd ||
+    previous.branch !== next.branch
+  );
+}
 
 /** Options for constructing a DaemonStore instance. */
 export interface DaemonStoreOptions {
@@ -76,6 +86,8 @@ export class DaemonStore {
           const candidate: SessionState = {
             ...session,
             title: nextTitle,
+            dirtyFiles: [...session.dirtyFiles],
+            conflictWithSessionIds: [...session.conflictWithSessionIds],
           };
           if (nextRepoRoot !== undefined) {
             candidate.repoRoot = nextRepoRoot;
@@ -83,7 +95,7 @@ export class DaemonStore {
           if (nextBranch !== undefined) {
             candidate.branch = nextBranch;
           }
-          enriched = sessionStateSchema.parse(candidate);
+          enriched = candidate;
           changed = true;
         }
       }
@@ -148,7 +160,16 @@ export class DaemonStore {
 
     const updatedAt = input.updatedAt ?? this.now();
 
-    const candidate: Record<string, unknown> = {
+    const dirtyFiles = input.dirtyFiles
+      ? [...input.dirtyFiles]
+      : existing
+        ? [...existing.dirtyFiles]
+        : [];
+    const conflictWithSessionIds = existing
+      ? [...existing.conflictWithSessionIds]
+      : [];
+
+    const session: SessionState = {
       id: input.id,
       title: resolvedTitle,
       cwd: input.cwd,
@@ -156,46 +177,56 @@ export class DaemonStore {
       status: resolvedStatus,
       currentAction: input.currentAction ?? existing?.currentAction ?? '',
       contextUsagePct: input.contextUsagePct ?? existing?.contextUsagePct ?? 0,
-      dirtyFiles: input.dirtyFiles ?? existing?.dirtyFiles ?? [],
-      conflictWithSessionIds: existing?.conflictWithSessionIds ?? [],
+      dirtyFiles,
+      conflictWithSessionIds,
       updatedAt,
     };
 
     const repoRoot =
       input.repoRoot ?? existing?.repoRoot ?? cachedProject?.repoRoot;
     if (repoRoot !== undefined) {
-      candidate.repoRoot = repoRoot;
+      session.repoRoot = repoRoot;
     }
 
     const branch = input.branch ?? existing?.branch ?? cachedProject?.branch;
     if (branch !== undefined) {
-      candidate.branch = branch;
+      session.branch = branch;
     }
 
     const tokenCount = input.tokenCount ?? existing?.tokenCount;
     if (tokenCount !== undefined) {
-      candidate.tokenCount = tokenCount;
+      session.tokenCount = tokenCount;
     }
 
     const parentSessionId = input.parentSessionId ?? existing?.parentSessionId;
     if (parentSessionId !== undefined) {
-      candidate.parentSessionId = parentSessionId;
+      session.parentSessionId = parentSessionId;
     }
 
-    const session = sessionStateSchema.parse(candidate);
+    if (hasMeaningfulIngestChange(existing, session)) {
+      const activityPayload: Record<string, unknown> = {
+        status: session.status,
+        currentAction: session.currentAction,
+      };
+      if (existing?.cwd !== session.cwd) {
+        activityPayload.cwd = session.cwd;
+      }
+      if (session.branch !== undefined && existing?.branch !== session.branch) {
+        activityPayload.branch = session.branch;
+      }
 
-    this.db.runInTransaction(() => {
+      this.db.runInTransaction(() => {
+        this.db.upsertSession(session);
+        this.db.appendActivity(
+          session.id,
+          'SESSION_INGEST',
+          activityPayload,
+          session.updatedAt,
+        );
+      });
+    } else {
       this.db.upsertSession(session);
-      this.db.appendActivity(
-        session.id,
-        'SESSION_INGEST',
-        {
-          status: session.status,
-          currentAction: session.currentAction,
-        },
-        session.updatedAt,
-      );
-    });
+    }
 
     this.sessions.set(session.id, session);
     this.emit({ type: 'SESSION_UPSERT', payload: session });
@@ -213,23 +244,25 @@ export class DaemonStore {
     }
 
     const timestamp = this.now();
-    const archived = sessionStateSchema.parse({
+    const archived: SessionState = {
       ...existing,
       status: 'archived',
+      dirtyFiles: [...existing.dirtyFiles],
       conflictWithSessionIds: [],
       updatedAt: timestamp,
-    });
+    };
 
     const updatedPeers: SessionState[] = [];
     for (const peer of this.sessions.values()) {
       if (peer.id !== id && peer.conflictWithSessionIds.includes(id)) {
-        const updatedPeer = sessionStateSchema.parse({
+        const updatedPeer: SessionState = {
           ...peer,
+          dirtyFiles: [...peer.dirtyFiles],
           conflictWithSessionIds: peer.conflictWithSessionIds.filter(
             (conflictId) => conflictId !== id,
           ),
           updatedAt: timestamp,
-        });
+        };
         updatedPeers.push(updatedPeer);
       }
     }
@@ -270,13 +303,13 @@ export class DaemonStore {
         session.status === 'running' &&
         timestamp - session.updatedAt >= idleTimeoutMs
       ) {
-        downgraded.push(
-          sessionStateSchema.parse({
-            ...session,
-            status: 'idle',
-            updatedAt: timestamp,
-          }),
-        );
+        downgraded.push({
+          ...session,
+          dirtyFiles: [...session.dirtyFiles],
+          conflictWithSessionIds: [...session.conflictWithSessionIds],
+          status: 'idle',
+          updatedAt: timestamp,
+        });
       }
     }
 
@@ -312,7 +345,7 @@ export class DaemonStore {
     const timestamp = this.now();
 
     const mockSessions: SessionState[] = [
-      sessionStateSchema.parse({
+      {
         id: 'mock-session-auth',
         title: 'acme-api (OAuth Refresh)',
         cwd: '/workspace/acme-api',
@@ -326,8 +359,8 @@ export class DaemonStore {
         dirtyFiles: ['src/auth/session.ts', 'src/auth/tokens.ts'],
         conflictWithSessionIds: ['mock-session-billing'],
         updatedAt: timestamp,
-      }),
-      sessionStateSchema.parse({
+      },
+      {
         id: 'mock-session-billing',
         title: 'acme-api (Webhook Idempotency)',
         cwd: '/workspace/acme-api-wt-billing',
@@ -341,8 +374,8 @@ export class DaemonStore {
         dirtyFiles: ['src/auth/session.ts', 'src/billing/webhook.ts'],
         conflictWithSessionIds: ['mock-session-auth'],
         updatedAt: timestamp - 1_000,
-      }),
-      sessionStateSchema.parse({
+      },
+      {
         id: 'mock-session-docs',
         title: 'acme-web (Docs Migration)',
         cwd: '/workspace/acme-web',
@@ -357,10 +390,10 @@ export class DaemonStore {
         conflictWithSessionIds: [],
         parentSessionId: 'mock-session-auth',
         updatedAt: timestamp - 20_000,
-      }),
+      },
     ];
 
-    const mockApproval = approvalRequestSchema.parse({
+    const mockApproval: ApprovalRequest = {
       id: MOCK_APPROVAL_ID,
       sessionId: 'mock-session-billing',
       cwd: '/workspace/acme-api-wt-billing',
@@ -368,7 +401,7 @@ export class DaemonStore {
       toolInput: { command: 'pnpm db:migrate --force' },
       status: 'pending',
       createdAt: timestamp,
-    });
+    };
 
     this.db.runInTransaction(() => {
       for (const session of mockSessions) {
