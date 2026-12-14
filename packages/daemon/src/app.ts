@@ -8,6 +8,7 @@ import {
   type IngestStatusResponse,
   type SessionArchiveResponse,
   ingestStatusRequestSchema,
+  sessionIdSchema,
 } from '@agy-deck/shared';
 import { type DaemonStore } from './store.js';
 import { isLoopbackOrigin } from './config.js';
@@ -77,8 +78,8 @@ export function createApp(store: DaemonStore): Hono {
   );
 
   app.post(API_ROUTES.sessionArchive, (c) => {
-    const id = c.req.param('id').trim();
-    if (id.length === 0) {
+    const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
+    if (!parsedId.success) {
       return c.json<ApiErrorResponse>(
         {
           error: 'Session ID must not be empty',
@@ -88,6 +89,7 @@ export function createApp(store: DaemonStore): Hono {
       );
     }
 
+    const id = parsedId.data;
     const session = store.archiveSession(id);
     if (!session) {
       return c.json<ApiErrorResponse>(

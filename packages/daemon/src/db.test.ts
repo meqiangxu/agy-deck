@@ -147,4 +147,110 @@ describe('DaemonDatabase', () => {
     expect(warnSpy).toHaveBeenCalled();
     reopened.close();
   });
+
+  it('normalizes padded IDs on writes/queries and trims legacy raw rows', () => {
+    const dbPath = createTempDbPath();
+    const db = new DaemonDatabase(dbPath);
+    const uuid = '33333333-3333-4333-8333-333333333333';
+
+    db.upsertSession({
+      id: '  sess-pad  ',
+      title: 'Padded',
+      cwd: '/workspace/repo',
+      isWorktree: false,
+      status: 'running',
+      currentAction: '',
+      contextUsagePct: 0,
+      dirtyFiles: [],
+      conflictWithSessionIds: ['  peer-1  '],
+      parentSessionId: '\tparent-pad\n',
+      updatedAt: 1_000,
+    });
+    db.upsertApproval({
+      id: `  ${uuid}  `,
+      sessionId: '  sess-pad  ',
+      cwd: '/workspace/repo',
+      toolName: 'run_command',
+      toolInput: {},
+      status: 'pending',
+      createdAt: 1_500,
+    });
+    db.appendActivity('  sess-pad  ', 'TEST_EVENT', { ok: true }, 1_200);
+
+    expect(db.getSession('\tsess-pad\n')?.id).toBe('sess-pad');
+    expect(db.getSession('  sess-pad  ')?.parentSessionId).toBe('parent-pad');
+    expect(db.getSession('  sess-pad  ')?.conflictWithSessionIds).toEqual([
+      'peer-1',
+    ]);
+    expect(db.getSession('   ')).toBeUndefined();
+    expect(db.listApprovals()[0]).toMatchObject({
+      id: uuid,
+      sessionId: 'sess-pad',
+    });
+    expect(db.listActivity('  sess-pad  ')).toHaveLength(1);
+    expect(db.listActivity('   ')).toEqual([]);
+    expect(() => {
+      db.appendActivity('  ', 'BAD', {}, 1);
+    }).toThrow();
+    db.close();
+
+    // Insert legacy untrimmed rows directly in SQLite and verify read trimming.
+    const legacyUuid = '44444444-4444-4444-8444-444444444444';
+    const rawDb = new Database(dbPath);
+    rawDb
+      .prepare(
+        `INSERT INTO sessions (
+          id, title, cwd, is_worktree, status, current_action,
+          context_usage_pct, dirty_files, conflict_with_session_ids,
+          parent_session_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        '  legacy-sess  ',
+        'Legacy',
+        '/workspace/legacy',
+        0,
+        'idle',
+        '',
+        0,
+        '[]',
+        '["  legacy-peer  "]',
+        '  legacy-parent  ',
+        2_000,
+      );
+    rawDb
+      .prepare(
+        `INSERT INTO approvals (
+          id, session_id, cwd, tool_name, tool_input, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ` ${legacyUuid} `,
+        ' legacy-sess ',
+        '/workspace/legacy',
+        'read_file',
+        '{}',
+        'pending',
+        2_500,
+      );
+    rawDb.close();
+
+    const reopened = new DaemonDatabase(dbPath);
+    const legacySession = reopened
+      .listSessions()
+      .find((s) => s.id === 'legacy-sess');
+    expect(legacySession).toMatchObject({
+      id: 'legacy-sess',
+      parentSessionId: 'legacy-parent',
+      conflictWithSessionIds: ['legacy-peer'],
+    });
+    const legacyApproval = reopened
+      .listApprovals()
+      .find((a) => a.id === legacyUuid);
+    expect(legacyApproval).toMatchObject({
+      id: legacyUuid,
+      sessionId: 'legacy-sess',
+    });
+    reopened.close();
+  });
 });

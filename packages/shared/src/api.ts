@@ -7,9 +7,11 @@ import {
   type SessionState,
   type SessionStatus,
   approvalDecisionSchema,
+  approvalIdSchema,
   approvalRequestSchema,
   nonEmptyStringSchema,
   resolvedApprovalStatusSchema,
+  sessionIdSchema,
   sessionStateSchema,
   sessionStatusSchema,
 } from './models.js';
@@ -33,7 +35,7 @@ export interface IngestStatusRequest {
 }
 
 export const ingestStatusRequestSchema = z.object({
-  id: nonEmptyStringSchema,
+  id: sessionIdSchema,
   cwd: nonEmptyStringSchema,
   title: z.string().optional(),
   repoRoot: nonEmptyStringSchema.optional(),
@@ -44,7 +46,7 @@ export const ingestStatusRequestSchema = z.object({
   contextUsagePct: z.number().finite().min(0).max(100).optional(),
   tokenCount: z.number().int().nonnegative().optional(),
   dirtyFiles: z.array(nonEmptyStringSchema).optional(),
-  parentSessionId: nonEmptyStringSchema.optional(),
+  parentSessionId: sessionIdSchema.optional(),
   updatedAt: z.number().int().nonnegative().optional(),
 }) satisfies z.ZodType<IngestStatusRequest>;
 
@@ -69,7 +71,7 @@ export interface ApprovalWaitRequest {
 }
 
 export const approvalWaitRequestSchema = z.object({
-  sessionId: nonEmptyStringSchema,
+  sessionId: sessionIdSchema,
   cwd: nonEmptyStringSchema,
   toolName: nonEmptyStringSchema,
   toolInput: z.record(z.string(), z.unknown()),
@@ -91,7 +93,7 @@ export interface ApprovalWaitResponse {
 
 export const approvalWaitResponseSchema = z
   .object({
-    approvalId: z.string().uuid(),
+    approvalId: approvalIdSchema,
     status: resolvedApprovalStatusSchema,
     decision: approvalDecisionSchema,
     reason: z.string().optional(),
@@ -181,7 +183,7 @@ export interface SessionDiffResponse {
 }
 
 export const sessionDiffResponseSchema = z.object({
-  sessionId: nonEmptyStringSchema,
+  sessionId: sessionIdSchema,
   diff: z.string(),
   dirtyFiles: z.array(nonEmptyStringSchema),
   untrackedFiles: z.array(untrackedFileSchema),
@@ -206,7 +208,7 @@ export interface SessionReplyResponse {
 
 export const sessionReplyResponseSchema = z.object({
   ok: z.literal(true),
-  sessionId: nonEmptyStringSchema,
+  sessionId: sessionIdSchema,
   repliedAt: z.number().int().nonnegative(),
   output: z.string().optional(),
 }) satisfies z.ZodType<SessionReplyResponse>;
@@ -232,7 +234,7 @@ export interface SessionHandoffResponse {
 
 export const sessionHandoffResponseSchema = z.object({
   ok: z.literal(true),
-  parentSessionId: nonEmptyStringSchema,
+  parentSessionId: sessionIdSchema,
   childSession: sessionStateSchema,
   summary: z.string(),
 }) satisfies z.ZodType<SessionHandoffResponse>;

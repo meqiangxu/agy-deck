@@ -17,6 +17,7 @@ import {
   approvalDecideRequestSchema,
   approvalDecideResponseSchema,
   approvalDecisionSchema,
+  approvalIdSchema,
   approvalRequestSchema,
   approvalStatusSchema,
   approvalWaitRequestSchema,
@@ -42,6 +43,7 @@ import {
   sessionDiffResponseSchema,
   sessionHandoffRequestSchema,
   sessionHandoffResponseSchema,
+  sessionIdSchema,
   sessionReplyRequestSchema,
   sessionReplyResponseSchema,
   sessionStateSchema,
@@ -79,6 +81,8 @@ describe('@agy-deck/shared barrel exports', () => {
 
     for (const schema of [
       nonEmptyStringSchema,
+      sessionIdSchema,
+      approvalIdSchema,
       sessionStatusSchema,
       sessionStateSchema,
       approvalStatusSchema,

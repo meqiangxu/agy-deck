@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import {
@@ -16,7 +17,9 @@ import {
   sessionUpsertEventSchema,
   wsEventSchema,
 } from '@agy-deck/shared';
+import { DaemonDatabase } from './db.js';
 import { type DaemonServer, createDaemonServer } from './server.js';
+import { DaemonStore } from './store.js';
 
 interface TestContext {
   tempDirs: string[];
@@ -660,5 +663,181 @@ describe('daemon integration', () => {
         e.payload.status === 'idle',
     );
     expect(sessionUpsertEventSchema.parse(futIdle).payload.status).toBe('idle');
+  });
+
+  it('normalizes outer whitespace on session IDs across ingest, list, and archive', async () => {
+    const dir = createTempDir();
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((e) => e.type === 'INIT_STATE');
+
+    const ingestRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: '  sess-trim-1  ',
+        parentSessionId: '  parent-trim-1  ',
+        cwd: '/workspace/app',
+      }),
+    });
+    expect(ingestRes.status).toBe(200);
+    const ingestBody = ingestStatusResponseSchema.parse(await ingestRes.json());
+    expect(ingestBody.session.id).toBe('sess-trim-1');
+    expect(ingestBody.session.parentSessionId).toBe('parent-trim-1');
+
+    const upsertEvent = sessionUpsertEventSchema.parse(
+      await nextEvent(
+        (e) => e.type === 'SESSION_UPSERT' && e.payload.id === 'sess-trim-1',
+      ),
+    );
+    expect(upsertEvent.payload.parentSessionId).toBe('parent-trim-1');
+
+    const listRes = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`);
+    const listBody = getSessionsResponseSchema.parse(await listRes.json());
+    expect(listBody.sessions.map((s) => s.id)).toEqual(['sess-trim-1']);
+
+    const archiveViaCanonical = await fetch(
+      `${info.baseUrl}${getSessionArchivePath(ingestBody.session.id)}`,
+      { method: 'POST' },
+    );
+    expect(archiveViaCanonical.status).toBe(200);
+    expect(
+      sessionArchiveResponseSchema.parse(await archiveViaCanonical.json())
+        .session.status,
+    ).toBe('archived');
+
+    // Also verify archiving via URL-encoded padded ID and padded route builder.
+    await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'sess-trim-2',
+        cwd: '/workspace/app-2',
+      }),
+    });
+    const archiveViaEncoded = await fetch(
+      `${info.baseUrl}/api/sessions/%20%20sess-trim-2%20%20/archive`,
+      { method: 'POST' },
+    );
+    expect(archiveViaEncoded.status).toBe(200);
+    expect(
+      sessionArchiveResponseSchema.parse(await archiveViaEncoded.json()).session
+        .id,
+    ).toBe('sess-trim-2');
+
+    expect(getSessionArchivePath('  sess-trim-2  ')).toBe(
+      '/api/sessions/sess-trim-2/archive',
+    );
+
+    const badArchiveRes = await fetch(
+      `${info.baseUrl}/api/sessions/%20%20/archive`,
+      { method: 'POST' },
+    );
+    expect(badArchiveRes.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await badArchiveRes.json()).code).toBe(
+      'VALIDATION_ERROR',
+    );
+  });
+
+  it('normalizes direct DaemonStore calls and keeps newest row on legacy hydration', () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const db = new DaemonDatabase(dbPath);
+    const store = new DaemonStore({ db, now: () => 5_000 });
+
+    store.ingestStatus({
+      id: 'sess-1',
+      cwd: '/workspace/app',
+      title: 'Blocked Title',
+      status: 'blocked',
+    });
+
+    // Direct call with padded ID must hit existing 'sess-1' and preserve state.
+    const updated = store.ingestStatus({
+      id: '  sess-1  ',
+      cwd: '/workspace/app',
+    });
+    expect(updated.id).toBe('sess-1');
+    expect(updated.status).toBe('blocked');
+    expect(updated.title).toBe('Blocked Title');
+    expect(store.getSession('  sess-1  ')?.id).toBe('sess-1');
+
+    // Peer with conflictWithSessionIds pointing to 'sess-1'
+    db.upsertSession({
+      id: 'peer-1',
+      title: 'Peer',
+      cwd: '/workspace/peer',
+      isWorktree: false,
+      status: 'running',
+      currentAction: '',
+      contextUsagePct: 0,
+      dirtyFiles: [],
+      conflictWithSessionIds: ['sess-1'],
+      updatedAt: 5_100,
+    });
+    store.hydrate(path.join(dir, 'missing.json'));
+
+    const archived = store.archiveSession('  sess-1  ');
+    expect(archived?.status).toBe('archived');
+    expect(store.getSession('peer-1')?.conflictWithSessionIds).toEqual([]);
+    db.close();
+
+    // Legacy SQLite DB containing older '  sess-1  ' and newer 'sess-1'.
+    const rawDb = new Database(dbPath);
+    rawDb
+      .prepare(
+        `INSERT OR REPLACE INTO sessions (
+          id, title, cwd, is_worktree, status, current_action,
+          context_usage_pct, dirty_files, conflict_with_session_ids, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        '  sess-1  ',
+        'Legacy Older Title',
+        '/workspace/app',
+        0,
+        'idle',
+        '',
+        0,
+        '[]',
+        '[]',
+        1_000,
+      );
+    rawDb
+      .prepare(
+        `INSERT OR REPLACE INTO sessions (
+          id, title, cwd, is_worktree, status, current_action,
+          context_usage_pct, dirty_files, conflict_with_session_ids, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        'sess-1',
+        'Canonical Newer Title',
+        '/workspace/app',
+        0,
+        'running',
+        '',
+        0,
+        '[]',
+        '[]',
+        9_000,
+      );
+    rawDb.close();
+
+    const reopenedDb = new DaemonDatabase(dbPath);
+    const hydratedStore = new DaemonStore({ db: reopenedDb });
+    hydratedStore.hydrate(path.join(dir, 'missing.json'));
+    expect(hydratedStore.getSession('sess-1')?.title).toBe(
+      'Canonical Newer Title',
+    );
+    reopenedDb.close();
   });
 });

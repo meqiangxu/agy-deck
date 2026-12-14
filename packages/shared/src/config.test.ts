@@ -126,12 +126,18 @@ describe('getDaemonWsUrl', () => {
 describe('route path builders', () => {
   it('builds encoded paths for approval and session endpoints', () => {
     expect(getApprovalDecidePath('req-1')).toBe('/api/approvals/req-1/decide');
-    expect(getSessionDiffPath('sess/1')).toBe('/api/sessions/sess%2F1/diff');
-    expect(getSessionReplyPath(' sess-2 ')).toBe('/api/sessions/sess-2/reply');
-    expect(getSessionHandoffPath('sess-3')).toBe(
-      '/api/sessions/sess-3/handoff',
+    expect(getApprovalDecidePath('  req-1\t')).toBe(
+      '/api/approvals/req-1/decide',
     );
-    expect(getSessionArchivePath('sess-4')).toBe(
+    expect(getSessionDiffPath('sess/1')).toBe('/api/sessions/sess%2F1/diff');
+    expect(getSessionDiffPath('  sess/1  ')).toBe(
+      '/api/sessions/sess%2F1/diff',
+    );
+    expect(getSessionReplyPath(' sess-2 ')).toBe('/api/sessions/sess-2/reply');
+    expect(getSessionHandoffPath('\tsess 3\n')).toBe(
+      '/api/sessions/sess%203/handoff',
+    );
+    expect(getSessionArchivePath('  sess-4  ')).toBe(
       '/api/sessions/sess-4/archive',
     );
   });

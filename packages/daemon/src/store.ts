@@ -7,7 +7,9 @@ import {
   type SessionState,
   type WsEvent,
   approvalRequestSchema,
+  ingestStatusRequestSchema,
   normalizeTimestampMs,
+  sessionIdSchema,
   sessionStateSchema,
 } from '@agy-deck/shared';
 import { type DaemonDatabase } from './db.js';
@@ -62,6 +64,12 @@ export class DaemonStore {
     const enrichedToPersist: SessionState[] = [];
 
     for (const session of persistedSessions) {
+      // listSessions() is ordered newest-first; keep the newest row if
+      // legacy untrimmed IDs collapse to the same canonical session ID.
+      if (this.sessions.has(session.id)) {
+        continue;
+      }
+
       const match = findMatchingProject(session.cwd, this.projects);
       let enriched = session;
       let changed = false;
@@ -115,7 +123,9 @@ export class DaemonStore {
     }
 
     for (const approval of this.db.listApprovals()) {
-      this.approvals.set(approval.id, approval);
+      if (!this.approvals.has(approval.id)) {
+        this.approvals.set(approval.id, approval);
+      }
     }
   }
 
@@ -132,7 +142,11 @@ export class DaemonStore {
 
   /** Returns a single session by ID if tracked. */
   getSession(id: string): SessionState | undefined {
-    return this.sessions.get(id);
+    const parsedId = sessionIdSchema.safeParse(id);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    return this.sessions.get(parsedId.data);
   }
 
   /** Returns all project entries loaded from projects.json. */
@@ -146,14 +160,15 @@ export class DaemonStore {
    */
   ingestStatus(input: IngestStatusRequest): SessionState {
     const receivedAt = this.now();
-    const existing = this.sessions.get(input.id);
+    const normalized = ingestStatusRequestSchema.parse(input);
+    const existing = this.sessions.get(normalized.id);
     const clientUpdatedAt =
-      input.updatedAt !== undefined
-        ? normalizeTimestampMs(input.updatedAt)
+      normalized.updatedAt !== undefined
+        ? normalizeTimestampMs(normalized.updatedAt)
         : undefined;
 
     if (existing !== undefined && clientUpdatedAt !== undefined) {
-      const prevClientUpdatedAt = this.lastClientUpdatedAt.get(input.id);
+      const prevClientUpdatedAt = this.lastClientUpdatedAt.get(normalized.id);
       if (
         prevClientUpdatedAt !== undefined &&
         clientUpdatedAt < prevClientUpdatedAt
@@ -162,50 +177,55 @@ export class DaemonStore {
       }
     }
 
-    const cachedProject = findMatchingProject(input.cwd, this.projects);
+    const cachedProject = findMatchingProject(normalized.cwd, this.projects);
 
     const resolvedTitle =
-      input.title !== undefined && input.title.trim().length > 0
-        ? input.title
+      normalized.title !== undefined && normalized.title.trim().length > 0
+        ? normalized.title
         : existing && existing.title.trim().length > 0
           ? existing.title
-          : (cachedProject?.title ?? (path.basename(input.cwd) || input.cwd));
+          : (cachedProject?.title ??
+            (path.basename(normalized.cwd) || normalized.cwd));
 
     const resolvedStatus =
-      input.status ?? (existing?.status === 'blocked' ? 'blocked' : 'running');
+      normalized.status ??
+      (existing?.status === 'blocked' ? 'blocked' : 'running');
 
     const updatedAt = receivedAt;
 
     const candidate: Record<string, unknown> = {
-      id: input.id,
+      id: normalized.id,
       title: resolvedTitle,
-      cwd: input.cwd,
-      isWorktree: input.isWorktree ?? existing?.isWorktree ?? false,
+      cwd: normalized.cwd,
+      isWorktree: normalized.isWorktree ?? existing?.isWorktree ?? false,
       status: resolvedStatus,
-      currentAction: input.currentAction ?? existing?.currentAction ?? '',
-      contextUsagePct: input.contextUsagePct ?? existing?.contextUsagePct ?? 0,
-      dirtyFiles: input.dirtyFiles ?? existing?.dirtyFiles ?? [],
+      currentAction: normalized.currentAction ?? existing?.currentAction ?? '',
+      contextUsagePct:
+        normalized.contextUsagePct ?? existing?.contextUsagePct ?? 0,
+      dirtyFiles: normalized.dirtyFiles ?? existing?.dirtyFiles ?? [],
       conflictWithSessionIds: existing?.conflictWithSessionIds ?? [],
       updatedAt,
     };
 
     const repoRoot =
-      input.repoRoot ?? existing?.repoRoot ?? cachedProject?.repoRoot;
+      normalized.repoRoot ?? existing?.repoRoot ?? cachedProject?.repoRoot;
     if (repoRoot !== undefined) {
       candidate.repoRoot = repoRoot;
     }
 
-    const branch = input.branch ?? existing?.branch ?? cachedProject?.branch;
+    const branch =
+      normalized.branch ?? existing?.branch ?? cachedProject?.branch;
     if (branch !== undefined) {
       candidate.branch = branch;
     }
 
-    const tokenCount = input.tokenCount ?? existing?.tokenCount;
+    const tokenCount = normalized.tokenCount ?? existing?.tokenCount;
     if (tokenCount !== undefined) {
       candidate.tokenCount = tokenCount;
     }
 
-    const parentSessionId = input.parentSessionId ?? existing?.parentSessionId;
+    const parentSessionId =
+      normalized.parentSessionId ?? existing?.parentSessionId;
     if (parentSessionId !== undefined) {
       candidate.parentSessionId = parentSessionId;
     }
@@ -248,7 +268,12 @@ export class DaemonStore {
    * persists the changes, and emits SESSION_UPSERT events.
    */
   archiveSession(id: string): SessionState | undefined {
-    const existing = this.sessions.get(id);
+    const parsedId = sessionIdSchema.safeParse(id);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    const normalizedId = parsedId.data;
+    const existing = this.sessions.get(normalizedId);
     if (!existing) {
       return undefined;
     }
@@ -263,11 +288,14 @@ export class DaemonStore {
 
     const updatedPeers: SessionState[] = [];
     for (const peer of this.sessions.values()) {
-      if (peer.id !== id && peer.conflictWithSessionIds.includes(id)) {
+      if (
+        peer.id !== normalizedId &&
+        peer.conflictWithSessionIds.includes(normalizedId)
+      ) {
         const updatedPeer = sessionStateSchema.parse({
           ...peer,
           conflictWithSessionIds: peer.conflictWithSessionIds.filter(
-            (conflictId) => conflictId !== id,
+            (conflictId) => conflictId !== normalizedId,
           ),
           updatedAt: timestamp,
         });

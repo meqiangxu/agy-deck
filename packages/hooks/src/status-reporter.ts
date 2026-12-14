@@ -293,7 +293,6 @@ export function parseStatusInput(
     ? parsedJson.context_window
     : undefined;
   const usage = isRecord(parsedJson.usage) ? parsedJson.usage : undefined;
-  const model = isRecord(parsedJson.model) ? parsedJson.model : undefined;
 
   const id = pickNonEmptyString(
     parsedJson.id,
@@ -309,8 +308,8 @@ export function parseStatusInput(
   const repoRoot = pickNonEmptyString(
     parsedJson.repoRoot,
     parsedJson.repo_root,
-    workspace?.project_dir,
     git?.root,
+    workspace?.project_dir,
   );
   const branch = pickNonEmptyString(parsedJson.branch, git?.branch);
   const isWorktree = pickBoolean(
@@ -324,7 +323,7 @@ export function parseStatusInput(
     parsedJson.current_action,
     parsedJson.action,
   );
-  const title = pickString(parsedJson.title, model?.display_name);
+  const title = pickNonEmptyString(parsedJson.title);
   const contextUsagePct = normalizeContextPct(
     pickFiniteNumber(
       parsedJson.contextUsagePct,

@@ -29,10 +29,12 @@ export {
   type SessionState,
   type SessionStatus,
   approvalDecisionSchema,
+  approvalIdSchema,
   approvalRequestSchema,
   approvalStatusSchema,
   nonEmptyStringSchema,
   resolvedApprovalStatusSchema,
+  sessionIdSchema,
   sessionStateSchema,
   sessionStatusSchema,
 } from './models.js';
