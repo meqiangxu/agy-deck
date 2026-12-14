@@ -7,14 +7,11 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { DaemonApiError, fetchSessionDiff } from '../../api/client.js';
 import {
   getSessionConflictingFiles,
   normalizeSessionDirtyFileKey,
 } from '../../lib/repo-grouping.js';
-import {
-  SessionEndpointError,
-  fetchSessionDiff,
-} from '../../lib/session-actions-api.js';
 
 /** Signature for fetching a session's diff (injectable for tests / #12). */
 export type SessionDiffFetcher = (
@@ -91,7 +88,7 @@ export function CodeDiffTab({
       if (controller.signal.aborted) {
         return;
       }
-      if (error instanceof SessionEndpointError && error.isUnavailable) {
+      if (error instanceof DaemonApiError && error.isUnavailable) {
         setDiffState({
           status: 'unavailable',
           message: 'Diff preview endpoint is not available yet on the daemon.',

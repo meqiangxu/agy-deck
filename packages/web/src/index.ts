@@ -4,10 +4,13 @@ export {
   archiveSession,
   createDaemonApiClient,
   decideApproval,
+  fetchSessionDiff,
   fetchSessions,
+  postSessionReply,
   seedMockData,
   type DaemonApiClient,
   type DaemonApiClientOptions,
+  type SessionActionRequestOptions,
 } from './api/client.js';
 export {
   StatusBadge,
@@ -111,12 +114,6 @@ export {
   normalizePosixPath,
   normalizeSessionDirtyFileKey,
 } from './lib/repo-grouping.js';
-export {
-  type SessionActionRequestOptions,
-  SessionEndpointError,
-  fetchSessionDiff,
-  postSessionReply,
-} from './lib/session-actions-api.js';
 export {
   createDashboardStore,
   dashboardStore,
