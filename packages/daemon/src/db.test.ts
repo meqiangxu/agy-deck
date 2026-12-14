@@ -4,7 +4,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
-import { DaemonDatabase } from './db.js';
+import { DEFAULT_MAX_RESOLVED_APPROVALS, DaemonDatabase } from './db.js';
 
 const tempDirs: string[] = [];
 
@@ -388,6 +388,7 @@ describe('DaemonDatabase', () => {
   });
 
   it('rejects invalid retention options with RangeError', () => {
+    expect(DEFAULT_MAX_RESOLVED_APPROVALS).toBe(500);
     expect(
       () => new DaemonDatabase(':memory:', { maxActivityPerSession: 0 }),
     ).toThrow(RangeError);
@@ -397,6 +398,250 @@ describe('DaemonDatabase', () => {
     expect(
       () => new DaemonDatabase(':memory:', { maxActivityTotal: 1.5 }),
     ).toThrow(RangeError);
+    expect(
+      () => new DaemonDatabase(':memory:', { maxResolvedApprovals: 0 }),
+    ).toThrow(RangeError);
+    expect(
+      () => new DaemonDatabase(':memory:', { maxResolvedApprovals: -1 }),
+    ).toThrow(RangeError);
+    expect(
+      () => new DaemonDatabase(':memory:', { maxResolvedApprovals: 1.5 }),
+    ).toThrow(RangeError);
+    expect(
+      () =>
+        new DaemonDatabase(':memory:', { maxResolvedApprovals: Number.NaN }),
+    ).toThrow(RangeError);
+  });
+
+  it('caps resolved approvals across statuses with newest-first tie-breaking and never prunes pending', () => {
+    const db = new DaemonDatabase(':memory:', { maxResolvedApprovals: 3 });
+
+    const pendingOld = '00000000-0000-4000-8000-000000000001';
+    const pendingExtra1 = '00000000-0000-4000-8000-000000000002';
+    const pendingExtra2 = '00000000-0000-4000-8000-000000000003';
+    const pendingExtra3 = '00000000-0000-4000-8000-000000000004';
+    const uuidA = '11111111-1111-4111-8111-000000000001';
+    const uuidB = '11111111-1111-4111-8111-000000000002';
+    const uuidC = '11111111-1111-4111-8111-000000000003';
+    const uuidD = '11111111-1111-4111-8111-000000000004';
+    const uuidE = '11111111-1111-4111-8111-000000000005';
+
+    // Pending approvals exceed cap and are older than resolved ones.
+    for (const [idx, id] of [
+      pendingOld,
+      pendingExtra1,
+      pendingExtra2,
+      pendingExtra3,
+    ].entries()) {
+      expect(
+        db.upsertApproval({
+          id,
+          sessionId: 'sess-cap',
+          cwd: '/workspace/app',
+          toolName: 'run_command',
+          toolInput: { idx },
+          status: 'pending',
+          createdAt: 100 + idx,
+        }),
+      ).toEqual([]);
+    }
+
+    expect(
+      db.upsertApproval({
+        id: uuidA,
+        sessionId: 'sess-cap',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+        status: 'approved',
+        createdAt: 1_000,
+      }),
+    ).toEqual([]);
+    expect(
+      db.upsertApproval({
+        id: uuidC,
+        sessionId: 'sess-cap',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+        status: 'rejected',
+        createdAt: 2_000,
+      }),
+    ).toEqual([]);
+    // Same timestamp as uuidC; id ASC tie-break puts uuidB ahead of uuidC.
+    expect(
+      db.upsertApproval({
+        id: uuidB,
+        sessionId: 'sess-cap',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+        status: 'timeout',
+        createdAt: 2_000,
+      }),
+    ).toEqual([]);
+
+    // Adding uuidD prunes the oldest resolved approval (uuidA).
+    expect(
+      db.upsertApproval({
+        id: uuidD,
+        sessionId: 'sess-cap',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+        status: 'approved',
+        createdAt: 3_000,
+      }),
+    ).toEqual([uuidA]);
+
+    // Adding uuidE with createdAt=2_000 ties with uuidB/uuidC; id ASC retains
+    // uuidB and uuidC while pruning uuidE itself (exceeding offset 3).
+    expect(
+      db.upsertApproval({
+        id: uuidE,
+        sessionId: 'sess-cap',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+        status: 'rejected',
+        createdAt: 2_000,
+      }),
+    ).toEqual([uuidE]);
+
+    // Inserting another pending approval never prunes existing rows.
+    const pendingNew = '00000000-0000-4000-8000-000000000005';
+    expect(
+      db.upsertApproval({
+        id: pendingNew,
+        sessionId: 'sess-cap',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+        status: 'pending',
+        createdAt: 4_000,
+      }),
+    ).toEqual([]);
+
+    expect(db.listApprovals().map((a) => a.id)).toEqual([
+      pendingNew,
+      uuidD,
+      uuidB,
+      uuidC,
+      pendingExtra3,
+      pendingExtra2,
+      pendingExtra1,
+      pendingOld,
+    ]);
+    db.close();
+  });
+
+  it('reverts both approval upsert and pruning on transaction rollback', () => {
+    const db = new DaemonDatabase(':memory:', { maxResolvedApprovals: 2 });
+    const id1 = '22222222-2222-4222-8222-000000000001';
+    const id2 = '22222222-2222-4222-8222-000000000002';
+    const id3 = '22222222-2222-4222-8222-000000000003';
+
+    db.upsertApproval({
+      id: id1,
+      sessionId: 'sess-tx',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: {},
+      status: 'approved',
+      createdAt: 1_000,
+    });
+    db.upsertApproval({
+      id: id2,
+      sessionId: 'sess-tx',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: {},
+      status: 'rejected',
+      createdAt: 2_000,
+    });
+
+    expect(() =>
+      db.runInTransaction(() => {
+        db.upsertApproval({
+          id: id3,
+          sessionId: 'sess-tx',
+          cwd: '/workspace/app',
+          toolName: 'run_command',
+          toolInput: {},
+          status: 'timeout',
+          createdAt: 3_000,
+        });
+        throw new Error('rollback');
+      }),
+    ).toThrow('rollback');
+
+    expect(db.listApprovals().map((a) => a.id)).toEqual([id2, id1]);
+    db.close();
+  });
+
+  it('trims padded IDs in pruneResolvedApprovals() and enforces lower cap on reopen', () => {
+    const dbPath = createTempDbPath();
+    const initial = new DaemonDatabase(dbPath, { maxResolvedApprovals: 10 });
+    initial.close();
+
+    const idOld = '33333333-3333-4333-8333-000000000001';
+    const idMid = '33333333-3333-4333-8333-000000000002';
+    const idNew = '33333333-3333-4333-8333-000000000003';
+    const idPending = '33333333-3333-4333-8333-000000000004';
+
+    const rawDb = new Database(dbPath);
+    const insertRaw = rawDb.prepare(`
+      INSERT INTO approvals (
+        id, session_id, cwd, tool_name, tool_input, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    insertRaw.run(
+      `  ${idOld}  `,
+      'sess-reopen',
+      '/workspace/app',
+      'run_command',
+      '{}',
+      'approved',
+      1_000,
+    );
+    insertRaw.run(
+      ` ${idMid} `,
+      'sess-reopen',
+      '/workspace/app',
+      'run_command',
+      '{}',
+      'rejected',
+      2_000,
+    );
+    insertRaw.run(
+      idNew,
+      'sess-reopen',
+      '/workspace/app',
+      'run_command',
+      '{}',
+      'timeout',
+      3_000,
+    );
+    insertRaw.run(
+      idPending,
+      'sess-reopen',
+      '/workspace/app',
+      'run_command',
+      '{}',
+      'pending',
+      500,
+    );
+    rawDb.close();
+
+    const reopened = new DaemonDatabase(dbPath, { maxResolvedApprovals: 1 });
+    const pruned = reopened.pruneResolvedApprovals();
+    expect(pruned.sort()).toEqual([idOld, idMid].sort());
+    expect(reopened.listApprovals().map((a) => a.id)).toEqual([
+      idNew,
+      idPending,
+    ]);
+    expect(reopened.pruneResolvedApprovals()).toEqual([]);
+    reopened.close();
   });
 
   it('normalizes padded IDs on writes/queries and trims legacy raw rows', () => {

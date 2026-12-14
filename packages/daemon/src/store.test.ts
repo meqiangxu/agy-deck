@@ -1789,4 +1789,280 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
     expect(persistedSessions.get('s2')?.conflictWithSessionIds).toEqual(['s1']);
     expect(persistedSessions.get('s1')?.conflictWithSessionIds).toEqual(['s2']);
   });
+
+  it('caps resolved approvals in SQLite and store while keeping pending approvals', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-store-cap-'));
+    ctx.tempDirs.push(dir);
+    const db = new DaemonDatabase(path.join(dir, 'daemon.db'), {
+      maxResolvedApprovals: 2,
+    });
+    ctx.dbs.push(db);
+    let currentNow = 1_000;
+    const store = new DaemonStore({
+      db,
+      now: () => currentNow,
+    });
+    store.hydrate(path.join(dir, 'missing-projects.json'));
+
+    const pendingOld = 'dddddddd-dddd-4ddd-8ddd-000000000001';
+    store.createPendingApproval({
+      id: pendingOld,
+      sessionId: 's-keep',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: { cmd: 'keep' },
+    });
+
+    const resolvedIds = [
+      'dddddddd-dddd-4ddd-8ddd-000000000002',
+      'dddddddd-dddd-4ddd-8ddd-000000000003',
+      'dddddddd-dddd-4ddd-8ddd-000000000004',
+      'dddddddd-dddd-4ddd-8ddd-000000000005',
+    ];
+    for (const [idx, id] of resolvedIds.entries()) {
+      currentNow += 1_000;
+      store.createPendingApproval({
+        id,
+        sessionId: 's-rot',
+        cwd: '/repo/app',
+        toolName: 'write_file',
+        toolInput: { idx },
+      });
+      currentNow += 100;
+      store.resolveApproval(id, { status: 'approved' });
+    }
+
+    const snapshotIds = store.getSnapshot().approvals.map((a) => a.id);
+    const dbIds = db.listApprovals().map((a) => a.id);
+    const expectedIds = [resolvedIds[3], resolvedIds[2], pendingOld];
+    expect(snapshotIds).toEqual(expectedIds);
+    expect(dbIds).toEqual(expectedIds);
+    expect(store.getApproval(resolvedIds[0] ?? '')).toBeUndefined();
+    expect(store.getApproval(resolvedIds[1] ?? '')).toBeUndefined();
+    expect(store.getApproval(pendingOld)?.status).toBe('pending');
+    expect(store.hasPendingApproval('s-keep')).toBe(true);
+    expect(store.hasPendingApproval('s-rot')).toBe(false);
+  });
+
+  it('handles self-eviction when resolving an old pending approval beyond cap', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-store-self-evict-'));
+    ctx.tempDirs.push(dir);
+    const db = new DaemonDatabase(path.join(dir, 'daemon.db'), {
+      maxResolvedApprovals: 2,
+    });
+    ctx.dbs.push(db);
+    const events: WsEvent[] = [];
+    let currentNow = 1_000;
+    const store = new DaemonStore({
+      db,
+      now: () => currentNow,
+      onEvent: (event) => {
+        events.push(event);
+      },
+    });
+    store.hydrate(path.join(dir, 'missing-projects.json'));
+
+    const oldPendingId = 'eeeeeeee-eeee-4eee-8eee-000000000001';
+    store.createPendingApproval({
+      id: oldPendingId,
+      sessionId: 's-old',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: { cmd: 'old' },
+    });
+
+    const newerIds = [
+      'eeeeeeee-eeee-4eee-8eee-000000000002',
+      'eeeeeeee-eeee-4eee-8eee-000000000003',
+    ];
+    for (const id of newerIds) {
+      currentNow += 1_000;
+      store.createPendingApproval({
+        id,
+        sessionId: 's-new',
+        cwd: '/repo/app',
+        toolName: 'run_command',
+        toolInput: {},
+      });
+      currentNow += 100;
+      store.resolveApproval(id, { status: 'approved' });
+    }
+
+    events.length = 0;
+    currentNow += 1_000;
+    const result = store.resolveApproval(oldPendingId, {
+      status: 'rejected',
+      reason: 'Too late',
+    });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.approval.status).toBe('rejected');
+      expect(result.approval.reason).toBe('Too late');
+      expect(result.session?.status).toBe('running');
+    }
+    expect(
+      events.some(
+        (e) => e.type === 'APPROVAL_RESOLVED' && e.payload.id === oldPendingId,
+      ),
+    ).toBe(true);
+    // Evicted from both memory and SQLite because 2 newer resolved rows exist.
+    expect(store.getApproval(oldPendingId)).toBeUndefined();
+    expect(store.hasPendingApproval('s-old')).toBe(false);
+    expect(store.getPendingApprovals('s-old')).toEqual([]);
+    expect(store.getSnapshot().approvals.map((a) => a.id)).toEqual([
+      newerIds[1],
+      newerIds[0],
+    ]);
+    expect(db.listApprovals().map((a) => a.id)).toEqual([
+      newerIds[1],
+      newerIds[0],
+    ]);
+  });
+
+  it('prunes pre-existing excess resolved approvals and rebuilds pending index on hydrate()', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-store-hydrate-'));
+    ctx.tempDirs.push(dir);
+    const dbPath = path.join(dir, 'daemon.db');
+    const wideDb = new DaemonDatabase(dbPath, { maxResolvedApprovals: 10 });
+
+    const r1 = 'ffffffff-ffff-4fff-8fff-000000000001';
+    const r2 = 'ffffffff-ffff-4fff-8fff-000000000002';
+    const r3 = 'ffffffff-ffff-4fff-8fff-000000000003';
+    const p1 = 'ffffffff-ffff-4fff-8fff-000000000004';
+
+    wideDb.upsertApproval({
+      id: r1,
+      sessionId: 's1',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: {},
+      status: 'approved',
+      createdAt: 1_000,
+    });
+    wideDb.upsertApproval({
+      id: r2,
+      sessionId: 's1',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: {},
+      status: 'rejected',
+      createdAt: 2_000,
+    });
+    wideDb.upsertApproval({
+      id: r3,
+      sessionId: 's1',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: {},
+      status: 'timeout',
+      createdAt: 3_000,
+    });
+    wideDb.upsertApproval({
+      id: p1,
+      sessionId: 's1',
+      cwd: '/repo/app',
+      toolName: 'write_file',
+      toolInput: {},
+      status: 'pending',
+      createdAt: 500,
+    });
+    wideDb.close();
+
+    const cappedDb = new DaemonDatabase(dbPath, { maxResolvedApprovals: 1 });
+    ctx.dbs.push(cappedDb);
+    const store = new DaemonStore({ db: cappedDb });
+    const cachePath = path.join(dir, 'missing-projects.json');
+
+    const txSpy = vi.spyOn(cappedDb, 'runInTransaction');
+    store.hydrate(cachePath);
+    expect(txSpy).not.toHaveBeenCalled();
+
+    expect(cappedDb.listApprovals().map((a) => a.id)).toEqual([r3, p1]);
+    expect(store.getSnapshot().approvals.map((a) => a.id)).toEqual([r3, p1]);
+    expect(store.hasPendingApproval('s1')).toBe(true);
+    expect(store.getPendingApprovals('s1').map((a) => a.id)).toEqual([p1]);
+
+    // Re-hydrating clears and rebuilds index cleanly without stale entries.
+    store.hydrate(cachePath);
+    expect(store.hasPendingApproval('s1')).toBe(true);
+    expect(store.getPendingApprovals().map((a) => a.id)).toEqual([p1]);
+  });
+
+  it('maintains pendingApprovalsBySession across multi-pending, resolve, seedMockData, and invalid IDs', () => {
+    const { store, projectsCachePath, advanceTime } = createStore(100_000);
+    store.hydrate(projectsCachePath);
+
+    const a1 = '12121212-1212-4121-8121-000000000001';
+    const a2 = '12121212-1212-4121-8121-000000000002';
+    const b1 = '12121212-1212-4121-8121-000000000003';
+
+    store.createPendingApproval({
+      id: a1,
+      sessionId: 's-multi',
+      cwd: '/repo/app',
+      toolName: 'first_tool',
+      toolInput: {},
+    });
+    advanceTime(500);
+    store.createPendingApproval({
+      id: a2,
+      sessionId: 's-multi',
+      cwd: '/repo/app',
+      toolName: 'second_tool',
+      toolInput: {},
+    });
+    advanceTime(500);
+    store.createPendingApproval({
+      id: b1,
+      sessionId: 's-other',
+      cwd: '/repo/app',
+      toolName: 'other_tool',
+      toolInput: {},
+    });
+
+    expect(store.hasPendingApproval('  s-multi  ')).toBe(true);
+    expect(store.hasPendingApproval('   ')).toBe(false);
+    expect(store.getPendingApprovals('   ')).toEqual([]);
+    expect(store.getPendingApprovals('missing')).toEqual([]);
+    expect(store.getPendingApprovals('  s-multi  ').map((a) => a.id)).toEqual([
+      a2,
+      a1,
+    ]);
+    expect(store.getPendingApprovals().map((a) => a.id)).toEqual([b1, a2, a1]);
+
+    // Resolving a1 keeps s-multi blocked on remaining oldest pending (a2).
+    const firstResolve = store.resolveApproval(a1, { status: 'approved' });
+    expect(firstResolve.ok).toBe(true);
+    if (firstResolve.ok) {
+      expect(firstResolve.session?.status).toBe('blocked');
+      expect(firstResolve.session?.currentAction).toBe(
+        'Waiting for approval: second_tool',
+      );
+    }
+    expect(store.hasPendingApproval('s-multi')).toBe(true);
+    expect(store.getPendingApprovals('s-multi').map((a) => a.id)).toEqual([a2]);
+
+    // Resolving a2 unblocks s-multi and removes its empty set from the index.
+    const secondResolve = store.resolveApproval(a2, { status: 'rejected' });
+    expect(secondResolve.ok).toBe(true);
+    if (secondResolve.ok) {
+      expect(secondResolve.session?.status).toBe('running');
+    }
+    expect(store.hasPendingApproval('s-multi')).toBe(false);
+    expect(store.getPendingApprovals('s-multi')).toEqual([]);
+    expect(store.getPendingApprovals().map((a) => a.id)).toEqual([b1]);
+
+    // seedMockData -> resolve -> re-seed transitions mock back to pending.
+    const seeded = store.seedMockData();
+    const mockId = seeded.approvals[0]?.id ?? '';
+    expect(store.hasPendingApproval('mock-session-billing')).toBe(true);
+    store.resolveApproval(mockId, { status: 'approved' });
+    expect(store.hasPendingApproval('mock-session-billing')).toBe(false);
+    store.seedMockData();
+    expect(store.hasPendingApproval('mock-session-billing')).toBe(true);
+    expect(
+      store.getPendingApprovals('mock-session-billing').map((a) => a.id),
+    ).toEqual([mockId]);
+  });
 });
