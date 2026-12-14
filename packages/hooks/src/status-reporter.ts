@@ -9,6 +9,7 @@ import {
   getDaemonBaseUrl,
   type IngestStatusRequest,
   type SessionStatus,
+  normalizeTimestampMs,
 } from '@agy-deck/shared';
 import { resolveDaemonEndpoint } from './index.js';
 
@@ -292,7 +293,6 @@ export function parseStatusInput(
     ? parsedJson.context_window
     : undefined;
   const usage = isRecord(parsedJson.usage) ? parsedJson.usage : undefined;
-  const model = isRecord(parsedJson.model) ? parsedJson.model : undefined;
 
   const id = pickNonEmptyString(
     parsedJson.id,
@@ -308,8 +308,8 @@ export function parseStatusInput(
   const repoRoot = pickNonEmptyString(
     parsedJson.repoRoot,
     parsedJson.repo_root,
-    workspace?.project_dir,
     git?.root,
+    workspace?.project_dir,
   );
   const branch = pickNonEmptyString(parsedJson.branch, git?.branch);
   const isWorktree = pickBoolean(
@@ -323,7 +323,7 @@ export function parseStatusInput(
     parsedJson.current_action,
     parsedJson.action,
   );
-  const title = pickString(parsedJson.title, model?.display_name);
+  const title = pickNonEmptyString(parsedJson.title);
   const contextUsagePct = normalizeContextPct(
     pickFiniteNumber(
       parsedJson.contextUsagePct,
@@ -345,10 +345,12 @@ export function parseStatusInput(
     parsedJson.parentSessionId,
     parsedJson.parent_session_id,
   );
-  const updatedAt = pickNonNegativeInt(
+  const rawUpdatedAt = pickNonNegativeInt(
     parsedJson.updatedAt,
     parsedJson.updated_at,
   );
+  const updatedAt =
+    rawUpdatedAt !== undefined ? normalizeTimestampMs(rawUpdatedAt) : undefined;
 
   const display: StatusDisplayInfo = {
     projectName: deriveProjectName(repoRoot ?? cwd),

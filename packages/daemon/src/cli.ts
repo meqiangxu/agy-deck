@@ -1,10 +1,23 @@
 import { pathToFileURL } from 'node:url';
+import { type DaemonServerOptions } from './config.js';
 import { createDaemonServer } from './server.js';
 
 /** Starts the daemon from process environment and handles shutdown signals. */
-export async function startDaemonFromCli(): Promise<void> {
-  const server = createDaemonServer();
-  const info = await server.start();
+export async function startDaemonFromCli(
+  options: DaemonServerOptions = {},
+): Promise<void> {
+  const server = createDaemonServer(options);
+  let info;
+  try {
+    info = await server.start();
+  } catch (error) {
+    try {
+      await server.stop();
+    } catch (stopError) {
+      console.warn('[daemon] Error during failed startup cleanup:', stopError);
+    }
+    throw error;
+  }
 
   console.log(
     `[daemon] Listening on ${info.baseUrl} (WebSocket: ${info.wsUrl})`,

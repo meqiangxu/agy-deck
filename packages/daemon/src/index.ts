@@ -27,4 +27,8 @@ export {
   type HeartbeatWatchdogOptions,
   HeartbeatWatchdog,
 } from './watchdog.js';
-export { WsHub } from './ws-hub.js';
+export {
+  DEFAULT_WS_MAX_PAYLOAD_BYTES,
+  WsHub,
+  type WsHubOptions,
+} from './ws-hub.js';

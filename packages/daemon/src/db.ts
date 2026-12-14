@@ -5,6 +5,7 @@ import {
   type ApprovalRequest,
   type SessionState,
   approvalRequestSchema,
+  sessionIdSchema,
   sessionStateSchema,
 } from '@agy-deck/shared';
 
@@ -244,13 +245,14 @@ export class DaemonDatabase {
     }
 
     this.db = new Database(dbPath);
-    if (dbPath !== ':memory:') {
-      this.db.pragma('journal_mode = WAL');
-    }
-    this.db.pragma('foreign_keys = ON');
-    this.db.exec(SCHEMA_SQL);
+    try {
+      if (dbPath !== ':memory:') {
+        this.db.pragma('journal_mode = WAL');
+      }
+      this.db.pragma('foreign_keys = ON');
+      this.db.exec(SCHEMA_SQL);
 
-    this.upsertSessionStmt = this.db.prepare(`
+      this.upsertSessionStmt = this.db.prepare(`
       INSERT INTO sessions (
         id,
         title,
@@ -298,14 +300,14 @@ export class DaemonDatabase {
         updated_at = excluded.updated_at
     `);
 
-    this.getSessionStmt = this.db.prepare(
-      'SELECT * FROM sessions WHERE id = ?',
-    );
-    this.listSessionsStmt = this.db.prepare(
-      'SELECT * FROM sessions ORDER BY updated_at DESC, id ASC',
-    );
+      this.getSessionStmt = this.db.prepare(
+        'SELECT * FROM sessions WHERE id = ?',
+      );
+      this.listSessionsStmt = this.db.prepare(
+        'SELECT * FROM sessions ORDER BY updated_at DESC, id ASC',
+      );
 
-    this.upsertApprovalStmt = this.db.prepare(`
+      this.upsertApprovalStmt = this.db.prepare(`
       INSERT INTO approvals (
         id,
         session_id,
@@ -335,16 +337,16 @@ export class DaemonDatabase {
         created_at = excluded.created_at
     `);
 
-    this.listApprovalsStmt = this.db.prepare(
-      'SELECT * FROM approvals ORDER BY created_at DESC, id ASC',
-    );
+      this.listApprovalsStmt = this.db.prepare(
+        'SELECT * FROM approvals ORDER BY created_at DESC, id ASC',
+      );
 
-    this.insertActivityStmt = this.db.prepare(`
+      this.insertActivityStmt = this.db.prepare(`
       INSERT INTO activity_log (session_id, event_type, payload, created_at)
       VALUES (@session_id, @event_type, @payload, @created_at)
     `);
 
-    this.pruneSessionActivityStmt = this.db.prepare(`
+      this.pruneSessionActivityStmt = this.db.prepare(`
       DELETE FROM activity_log
       WHERE id IN (
         SELECT id
@@ -355,7 +357,7 @@ export class DaemonDatabase {
       )
     `);
 
-    this.pruneGlobalActivityStmt = this.db.prepare(`
+      this.pruneGlobalActivityStmt = this.db.prepare(`
       DELETE FROM activity_log
       WHERE id IN (
         SELECT id
@@ -365,38 +367,50 @@ export class DaemonDatabase {
       )
     `);
 
-    this.listActivityStmt = this.db.prepare(`
+      this.listActivityStmt = this.db.prepare(`
       SELECT id, session_id, event_type, payload, created_at
       FROM activity_log
       WHERE session_id = ?
       ORDER BY created_at DESC, id DESC
       LIMIT ?
     `);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   /** Inserts or updates a session record in SQLite. */
   upsertSession(session: SessionState): void {
+    const normalized = sessionStateSchema.parse(session);
     this.upsertSessionStmt.run({
-      id: session.id,
-      title: session.title,
-      cwd: session.cwd,
-      repo_root: session.repoRoot ?? null,
-      branch: session.branch ?? null,
-      is_worktree: session.isWorktree ? 1 : 0,
-      status: session.status,
-      current_action: session.currentAction,
-      context_usage_pct: session.contextUsagePct,
-      token_count: session.tokenCount ?? null,
-      dirty_files: JSON.stringify(session.dirtyFiles),
-      conflict_with_session_ids: JSON.stringify(session.conflictWithSessionIds),
-      parent_session_id: session.parentSessionId ?? null,
-      updated_at: session.updatedAt,
+      id: normalized.id,
+      title: normalized.title,
+      cwd: normalized.cwd,
+      repo_root: normalized.repoRoot ?? null,
+      branch: normalized.branch ?? null,
+      is_worktree: normalized.isWorktree ? 1 : 0,
+      status: normalized.status,
+      current_action: normalized.currentAction,
+      context_usage_pct: normalized.contextUsagePct,
+      token_count: normalized.tokenCount ?? null,
+      dirty_files: JSON.stringify(normalized.dirtyFiles),
+      conflict_with_session_ids: JSON.stringify(
+        normalized.conflictWithSessionIds,
+      ),
+      parent_session_id: normalized.parentSessionId ?? null,
+      updated_at: normalized.updatedAt,
     });
   }
 
   /** Retrieves a single validated session by ID, if present and valid. */
   getSession(id: string): SessionState | undefined {
-    const row = this.getSessionStmt.get(id) as SessionRow | undefined;
+    const parsedId = sessionIdSchema.safeParse(id);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    const row = this.getSessionStmt.get(parsedId.data) as
+      SessionRow | undefined;
     return row ? mapSessionRow(row) : undefined;
   }
 
@@ -415,15 +429,16 @@ export class DaemonDatabase {
 
   /** Inserts or updates an approval record in SQLite. */
   upsertApproval(approval: ApprovalRequest): void {
+    const normalized = approvalRequestSchema.parse(approval);
     this.upsertApprovalStmt.run({
-      id: approval.id,
-      session_id: approval.sessionId,
-      cwd: approval.cwd,
-      tool_name: approval.toolName,
-      tool_input: JSON.stringify(approval.toolInput),
-      status: approval.status,
-      reason: approval.reason ?? null,
-      created_at: approval.createdAt,
+      id: normalized.id,
+      session_id: normalized.sessionId,
+      cwd: normalized.cwd,
+      tool_name: normalized.toolName,
+      tool_input: JSON.stringify(normalized.toolInput),
+      status: normalized.status,
+      reason: normalized.reason ?? null,
+      created_at: normalized.createdAt,
     });
   }
 
@@ -447,14 +462,15 @@ export class DaemonDatabase {
     payload: Record<string, unknown>,
     createdAt: number,
   ): void {
+    const normalizedSessionId = sessionIdSchema.parse(sessionId);
     this.insertActivityStmt.run({
-      session_id: sessionId,
+      session_id: normalizedSessionId,
       event_type: eventType,
       payload: JSON.stringify(payload),
       created_at: createdAt,
     });
     this.pruneSessionActivityStmt.run({
-      session_id: sessionId,
+      session_id: normalizedSessionId,
       limit: this.maxActivityPerSession,
     });
     this.pruneGlobalActivityStmt.run({
@@ -464,7 +480,14 @@ export class DaemonDatabase {
 
   /** Lists recent activity log entries for a session. */
   listActivity(sessionId: string, limit = 50): ActivityLogEntry[] {
-    const rows = this.listActivityStmt.all(sessionId, limit) as ActivityRow[];
+    const parsedId = sessionIdSchema.safeParse(sessionId);
+    if (!parsedId.success) {
+      return [];
+    }
+    const rows = this.listActivityStmt.all(
+      parsedId.data,
+      limit,
+    ) as ActivityRow[];
     const entries: ActivityLogEntry[] = [];
     for (const row of rows) {
       const parsed = parseJsonSafe(
@@ -494,6 +517,8 @@ export class DaemonDatabase {
 
   /** Closes the underlying SQLite database connection. */
   close(): void {
-    this.db.close();
+    if (this.db.open) {
+      this.db.close();
+    }
   }
 }

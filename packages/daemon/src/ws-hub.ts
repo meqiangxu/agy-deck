@@ -4,15 +4,43 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { type InitStatePayload, type WsEvent } from '@agy-deck/shared';
 import { isLoopbackOrigin } from './config.js';
 
+/** Default maximum WebSocket message payload size (64 KiB). */
+export const DEFAULT_WS_MAX_PAYLOAD_BYTES = 64 * 1024;
+
+/** Configuration options for {@link WsHub}. */
+export interface WsHubOptions {
+  maxPayload?: number;
+}
+
 /**
  * Manages WebSocket dashboard connections on a dedicated upgrade path and
  * broadcasts daemon state events to all connected clients.
  */
 export class WsHub {
-  private readonly wss = new WebSocketServer({ noServer: true });
+  private readonly wss: WebSocketServer;
   private attachedServer: HttpServer | undefined;
   private upgradeHandler:
     ((req: IncomingMessage, socket: Duplex, head: Buffer) => void) | undefined;
+  private closed = false;
+  private closePromise: Promise<void> | undefined;
+
+  constructor(options: WsHubOptions = {}) {
+    const maxPayload = options.maxPayload ?? DEFAULT_WS_MAX_PAYLOAD_BYTES;
+    if (!Number.isInteger(maxPayload) || maxPayload <= 0) {
+      throw new RangeError(
+        `Invalid WebSocket maxPayload: ${String(maxPayload)}`,
+      );
+    }
+    this.wss = new WebSocketServer({ noServer: true, maxPayload });
+  }
+
+  private detach(): void {
+    if (this.attachedServer && this.upgradeHandler) {
+      this.attachedServer.off('upgrade', this.upgradeHandler);
+      this.upgradeHandler = undefined;
+      this.attachedServer = undefined;
+    }
+  }
 
   /**
    * Attaches WebSocket upgrade handling to an HTTP server on the given path,
@@ -23,6 +51,10 @@ export class WsHub {
     wsPath: string,
     getInitState: () => InitStatePayload,
   ): void {
+    if (this.closed) {
+      throw new Error('Cannot attach a closed WsHub');
+    }
+    this.detach();
     this.attachedServer = server;
 
     this.upgradeHandler = (req, socket, head) => {
@@ -94,12 +126,13 @@ export class WsHub {
   }
 
   /** Closes all active WebSocket clients and shuts down the WebSocketServer. */
-  async close(): Promise<void> {
-    if (this.attachedServer && this.upgradeHandler) {
-      this.attachedServer.off('upgrade', this.upgradeHandler);
-      this.upgradeHandler = undefined;
-      this.attachedServer = undefined;
+  close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
     }
+
+    this.closed = true;
+    this.detach();
 
     for (const client of this.wss.clients) {
       try {
@@ -109,10 +142,12 @@ export class WsHub {
       }
     }
 
-    await new Promise<void>((resolve) => {
+    this.closePromise = new Promise<void>((resolve) => {
       this.wss.close(() => {
         resolve();
       });
     });
+
+    return this.closePromise;
   }
 }
