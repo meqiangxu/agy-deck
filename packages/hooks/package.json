@@ -3,6 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "agy-deck-status-reporter": "./dist/bin/status-reporter.js",
+    "agy-deck-hooks-setup": "./dist/bin/setup.js"
+  },
   "exports": {
     ".": {
       "@agy-deck/source": "./src/index.ts",
@@ -14,10 +18,14 @@
     "@agy-deck/shared": "workspace:*"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node scripts/build.mjs",
+    "setup": "node scripts/build.mjs && node dist/bin/setup.js",
     "typecheck": "tsc --noEmit",
     "dev": "tsc -p tsconfig.build.json --watch",
     "test": "vitest run",
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

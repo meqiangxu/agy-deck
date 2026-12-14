@@ -1,0 +1,594 @@
+import { execFile, spawn } from 'node:child_process';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import http from 'node:http';
+import type { Socket } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { ingestStatusRequestSchema } from '@agy-deck/shared';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  formatStatusLine,
+  parseStatusInput,
+  readStdin,
+  resolveStatusEndpoint,
+  resolveStatusTimeoutMs,
+  runStatusReporter,
+} from './status-reporter.js';
+
+const execFileAsync = promisify(execFile);
+const hooksPackageRoot = path.resolve(
+  path.dirname(fileURLToPath(import.meta.url)),
+  '..',
+);
+const buildScriptPath = path.join(hooksPackageRoot, 'scripts', 'build.mjs');
+
+async function startMockServer(
+  handler: (
+    req: http.IncomingMessage,
+    body: string,
+    res: http.ServerResponse,
+  ) => void,
+): Promise<{
+  baseUrl: string;
+  close: () => Promise<void>;
+}> {
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      handler(req, Buffer.concat(chunks).toString('utf8'), res);
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve();
+    });
+  });
+
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Expected TCP server address');
+  }
+
+  return {
+    baseUrl: `http://127.0.0.1:${String(address.port)}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => {
+          resolve();
+        });
+      }),
+  };
+}
+
+async function getClosedLocalhostUrl(): Promise<string> {
+  const server = http.createServer();
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('Expected TCP server address');
+  }
+  await new Promise<void>((resolve) => {
+    server.close(() => {
+      resolve();
+    });
+  });
+  return `http://127.0.0.1:${String(address.port)}`;
+}
+
+async function runCliProcess(
+  executablePath: string,
+  input: string,
+  envOverrides?: Record<string, string>,
+): Promise<{
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+}> {
+  const start = performance.now();
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [executablePath], {
+      env: { ...process.env, ...envOverrides },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      resolve({
+        code,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        durationMs: performance.now() - start,
+      });
+    });
+
+    child.stdin.end(input);
+  });
+}
+
+describe('parseStatusInput', () => {
+  it('parses camelCase IngestStatusRequest payloads', () => {
+    const raw = JSON.stringify({
+      id: 'sess-1',
+      cwd: '/tmp/agy-deck',
+      title: 'Fix hooks',
+      repoRoot: '/tmp/agy-deck',
+      branch: 'feat/hooks',
+      isWorktree: true,
+      status: 'running',
+      currentAction: 'Running tests',
+      contextUsagePct: 48.2,
+      tokenCount: 12345,
+      dirtyFiles: ['packages/hooks/src/status-reporter.ts'],
+      parentSessionId: 'parent-0',
+      updatedAt: 1700000000,
+    });
+
+    const parsed = parseStatusInput(raw, '/tmp/fallback');
+    expect(parsed.ingestPayload).not.toBeNull();
+    const validated = ingestStatusRequestSchema.parse(parsed.ingestPayload);
+    expect(validated).toEqual({
+      id: 'sess-1',
+      cwd: '/tmp/agy-deck',
+      title: 'Fix hooks',
+      repoRoot: '/tmp/agy-deck',
+      branch: 'feat/hooks',
+      isWorktree: true,
+      status: 'running',
+      currentAction: 'Running tests',
+      contextUsagePct: 48.2,
+      tokenCount: 12345,
+      dirtyFiles: ['packages/hooks/src/status-reporter.ts'],
+      parentSessionId: 'parent-0',
+      updatedAt: 1700000000,
+    });
+    expect(parsed.display).toEqual({
+      projectName: 'agy-deck',
+      branch: 'feat/hooks',
+      status: 'running',
+      contextUsagePct: 48.2,
+      currentAction: 'Running tests',
+    });
+  });
+
+  it('normalizes snake_case and nested Antigravity CLI payloads', () => {
+    const raw = JSON.stringify({
+      session_id: 'cli-42',
+      workspace: {
+        current_dir: '/tmp/repo/packages/hooks',
+        project_dir: '/tmp/repo',
+      },
+      git: {
+        branch: 'main',
+        is_worktree: false,
+        dirty_files: ['src/index.ts', '   ', ''],
+      },
+      status: 'blocked',
+      current_action: 'Waiting for approval',
+      context_window: {
+        used_percentage: 63.5,
+      },
+      usage: {
+        total_tokens: 9001,
+      },
+      model: {
+        display_name: 'Gemini 2.5 Pro',
+      },
+      parent_session_id: 'root-1',
+      updated_at: 1700000100,
+    });
+
+    const parsed = parseStatusInput(raw, '/tmp/fallback');
+    expect(parsed.ingestPayload).not.toBeNull();
+    const validated = ingestStatusRequestSchema.parse(parsed.ingestPayload);
+    expect(validated).toEqual({
+      id: 'cli-42',
+      cwd: '/tmp/repo/packages/hooks',
+      title: 'Gemini 2.5 Pro',
+      repoRoot: '/tmp/repo',
+      branch: 'main',
+      isWorktree: false,
+      status: 'blocked',
+      currentAction: 'Waiting for approval',
+      contextUsagePct: 63.5,
+      tokenCount: 9001,
+      dirtyFiles: ['src/index.ts'],
+      parentSessionId: 'root-1',
+      updatedAt: 1700000100,
+    });
+    expect(parsed.display.projectName).toBe('repo');
+  });
+
+  it('computes contextUsagePct from token ratio when percentage is absent', () => {
+    const raw = JSON.stringify({
+      conversation_id: 'conv-7',
+      cwd: '/tmp/demo',
+      context_window: {
+        total_input_tokens: 50_000,
+        context_window_size: 200_000,
+      },
+    });
+
+    const parsed = parseStatusInput(raw);
+    expect(parsed.ingestPayload?.contextUsagePct).toBe(25);
+  });
+
+  it('clamps out-of-range fields and omits invalid status/numbers', () => {
+    const raw = JSON.stringify({
+      id: 'sess-clamp',
+      cwd: '/tmp/demo',
+      status: 'unknown-status',
+      contextUsagePct: 145,
+      tokenCount: -5,
+      updatedAt: 12.5,
+    });
+
+    const parsed = parseStatusInput(raw);
+    const validated = ingestStatusRequestSchema.parse(parsed.ingestPayload);
+    expect(validated.contextUsagePct).toBe(100);
+    expect(validated.status).toBeUndefined();
+    expect(validated.tokenCount).toBeUndefined();
+    expect(validated.updatedAt).toBeUndefined();
+  });
+
+  it('returns null ingestPayload for empty, invalid, or ID-less input', () => {
+    expect(parseStatusInput('', '/tmp/demo').ingestPayload).toBeNull();
+    expect(parseStatusInput('{bad json', '/tmp/demo').ingestPayload).toBeNull();
+    expect(parseStatusInput('[1, 2]', '/tmp/demo').ingestPayload).toBeNull();
+    const noId = parseStatusInput(
+      JSON.stringify({ cwd: '/tmp/demo', branch: 'feat/x' }),
+    );
+    expect(noId.ingestPayload).toBeNull();
+    expect(noId.display.branch).toBe('feat/x');
+  });
+});
+
+describe('formatStatusLine', () => {
+  it('formats full, minimal, and sanitized single-line summaries', () => {
+    expect(
+      formatStatusLine({
+        projectName: 'agy-deck',
+        branch: 'feat/auth',
+        status: 'running',
+        contextUsagePct: 48.4,
+        currentAction: 'Running tests',
+      }),
+    ).toBe('agy-deck (feat/auth) | running | ctx 48% | Running tests');
+
+    expect(formatStatusLine({ projectName: 'agy-deck' })).toBe('agy-deck');
+
+    const dirty = formatStatusLine({
+      projectName: '\u001b[31magy\n-deck\u001b[0m',
+      branch: 'main\r\ninject',
+      currentAction: 'Edit\tfile\u0007now',
+    });
+    expect(dirty).toBe('agy -deck (main inject) | Edit file now');
+    expect(dirty).not.toMatch(/[\r\n]/);
+    expect(dirty.includes('\u001b')).toBe(false);
+  });
+
+  it('truncates overly long fields', () => {
+    const line = formatStatusLine({
+      projectName: 'a'.repeat(50),
+      branch: 'b'.repeat(50),
+      currentAction: 'c'.repeat(80),
+    });
+    expect(line).toContain(`${'a'.repeat(29)}...`);
+    expect(line).toContain(`(${'b'.repeat(29)}...)`);
+    expect(line).toContain(`${'c'.repeat(45)}...`);
+  });
+});
+
+describe('resolveStatusEndpoint & resolveStatusTimeoutMs', () => {
+  it('resolves defaults, env overrides, and malformed env fallbacks', () => {
+    expect(resolveStatusEndpoint({ env: {} })).toBe(
+      'http://127.0.0.1:4099/api/ingest/status',
+    );
+    expect(
+      resolveStatusEndpoint({
+        env: { AGY_DECK_DAEMON_URL: 'http://127.0.0.1:4200' },
+      }),
+    ).toBe('http://127.0.0.1:4200/api/ingest/status');
+    expect(
+      resolveStatusEndpoint({
+        env: { AGY_DECK_HOST: 'localhost', AGY_DECK_PORT: '4300' },
+      }),
+    ).toBe('http://localhost:4300/api/ingest/status');
+    expect(
+      resolveStatusEndpoint({
+        env: { AGY_DECK_DAEMON_URL: 'ftp://invalid.example' },
+      }),
+    ).toBe('http://127.0.0.1:4099/api/ingest/status');
+
+    expect(resolveStatusTimeoutMs({ env: {} })).toBe(200);
+    expect(
+      resolveStatusTimeoutMs({ env: { AGY_DECK_STATUS_TIMEOUT_MS: '120' } }),
+    ).toBe(120);
+    expect(
+      resolveStatusTimeoutMs({ env: { AGY_DECK_STATUS_TIMEOUT_MS: '-5' } }),
+    ).toBe(200);
+  });
+});
+
+describe('readStdin', () => {
+  it('returns empty string for TTYs, oversized streams, and stream errors', async () => {
+    const ttyStream = new PassThrough() as PassThrough & { isTTY?: boolean };
+    ttyStream.isTTY = true;
+    await expect(readStdin(ttyStream)).resolves.toBe('');
+
+    const largeStream = new PassThrough();
+    const largePromise = readStdin(largeStream, 10);
+    largeStream.write('01234567890');
+    largeStream.end();
+    await expect(largePromise).resolves.toBe('');
+
+    const errorStream = new PassThrough();
+    const errPromise = readStdin(errorStream);
+    errorStream.emit('error', new Error('boom'));
+    await expect(errPromise).resolves.toBe('');
+  });
+});
+
+describe('runStatusReporter integration', () => {
+  it('posts valid payload to live server and completes under 30ms', async () => {
+    let receivedPath = '';
+    let receivedContentType = '';
+    let receivedBody = '';
+
+    const server = await startMockServer((req, body, res) => {
+      receivedPath = req.url ?? '';
+      receivedContentType = req.headers['content-type'] ?? '';
+      receivedBody = body;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+
+    try {
+      const stdin = new PassThrough();
+      const stdoutChunks: Buffer[] = [];
+      const stdout = new PassThrough();
+      stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+
+      const start = performance.now();
+      const promise = runStatusReporter({
+        stdin,
+        stdout,
+        baseUrl: server.baseUrl,
+      });
+      stdin.end(
+        JSON.stringify({
+          id: 'live-1',
+          cwd: '/tmp/agy-deck',
+          branch: 'feat/status',
+          status: 'running',
+          contextUsagePct: 33,
+          currentAction: 'Testing',
+        }),
+      );
+
+      const result = await promise;
+      const elapsedMs = performance.now() - start;
+
+      expect(result.posted).toBe(true);
+      expect(elapsedMs).toBeLessThan(30);
+      expect(receivedPath).toBe('/api/ingest/status');
+      expect(receivedContentType).toBe('application/json');
+      expect(ingestStatusRequestSchema.parse(JSON.parse(receivedBody)).id).toBe(
+        'live-1',
+      );
+      expect(Buffer.concat(stdoutChunks).toString('utf8')).toBe(
+        'agy-deck (feat/status) | running | ctx 33% | Testing\n',
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('handles offline daemon, non-2xx responses, and timeouts silently', async () => {
+    const offlineUrl = await getClosedLocalhostUrl();
+    const offlineStdin = new PassThrough();
+    const offlineStdout = new PassThrough();
+    const offlineChunks: Buffer[] = [];
+    offlineStdout.on('data', (c: Buffer) => offlineChunks.push(c));
+
+    const startOffline = performance.now();
+    const offlinePromise = runStatusReporter({
+      stdin: offlineStdin,
+      stdout: offlineStdout,
+      baseUrl: offlineUrl,
+    });
+    offlineStdin.end(JSON.stringify({ id: 'off-1', cwd: '/tmp/agy-deck' }));
+    const offlineResult = await offlinePromise;
+    expect(offlineResult.posted).toBe(false);
+    expect(performance.now() - startOffline).toBeLessThan(30);
+    expect(Buffer.concat(offlineChunks).toString('utf8')).toBe('agy-deck\n');
+
+    const errorServer = await startMockServer((_req, _body, res) => {
+      res.writeHead(500);
+      res.end('fail');
+    });
+    try {
+      const errStdin = new PassThrough();
+      const errPromise = runStatusReporter({
+        stdin: errStdin,
+        stdout: new PassThrough(),
+        baseUrl: errorServer.baseUrl,
+      });
+      errStdin.end(JSON.stringify({ id: 'err-1', cwd: '/tmp/agy-deck' }));
+      expect((await errPromise).posted).toBe(false);
+    } finally {
+      await errorServer.close();
+    }
+
+    const openSockets = new Set<Socket>();
+    const tarpit = http.createServer((_req, _res) => {
+      // Intentionally hang without responding.
+    });
+    tarpit.on('connection', (socket) => {
+      openSockets.add(socket);
+      socket.on('close', () => openSockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => {
+      tarpit.listen(0, '127.0.0.1', () => {
+        resolve();
+      });
+    });
+    const addr = tarpit.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Expected TCP address');
+    }
+    try {
+      const hangStdin = new PassThrough();
+      const startHang = performance.now();
+      const hangPromise = runStatusReporter({
+        stdin: hangStdin,
+        stdout: new PassThrough(),
+        baseUrl: `http://127.0.0.1:${String(addr.port)}`,
+        timeoutMs: 40,
+      });
+      hangStdin.end(JSON.stringify({ id: 'hang-1', cwd: '/tmp/agy-deck' }));
+      const hangResult = await hangPromise;
+      expect(hangResult.posted).toBe(false);
+      expect(performance.now() - startHang).toBeLessThan(200);
+    } finally {
+      for (const socket of openSockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        tarpit.close(() => {
+          resolve();
+        });
+      });
+    }
+  });
+});
+
+describe('bundled status-reporter CLI E2E', () => {
+  let tempDir = '';
+  let binPath = '';
+
+  beforeAll(async () => {
+    tempDir = await mkdtemp(path.join(os.tmpdir(), 'agy-hooks-status-e2e-'));
+    await execFileAsync(process.execPath, [
+      buildScriptPath,
+      '--out-dir',
+      tempDir,
+    ]);
+    binPath = path.join(tempDir, 'status-reporter.js');
+  });
+
+  afterAll(async () => {
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('produces a small, executable, zero-zod standalone bundle', async () => {
+    const content = await readFile(binPath, 'utf8');
+    expect(content.startsWith('#!/usr/bin/env node\n')).toBe(true);
+    expect(content.length).toBeLessThan(25_000);
+    expect(content.toLowerCase()).not.toContain('zoderror');
+
+    const fileStats = await stat(binPath);
+    expect((fileStats.mode & 0o111) !== 0).toBe(true);
+  });
+
+  it('posts to live daemon, handles offline daemon, and respects 200ms timeout', async () => {
+    let receivedId = '';
+    const server = await startMockServer((_req, body, res) => {
+      receivedId = (JSON.parse(body) as { id: string }).id;
+      res.writeHead(200);
+      res.end('ok');
+    });
+
+    try {
+      const liveRes = await runCliProcess(
+        binPath,
+        JSON.stringify({
+          id: 'e2e-1',
+          cwd: '/tmp/agy-deck',
+          branch: 'main',
+          contextUsagePct: 12,
+        }),
+        { AGY_DECK_DAEMON_URL: server.baseUrl },
+      );
+      expect(liveRes.code).toBe(0);
+      expect(liveRes.stderr).toBe('');
+      expect(liveRes.stdout).toBe('agy-deck (main) | ctx 12%\n');
+      expect(receivedId).toBe('e2e-1');
+    } finally {
+      await server.close();
+    }
+
+    const offlineUrl = await getClosedLocalhostUrl();
+    const offlineRes = await runCliProcess(
+      binPath,
+      JSON.stringify({ id: 'e2e-2', cwd: '/tmp/agy-deck' }),
+      { AGY_DECK_DAEMON_URL: offlineUrl },
+    );
+    expect(offlineRes.code).toBe(0);
+    expect(offlineRes.stderr).toBe('');
+    expect(offlineRes.stdout).toBe('agy-deck\n');
+
+    const openSockets = new Set<Socket>();
+    const slowServer = http.createServer((_req, res) => {
+      setTimeout(() => {
+        res.writeHead(200);
+        res.end('late');
+      }, 3000);
+    });
+    slowServer.on('connection', (socket) => {
+      openSockets.add(socket);
+      socket.on('close', () => openSockets.delete(socket));
+    });
+    await new Promise<void>((resolve) => {
+      slowServer.listen(0, '127.0.0.1', () => {
+        resolve();
+      });
+    });
+    const addr = slowServer.address();
+    if (!addr || typeof addr === 'string') {
+      throw new Error('Expected TCP address');
+    }
+    try {
+      const slowRes = await runCliProcess(
+        binPath,
+        JSON.stringify({ id: 'e2e-3', cwd: '/tmp/agy-deck' }),
+        { AGY_DECK_DAEMON_URL: `http://127.0.0.1:${String(addr.port)}` },
+      );
+      expect(slowRes.code).toBe(0);
+      expect(slowRes.stderr).toBe('');
+      expect(slowRes.stdout).toBe('agy-deck\n');
+      expect(slowRes.durationMs).toBeLessThan(1500);
+    } finally {
+      for (const socket of openSockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => {
+        slowServer.close(() => {
+          resolve();
+        });
+      });
+    }
+  });
+});
