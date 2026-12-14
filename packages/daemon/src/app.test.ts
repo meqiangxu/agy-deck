@@ -2,16 +2,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   API_ROUTES,
   apiErrorResponseSchema,
+  createSessionResponseSchema,
   getApprovalDecidePath,
 } from '@agy-deck/shared';
-import { createApp } from './app.js';
+import { type CreateAppOptions, createApp } from './app.js';
 import { ApprovalAbortedError, ApprovalQueue } from './approval-queue.js';
 import { DaemonDatabase } from './db.js';
+import {
+  SessionLaunchError,
+  type SessionLauncher,
+} from './session-launcher.js';
 import { DaemonStore } from './store.js';
 
 const openDbs: DaemonDatabase[] = [];
 
-function createTestApp(): {
+function createTestApp(options?: CreateAppOptions): {
   app: ReturnType<typeof createApp>;
   store: DaemonStore;
   approvalQueue: ApprovalQueue;
@@ -20,7 +25,7 @@ function createTestApp(): {
   openDbs.push(db);
   const store = new DaemonStore({ db, now: () => 1_000 });
   const approvalQueue = new ApprovalQueue({ store });
-  const app = createApp(store, approvalQueue);
+  const app = createApp(store, approvalQueue, options);
   return { app, store, approvalQueue };
 }
 
@@ -290,5 +295,85 @@ describe('createApp', () => {
       '[daemon] Unhandled HTTP error:',
       expect.any(Error),
     );
+  });
+
+  it('validates and handles POST /api/sessions', async () => {
+    const launchSession = vi.fn<SessionLauncher>((params) =>
+      Promise.resolve({
+        sessionId: 'sess-new-1',
+        cwd: params.cwd,
+        title: params.title ?? 'Derived Title',
+        pid: 1234,
+      }),
+    );
+    const { app, store } = createTestApp({ launchSession });
+
+    const invalidJsonRes = await app.request(API_ROUTES.sessions, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{invalid',
+    });
+    expect(invalidJsonRes.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await invalidJsonRes.json()).code).toBe(
+      'INVALID_JSON',
+    );
+
+    const invalidPayloadRes = await app.request(API_ROUTES.sessions, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cwd: '   ', prompt: '' }),
+    });
+    expect(invalidPayloadRes.status).toBe(400);
+    expect(
+      apiErrorResponseSchema.parse(await invalidPayloadRes.json()).code,
+    ).toBe('VALIDATION_ERROR');
+
+    launchSession.mockRejectedValueOnce(
+      new SessionLaunchError('Bad cwd', 'INVALID_CWD', 400),
+    );
+    const invalidCwdRes = await app.request(API_ROUTES.sessions, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cwd: '/missing', prompt: 'hello' }),
+    });
+    expect(invalidCwdRes.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await invalidCwdRes.json()).code).toBe(
+      'INVALID_CWD',
+    );
+
+    launchSession.mockRejectedValueOnce(
+      new SessionLaunchError('agy missing', 'LAUNCH_FAILED', 503),
+    );
+    const launchErrRes = await app.request(API_ROUTES.sessions, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cwd: '/workspace/app', prompt: 'hello' }),
+    });
+    expect(launchErrRes.status).toBe(503);
+    expect(apiErrorResponseSchema.parse(await launchErrRes.json()).code).toBe(
+      'LAUNCH_FAILED',
+    );
+
+    const okRes = await app.request(API_ROUTES.sessions, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        cwd: '/workspace/app',
+        prompt: 'Implement feature X',
+        title: 'Feature X',
+      }),
+    });
+    expect(okRes.status).toBe(201);
+    const okBody = createSessionResponseSchema.parse(await okRes.json());
+    expect(okBody.session).toMatchObject({
+      id: 'sess-new-1',
+      cwd: '/workspace/app',
+      title: 'Feature X',
+      status: 'running',
+      currentAction: 'Starting session...',
+    });
+    expect(
+      store.getSnapshot().sessions.some((s) => s.id === 'sess-new-1'),
+    ).toBe(true);
   });
 });

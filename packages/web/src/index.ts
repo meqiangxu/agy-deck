@@ -3,15 +3,28 @@ export {
   DaemonApiError,
   archiveSession,
   createDaemonApiClient,
+  createSession,
   decideApproval,
   fetchSessionDiff,
   fetchSessions,
+  postSessionHandoff,
   postSessionReply,
   seedMockData,
   type DaemonApiClient,
   type DaemonApiClientOptions,
   type SessionActionRequestOptions,
 } from './api/client.js';
+export {
+  HandoffModal,
+  type HandoffModalProps,
+  type SessionHandoffSender,
+} from './components/HandoffModal.js';
+export {
+  NewSessionModal,
+  type NewSessionModalProps,
+  type SessionCreator,
+  formatCliLaunchCommand,
+} from './components/NewSessionModal.js';
 export {
   StatusBadge,
   type StatusBadgeProps,

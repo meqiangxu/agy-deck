@@ -5,6 +5,7 @@ import {
   type ApiErrorResponse,
   type ApprovalDecideResponse,
   type ApprovalWaitResponse,
+  type CreateSessionResponse,
   type DebugMockResponse,
   type GetSessionsResponse,
   type IngestStatusResponse,
@@ -12,6 +13,7 @@ import {
   approvalDecideRequestSchema,
   approvalIdSchema,
   approvalWaitRequestSchema,
+  createSessionRequestSchema,
   ingestStatusRequestSchema,
   sessionIdSchema,
 } from '@agy-deck/shared';
@@ -22,6 +24,16 @@ import {
 } from './approval-queue.js';
 import { type DaemonStore } from './store.js';
 import { isLoopbackOrigin } from './config.js';
+import {
+  SessionLaunchError,
+  type SessionLauncher,
+  createSessionLauncher,
+} from './session-launcher.js';
+
+/** Optional dependencies for customizing `createApp`. */
+export interface CreateAppOptions {
+  launchSession?: SessionLauncher;
+}
 
 /**
  * Creates the Hono HTTP application wired to the given DaemonStore and
@@ -30,8 +42,10 @@ import { isLoopbackOrigin } from './config.js';
 export function createApp(
   store: DaemonStore,
   approvalQueue: ApprovalQueue = new ApprovalQueue({ store }),
+  options: CreateAppOptions = {},
 ): Hono {
   const app = new Hono();
+  const launchSession = options.launchSession ?? createSessionLauncher();
 
   app.use('*', async (c, next) => {
     const origin = c.req.header('origin');
@@ -210,6 +224,59 @@ export function createApp(
   app.get(API_ROUTES.sessions, (c) =>
     c.json<GetSessionsResponse>(store.getSnapshot(), 200),
   );
+
+  app.post(API_ROUTES.sessions, async (c) => {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json<ApiErrorResponse>(
+        {
+          error: 'Invalid JSON request body',
+          code: 'INVALID_JSON',
+        },
+        400,
+      );
+    }
+
+    const parsed = createSessionRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json<ApiErrorResponse>(
+        {
+          error: 'Invalid create session payload',
+          code: 'VALIDATION_ERROR',
+          details: parsed.error.flatten(),
+        },
+        400,
+      );
+    }
+
+    let launched: Awaited<ReturnType<SessionLauncher>>;
+    try {
+      launched = await launchSession(parsed.data);
+    } catch (error) {
+      if (error instanceof SessionLaunchError) {
+        return c.json<ApiErrorResponse>(
+          {
+            error: error.message,
+            code: error.code,
+          },
+          error.statusCode,
+        );
+      }
+      throw error;
+    }
+
+    const session = store.ingestStatus({
+      id: launched.sessionId,
+      cwd: launched.cwd,
+      title: launched.title,
+      status: 'running',
+      currentAction: 'Starting session...',
+    });
+
+    return c.json<CreateSessionResponse>({ ok: true, session }, 201);
+  });
 
   app.post(API_ROUTES.sessionArchive, (c) => {
     const parsedId = sessionIdSchema.safeParse(c.req.param('id'));

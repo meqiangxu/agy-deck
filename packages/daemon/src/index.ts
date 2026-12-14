@@ -1,4 +1,4 @@
-export { createApp } from './app.js';
+export { type CreateAppOptions, createApp } from './app.js';
 export {
   ApprovalAbortedError,
   ApprovalQueue,
@@ -53,6 +53,17 @@ export {
   loadProjectsCache,
 } from './projects-cache.js';
 export { type DaemonServer, createDaemonServer } from './server.js';
+export {
+  type CreateSessionLauncherOptions,
+  type LaunchSessionParams,
+  type LaunchSessionResult,
+  type SessionLaunchErrorCode,
+  type SessionLauncher,
+  SessionLaunchError,
+  createSessionLauncher,
+  deriveSessionTitle,
+  validateSessionCwd,
+} from './session-launcher.js';
 export {
   type CreatePendingApprovalInput,
   type CreatePendingApprovalResult,

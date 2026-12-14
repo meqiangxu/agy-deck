@@ -96,7 +96,9 @@ export function createDaemonServer(
     });
     schedulerRef.current = gitProbeScheduler;
 
-    const app = createApp(store, activeApprovalQueue);
+    const app = createApp(store, activeApprovalQueue, {
+      launchSession: options.launchSession,
+    });
     const httpServer = createAdaptorServer({
       fetch: app.fetch,
     }) as HttpServer;

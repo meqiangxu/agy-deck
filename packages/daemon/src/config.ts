@@ -9,6 +9,7 @@ import {
   type DaemonEndpointConfig,
   getDaemonBaseUrl,
 } from '@agy-deck/shared';
+import { type SessionLauncher } from './session-launcher.js';
 
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 1_000;
 export const DEFAULT_GIT_PROBE_TIMEOUT_MS = 3_000;
@@ -74,6 +75,7 @@ export interface DaemonServerOptions {
   gitProbeConcurrency?: number;
   approvalTimeoutMs?: number;
   now?: () => number;
+  launchSession?: SessionLauncher;
 }
 
 /** Returns the default runtime host, port, and base URL for the daemon. */

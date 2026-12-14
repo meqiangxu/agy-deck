@@ -13,6 +13,7 @@ import {
   approvalDecideResponseSchema,
   approvalResolvedEventSchema,
   approvalWaitResponseSchema,
+  createSessionResponseSchema,
   debugMockResponseSchema,
   getApprovalDecidePath,
   getSessionArchivePath,
@@ -25,6 +26,7 @@ import {
 } from '@agy-deck/shared';
 import { DaemonDatabase } from './db.js';
 import { type DaemonServer, createDaemonServer } from './server.js';
+import { type SessionLauncher } from './session-launcher.js';
 import { DaemonStore } from './store.js';
 
 interface TestContext {
@@ -2127,5 +2129,98 @@ describe('daemon integration', () => {
     expect(bodyAfterStart.session.conflictWithSessionIds).toEqual([
       'sess-main',
     ]);
+  });
+
+  it('launches a new session via POST /api/sessions, persists to SQLite, broadcasts SESSION_UPSERT, and probes git', async () => {
+    const dir = createTempDir();
+    const repoDir = path.join(dir, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init'], { cwd: repoDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], {
+      cwd: repoDir,
+      stdio: 'ignore',
+    });
+    execFileSync('git', ['config', 'user.name', 'Test User'], {
+      cwd: repoDir,
+      stdio: 'ignore',
+    });
+    fs.writeFileSync(path.join(repoDir, 'README.md'), '# Test\n', 'utf8');
+    execFileSync('git', ['add', 'README.md'], {
+      cwd: repoDir,
+      stdio: 'ignore',
+    });
+    execFileSync('git', ['commit', '-m', 'init'], {
+      cwd: repoDir,
+      stdio: 'ignore',
+    });
+
+    const dbPath = path.join(dir, 'daemon.db');
+    const launchSession = vi.fn<SessionLauncher>((params) =>
+      Promise.resolve({
+        sessionId: 'sess-created-int-1',
+        cwd: fs.realpathSync(params.cwd),
+        title: params.title ?? 'Integration New Session',
+        pid: 9999,
+      }),
+    );
+
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+      gitProbeIntervalMs: 60_000,
+      gitProbeDebounceMs: 10,
+      launchSession,
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const res = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        cwd: repoDir,
+        prompt: 'Verify integration session creation',
+        title: 'Integration New Session',
+      }),
+    });
+    expect(res.status).toBe(201);
+    const created = createSessionResponseSchema.parse(await res.json());
+    expect(created.session.id).toBe('sess-created-int-1');
+    expect(created.session.status).toBe('running');
+
+    const upsertEvent = await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-created-int-1',
+    );
+    expect(upsertEvent.type).toBe('SESSION_UPSERT');
+
+    const probedEvent = await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-created-int-1' &&
+        event.payload.repoRoot !== undefined,
+    );
+    expect(probedEvent.type).toBe('SESSION_UPSERT');
+
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      const row = db
+        .prepare('SELECT id, title, status FROM sessions WHERE id = ?')
+        .get('sess-created-int-1') as
+        { id: string; title: string; status: string } | undefined;
+      expect(row).toEqual({
+        id: 'sess-created-int-1',
+        title: 'Integration New Session',
+        status: 'running',
+      });
+    } finally {
+      db.close();
+    }
   });
 });
