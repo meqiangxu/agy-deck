@@ -1,7 +1,9 @@
 import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
-import { render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { InspectorDrawer } from '../../components/inspector/InspectorDrawer.js';
+import { dashboardStore } from '../../store/dashboard-store.js';
 import { AttentionQueue } from './AttentionQueue.js';
 
 function makeSession(overrides: Partial<SessionState> = {}): SessionState {
@@ -36,6 +38,9 @@ function makeApproval(
 }
 
 describe('AttentionQueue', () => {
+  afterEach(() => {
+    dashboardStore.getState().reset();
+  });
   it('renders nothing when there are no pending approvals or error sessions', () => {
     const { container } = render(
       <AttentionQueue
@@ -311,5 +316,239 @@ describe('AttentionQueue', () => {
 
     await user.click(screen.getByRole('button', { name: 'Archive' }));
     expect(onArchiveSession).toHaveBeenCalledWith('err-2');
+  });
+
+  it('switches focused approval card on click, approves on Enter, and falls back on removal', async () => {
+    const user = userEvent.setup();
+    const onApprove = vi.fn();
+    const a1 = makeApproval({ id: '00000000-0000-4000-8000-000000000001' });
+    const a2 = makeApproval({ id: '00000000-0000-4000-8000-000000000002' });
+
+    const { rerender } = render(
+      <AttentionQueue
+        approvals={[a1, a2]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        submittingApprovalIds={{}}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={onApprove}
+        onReject={vi.fn()}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+
+    const card1 = screen.getByTestId(`approval-card-${a1.id}`);
+    const card2 = screen.getByTestId(`approval-card-${a2.id}`);
+    expect(card1).toHaveAttribute('data-focused', 'true');
+    expect(card2).toHaveAttribute('data-focused', 'false');
+
+    await user.click(card2);
+    expect(card2).toHaveAttribute('data-focused', 'true');
+    expect(card1).toHaveAttribute('data-focused', 'false');
+
+    await user.keyboard('{Enter}');
+    expect(onApprove).toHaveBeenCalledWith(a2.id);
+
+    rerender(
+      <AttentionQueue
+        approvals={[a1]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        submittingApprovalIds={{}}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={onApprove}
+        onReject={vi.fn()}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId(`approval-card-${a1.id}`)).toHaveAttribute(
+      'data-focused',
+      'true',
+    );
+  });
+
+  it('guards against double-submit and modifier Enter keys', async () => {
+    const user = userEvent.setup();
+    const onApprove = vi.fn();
+    const onReject = vi.fn();
+    const a1 = makeApproval();
+
+    const { rerender } = render(
+      <AttentionQueue
+        approvals={[a1]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        submittingApprovalIds={{ [a1.id]: true }}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={onApprove}
+        onReject={onReject}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+
+    await user.keyboard('{Enter}');
+    expect(onApprove).not.toHaveBeenCalled();
+
+    rerender(
+      <AttentionQueue
+        approvals={[a1]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        submittingApprovalIds={{}}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={onApprove}
+        onReject={onReject}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        ctrlKey: true,
+        bubbles: true,
+      }),
+    );
+    window.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Enter',
+        metaKey: true,
+        bubbles: true,
+      }),
+    );
+    expect(onApprove).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Reject' }));
+    rerender(
+      <AttentionQueue
+        approvals={[a1]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        submittingApprovalIds={{ [a1.id]: true }}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={onApprove}
+        onReject={onReject}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+    const form = screen.getByLabelText('Rejection reason').closest('form');
+    expect(form).not.toBeNull();
+    if (form) {
+      fireEvent.submit(form);
+    }
+    expect(onReject).not.toHaveBeenCalled();
+  });
+
+  it('closes Reject input on Escape without closing open InspectorDrawer', async () => {
+    const user = userEvent.setup();
+    const session = makeSession();
+    const approval = makeApproval();
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [session], approvals: [approval] },
+      });
+      dashboardStore.getState().openInspector(session.id, 'activity');
+    });
+
+    render(
+      <div>
+        <AttentionQueue
+          approvals={[approval]}
+          errorSessions={[]}
+          sessionsById={new Map([[session.id, session]])}
+          submittingApprovalIds={{}}
+          approvalErrors={{}}
+          archivingSessionIds={{}}
+          archiveErrors={{}}
+          onApprove={vi.fn()}
+          onReject={vi.fn()}
+          onSelectSession={vi.fn()}
+          onArchiveSession={vi.fn()}
+        />
+        <InspectorDrawer />
+      </div>,
+    );
+
+    expect(
+      screen.getByRole('dialog', { name: 'Session Inspector' }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Reject' }));
+    const input = screen.getByLabelText('Rejection reason');
+    input.focus();
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByLabelText('Rejection reason')).not.toBeInTheDocument();
+    expect(dashboardStore.getState().selectedSessionId).toBe(session.id);
+    expect(
+      screen.getByRole('dialog', { name: 'Session Inspector' }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders ErrorSessionCard archiving state, error alert, branch, fallbacks, and ApprovalCard Cancel/title click', async () => {
+    const user = userEvent.setup();
+    const onSelectSession = vi.fn();
+    const session = makeSession({ id: 's-1', title: 'Parent Session' });
+    const approval = makeApproval({ sessionId: session.id });
+    const errSession = makeSession({
+      id: 'err-fallback',
+      title: '   ',
+      currentAction: '   ',
+      branch: 'fix/crash',
+      status: 'error',
+    });
+
+    render(
+      <AttentionQueue
+        approvals={[approval]}
+        errorSessions={[errSession]}
+        sessionsById={
+          new Map([
+            [session.id, session],
+            [errSession.id, errSession],
+          ])
+        }
+        submittingApprovalIds={{}}
+        approvalErrors={{}}
+        archivingSessionIds={{ [errSession.id]: true }}
+        archiveErrors={{ [errSession.id]: 'Archive failed' }}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onSelectSession={onSelectSession}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Parent Session' }));
+    expect(onSelectSession).toHaveBeenCalledWith('s-1');
+
+    await user.click(screen.getByRole('button', { name: 'Reject' }));
+    expect(screen.getByLabelText('Rejection reason')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByLabelText('Rejection reason')).not.toBeInTheDocument();
+
+    const errCard = screen.getByTestId('error-session-card-err-fallback');
+    expect(errCard).toHaveTextContent('err-fallback');
+    expect(errCard).toHaveTextContent('fix/crash');
+    expect(errCard).toHaveTextContent('Session encountered an error');
+    expect(screen.getByRole('alert')).toHaveTextContent('Archive failed');
+    expect(screen.getByRole('button', { name: 'Archive' })).toBeDisabled();
   });
 });

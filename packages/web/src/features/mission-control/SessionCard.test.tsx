@@ -243,4 +243,56 @@ describe('SessionCard', () => {
     );
     expect(screen.getByRole('button', { name: 'Archive' })).toBeDisabled();
   });
+
+  it('renders archiveError alert, all status badges, and blank fallbacks', () => {
+    const statuses: Array<{
+      status: SessionState['status'];
+      label: string;
+    }> = [
+      { status: 'blocked', label: 'Blocked' },
+      { status: 'error', label: 'Error' },
+      { status: 'idle', label: 'Idle' },
+      { status: 'done', label: 'Done' },
+      { status: 'archived', label: 'Archived' },
+    ];
+
+    const { rerender } = render(
+      <SessionCard
+        session={makeSession({
+          id: 'fallback-id',
+          title: '   ',
+          currentAction: '   ',
+          status: 'blocked',
+        })}
+        conflictTitles={[]}
+        isSelected={false}
+        isArchiving={false}
+        archiveError="Archive failed"
+        onSelect={vi.fn()}
+        onOpenDiff={vi.fn()}
+        onHandoff={vi.fn()}
+        onArchive={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('fallback-id')).toBeInTheDocument();
+    expect(screen.getByText('No active action')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent('Archive failed');
+
+    for (const item of statuses) {
+      rerender(
+        <SessionCard
+          session={makeSession({ status: item.status })}
+          conflictTitles={[]}
+          isSelected={false}
+          isArchiving={false}
+          onSelect={vi.fn()}
+          onOpenDiff={vi.fn()}
+          onHandoff={vi.fn()}
+          onArchive={vi.fn()}
+        />,
+      );
+      expect(screen.getByText(item.label)).toBeInTheDocument();
+    }
+  });
 });

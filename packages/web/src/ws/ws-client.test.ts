@@ -62,6 +62,32 @@ describe('computeReconnectDelayMs', () => {
     expect(computeReconnectDelayMs(3, opts)).toBe(4000);
     expect(computeReconnectDelayMs(4, opts)).toBe(4000);
   });
+
+  it('clamps negative attempts and applies symmetric jitter within maxDelayMs', () => {
+    expect(computeReconnectDelayMs(-1, { jitterRatio: 0 })).toBe(500);
+    expect(computeReconnectDelayMs(0)).toBeGreaterThanOrEqual(400);
+    expect(computeReconnectDelayMs(0)).toBeLessThanOrEqual(600);
+
+    const jitterOpts = {
+      initialDelayMs: 1000,
+      maxDelayMs: 5000,
+      backoffFactor: 2,
+      jitterRatio: 0.2,
+    };
+
+    expect(computeReconnectDelayMs(0, { ...jitterOpts, random: () => 0 })).toBe(
+      800,
+    );
+    expect(
+      computeReconnectDelayMs(0, { ...jitterOpts, random: () => 0.5 }),
+    ).toBe(1000);
+    expect(computeReconnectDelayMs(0, { ...jitterOpts, random: () => 1 })).toBe(
+      1200,
+    );
+    expect(
+      computeReconnectDelayMs(10, { ...jitterOpts, random: () => 1 }),
+    ).toBe(5000);
+  });
 });
 
 describe('DaemonWsClient', () => {
@@ -71,6 +97,7 @@ describe('DaemonWsClient', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it('transitions statuses and reconnects with exponential backoff', () => {
@@ -267,5 +294,160 @@ describe('DaemonWsClient', () => {
     // Late events on stopped socket are ignored
     firstSocket?.emitOpen();
     expect(statuses.at(-1)).toBe('disconnected');
+  });
+
+  it('uses defaultCreateWebSocket adapter and forwards lifecycle events', () => {
+    const created: Array<{
+      url: string;
+      readyState: number;
+      closeCalls: Array<{ code?: number; reason?: string }>;
+      onopen: ((event: unknown) => void) | null;
+      onmessage: ((event: { data: unknown }) => void) | null;
+      onerror: ((event: unknown) => void) | null;
+      onclose: ((event: unknown) => void) | null;
+    }> = [];
+
+    class GlobalMockWs {
+      url: string;
+      readyState = 0;
+      closeCalls: Array<{ code?: number; reason?: string }> = [];
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      onclose: ((event: unknown) => void) | null = null;
+
+      constructor(url: string) {
+        this.url = url;
+        created.push(this);
+      }
+
+      close(code?: number, reason?: string): void {
+        this.closeCalls.push({ code, reason });
+        this.readyState = 3;
+      }
+    }
+
+    vi.stubGlobal('WebSocket', GlobalMockWs);
+
+    const events: WsEvent[] = [];
+    const errors: string[] = [];
+    const statuses: ConnectionStatus[] = [];
+    const client = new DaemonWsClient({
+      url: 'ws://127.0.0.1:4099/ws',
+      onEvent: (event) => events.push(event),
+      onStatusChange: (status) => statuses.push(status),
+      onError: (message) => errors.push(message),
+    });
+
+    client.start();
+    client.start();
+    expect(created).toHaveLength(1);
+    const ws = created[0];
+    expect(ws?.url).toBe('ws://127.0.0.1:4099/ws');
+
+    ws?.onopen?.({});
+    expect(statuses).toEqual(['connecting', 'connected']);
+
+    ws?.onmessage?.({
+      data: JSON.stringify({
+        type: 'INIT_STATE',
+        payload: { sessions: [], approvals: [] },
+      }),
+    });
+    expect(events).toHaveLength(1);
+
+    ws?.onerror?.({});
+    expect(errors).toEqual(['WebSocket connection error']);
+
+    client.stop();
+    expect(ws?.closeCalls).toEqual([{ code: 1000, reason: 'Client stopped' }]);
+    expect(statuses.at(-1)).toBe('disconnected');
+
+    ws?.onclose?.({});
+    expect(statuses.at(-1)).toBe('disconnected');
+  });
+
+  it('handles createWebSocket throw, onerror, onEvent throw, and close error', () => {
+    const sockets: FakeWebSocket[] = [];
+    const errors: string[] = [];
+    const statuses: ConnectionStatus[] = [];
+    let attempt = 0;
+    let shouldThrowOnEvent: 'error' | 'string' | null = null;
+
+    const client = new DaemonWsClient({
+      url: 'ws://127.0.0.1:4099/ws',
+      initialDelayMs: 100,
+      jitterRatio: 0,
+      onEvent: () => {
+        if (shouldThrowOnEvent === 'error') {
+          throw new Error('handler boom');
+        }
+        if (shouldThrowOnEvent === 'string') {
+          // eslint-disable-next-line @typescript-eslint/only-throw-error
+          throw 'non-error boom';
+        }
+      },
+      onStatusChange: (status) => statuses.push(status),
+      onError: (message) => errors.push(message),
+      createWebSocket: (url) => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error('connect failed');
+        }
+        if (attempt === 2) {
+          // eslint-disable-next-line @typescript-eslint/only-throw-error
+          throw 'string failure';
+        }
+        const ws = new FakeWebSocket(url);
+        ws.close = () => {
+          throw new Error('close failed');
+        };
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    client.start();
+    expect(errors).toEqual(['connect failed']);
+    expect(statuses.at(-1)).toBe('disconnected');
+    expect(client.getReconnectAttempt()).toBe(1);
+
+    vi.advanceTimersByTime(100);
+    expect(errors).toEqual(['connect failed', 'Failed to create WebSocket']);
+    expect(client.getReconnectAttempt()).toBe(2);
+
+    vi.advanceTimersByTime(200);
+    expect(sockets).toHaveLength(1);
+    const active = sockets[0];
+    active?.emitOpen();
+    expect(client.getReconnectAttempt()).toBe(0);
+
+    active?.emitError();
+    expect(errors.at(-1)).toBe('WebSocket connection error');
+
+    shouldThrowOnEvent = 'error';
+    active?.emitMessage(
+      JSON.stringify({
+        type: 'INIT_STATE',
+        payload: { sessions: [], approvals: [] },
+      }),
+    );
+    expect(errors.at(-1)).toBe('handler boom');
+
+    shouldThrowOnEvent = 'string';
+    active?.emitMessage(
+      JSON.stringify({
+        type: 'INIT_STATE',
+        payload: { sessions: [], approvals: [] },
+      }),
+    );
+    expect(errors.at(-1)).toBe('Error handling WS event');
+
+    client.stop();
+    expect(statuses.at(-1)).toBe('disconnected');
+
+    // Stale socket error is ignored after stop
+    active?.emitError();
+    expect(errors.at(-1)).toBe('Error handling WS event');
   });
 });

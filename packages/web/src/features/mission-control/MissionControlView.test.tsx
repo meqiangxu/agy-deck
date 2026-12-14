@@ -258,4 +258,59 @@ describe('MissionControlView integration', () => {
 
     expect(screen.queryByTestId('session-card-s1')).not.toBeInTheDocument();
   });
+
+  it('opens and dismisses the handoff banner with blank title fallback', async () => {
+    const user = userEvent.setup();
+    const s1 = makeSession({ id: 's-handoff', title: '   ' });
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [s1], approvals: [] },
+      });
+    });
+
+    render(<MissionControlView />);
+
+    await user.click(screen.getByRole('button', { name: 'Handoff' }));
+    const banner = screen.getByRole('status');
+    expect(banner).toHaveTextContent(
+      'Handoff requested for session s-handoff.',
+    );
+
+    await user.click(within(banner).getByRole('button', { name: 'Dismiss' }));
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(dashboardStore.getState().handoffSessionId).toBeNull();
+  });
+
+  it('renders empty state and all-archived repo grouping state', async () => {
+    const user = userEvent.setup();
+    render(<MissionControlView />);
+
+    expect(
+      screen.getByText('No active Antigravity sessions'),
+    ).toBeInTheDocument();
+
+    const archived = makeSession({
+      id: 's-arch',
+      title: 'Archived Repo Session',
+      status: 'archived',
+      repoRoot: '/workspace/app-a',
+    });
+
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'INIT_STATE',
+        payload: { sessions: [archived], approvals: [] },
+      });
+      dashboardStore.getState().setMissionControlGroupBy('repo');
+    });
+
+    expect(screen.getByText('All sessions are archived')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Show Archived (1)' }));
+    expect(
+      screen.getByTestId('repo-group-/workspace/app-a'),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('session-card-s-arch')).toBeInTheDocument();
+  });
 });
