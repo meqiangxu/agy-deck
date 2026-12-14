@@ -4,7 +4,8 @@ export const DEFAULT_MAX_STDIN_BYTES = 1024 * 1024;
 
 /**
  * Reads stdin up to {@link maxBytes}, returning `''` immediately for TTYs,
- * oversized inputs, stream errors, or abort signals.
+ * oversized inputs, ended/destroyed/closed streams, premature close, stream
+ * errors, or abort signals.
  */
 export async function readStdin(
   stdin: Readable,
@@ -14,7 +15,10 @@ export async function readStdin(
   if (
     (stdin as { isTTY?: boolean }).isTTY === true ||
     maxBytes <= 0 ||
-    signal?.aborted === true
+    signal?.aborted === true ||
+    stdin.readableEnded ||
+    stdin.destroyed ||
+    stdin.closed
   ) {
     return '';
   }
@@ -28,6 +32,7 @@ export async function readStdin(
       stdin.off('data', onData);
       stdin.off('end', onEnd);
       stdin.off('error', onError);
+      stdin.off('close', onClose);
       signal?.removeEventListener('abort', onAbort);
     };
 
@@ -66,9 +71,14 @@ export async function readStdin(
       finish('');
     };
 
-    stdin.on('data', onData);
+    const onClose = (): void => {
+      finish('');
+    };
+
     stdin.on('end', onEnd);
     stdin.on('error', onError);
+    stdin.on('close', onClose);
     signal?.addEventListener('abort', onAbort, { once: true });
+    stdin.on('data', onData);
   });
 }

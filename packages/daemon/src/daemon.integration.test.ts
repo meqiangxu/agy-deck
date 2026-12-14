@@ -1931,4 +1931,201 @@ describe('daemon integration', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('prevents non-git repoRoot oscillation and preserves hydrated worktree state across restart', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const missingCache = path.join(dir, 'missing-projects.json');
+    const nonGitDir = path.join(dir, 'plain-dir');
+    const mainRepo = path.join(dir, 'main-repo');
+    const worktreeRepo = path.join(dir, 'wt-feature');
+    fs.mkdirSync(nonGitDir);
+    fs.mkdirSync(mainRepo);
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test Author',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test Author',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo, env: gitEnv });
+    fs.mkdirSync(path.join(mainRepo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(mainRepo, 'src', 'shared.ts'),
+      'export const v = 1;\n',
+    );
+    execFileSync('git', ['add', '.'], { cwd: mainRepo, env: gitEnv });
+    execFileSync('git', ['commit', '-m', 'init'], {
+      cwd: mainRepo,
+      env: gitEnv,
+    });
+    execFileSync(
+      'git',
+      ['worktree', 'add', '-b', 'feat/restart', worktreeRepo],
+      { cwd: mainRepo, env: gitEnv },
+    );
+    fs.writeFileSync(
+      path.join(mainRepo, 'src', 'shared.ts'),
+      'export const v = 2;\n',
+    );
+    fs.writeFileSync(
+      path.join(worktreeRepo, 'src', 'shared.ts'),
+      'export const v = 3;\n',
+    );
+    const canonicalMain = fs.realpathSync(mainRepo);
+
+    const server1 = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: missingCache,
+      gitProbeIntervalMs: 60_000,
+      gitProbeDebounceMs: 10,
+    });
+    ctx.servers.push(server1);
+    const info1 = await server1.start();
+
+    const { ws, nextEvent } = connectWs(info1.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    // Ingest non-Git session with workspace.project_dir as repoRoot.
+    const plainRes1 = await fetch(
+      `${info1.baseUrl}${API_ROUTES.ingestStatus}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'sess-plain',
+          cwd: nonGitDir,
+          repoRoot: nonGitDir,
+          status: 'running',
+        }),
+      },
+    );
+    expect(plainRes1.status).toBe(200);
+
+    // Wait for scheduled not_git probe to clear repoRoot.
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-plain' &&
+        event.payload.repoRoot === undefined,
+    );
+
+    // Subsequent status-reporter heartbeat keeps repoRoot undefined.
+    const plainRes2 = await fetch(
+      `${info1.baseUrl}${API_ROUTES.ingestStatus}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'sess-plain',
+          cwd: nonGitDir,
+          repoRoot: nonGitDir,
+          status: 'running',
+          currentAction: 'Editing notes',
+        }),
+      },
+    );
+    expect(plainRes2.status).toBe(200);
+    const plainBody2 = ingestStatusResponseSchema.parse(await plainRes2.json());
+    expect(plainBody2.session.repoRoot).toBeUndefined();
+
+    const hbUpsert = sessionUpsertEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'SESSION_UPSERT' &&
+          event.payload.id === 'sess-plain' &&
+          event.payload.currentAction === 'Editing notes',
+      ),
+    );
+    expect(hbUpsert.payload.repoRoot).toBeUndefined();
+
+    // Next probe on nonGitDir is a no-op with zero extra SESSION_UPSERT events.
+    const extraUpserts: WsEvent[] = [];
+    const onMessage = (data: WebSocket.RawData): void => {
+      const text = Buffer.isBuffer(data)
+        ? data.toString('utf8')
+        : Array.isArray(data)
+          ? Buffer.concat(data).toString('utf8')
+          : Buffer.from(data).toString('utf8');
+      const parsed = wsEventSchema.parse(JSON.parse(text));
+      if (parsed.type === 'SESSION_UPSERT') {
+        extraUpserts.push(parsed);
+      }
+    };
+    ws.on('message', onMessage);
+    const probeChanged = await server1.gitProbeScheduler.probeCwd(nonGitDir);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    ws.off('message', onMessage);
+    expect(probeChanged).toEqual([]);
+    expect(extraUpserts).toEqual([]);
+
+    // Ingest main + linked worktree sessions and wait for conflict probing.
+    for (const payload of [
+      { id: 'sess-main', cwd: mainRepo },
+      { id: 'sess-wt', cwd: worktreeRepo },
+    ]) {
+      const res = await fetch(`${info1.baseUrl}${API_ROUTES.ingestStatus}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-wt' &&
+        event.payload.repoRoot === canonicalMain &&
+        event.payload.conflictWithSessionIds.includes('sess-main'),
+    );
+
+    await server1.stop();
+
+    // Restart: hydrate into server2 and check early heartbeat before start().
+    const server2 = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: missingCache,
+      gitProbeIntervalMs: 60_000,
+      gitProbeDebounceMs: 10,
+    });
+    ctx.servers.push(server2);
+
+    const earlyHeartbeat = server2.store.ingestStatus({
+      id: 'sess-wt',
+      cwd: worktreeRepo,
+      repoRoot: worktreeRepo,
+      status: 'running',
+    });
+    expect(earlyHeartbeat.repoRoot).toBe(canonicalMain);
+    expect(earlyHeartbeat.conflictWithSessionIds).toEqual(['sess-main']);
+
+    const info2 = await server2.start();
+    const resAfterStart = await fetch(
+      `${info2.baseUrl}${API_ROUTES.ingestStatus}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          id: 'sess-wt',
+          cwd: worktreeRepo,
+          repoRoot: worktreeRepo,
+          status: 'running',
+        }),
+      },
+    );
+    expect(resAfterStart.status).toBe(200);
+    const bodyAfterStart = ingestStatusResponseSchema.parse(
+      await resAfterStart.json(),
+    );
+    expect(bodyAfterStart.session.repoRoot).toBe(canonicalMain);
+    expect(bodyAfterStart.session.conflictWithSessionIds).toEqual([
+      'sess-main',
+    ]);
+  });
 });

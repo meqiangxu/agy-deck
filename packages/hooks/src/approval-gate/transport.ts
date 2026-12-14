@@ -56,14 +56,15 @@ export function resolveApprovalEndpoint(options?: {
 }
 
 /**
- * Resolves the approval-wait HTTP timeout in milliseconds, falling back to
- * {@link DEFAULT_APPROVAL_TIMEOUT_MS} when unset or invalid.
+ * Resolves an explicitly configured approval-wait timeout in milliseconds from
+ * options, environment variables, or a parsed payload fallback, returning
+ * `undefined` when none is configured so the daemon's own default applies.
  */
-export function resolveApprovalTimeoutMs(options?: {
+export function resolveExplicitApprovalTimeoutMs(options?: {
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   fallbackTimeoutMs?: number;
-}): number {
+}): number | undefined {
   if (
     options?.timeoutMs !== undefined &&
     Number.isFinite(options.timeoutMs) &&
@@ -74,9 +75,12 @@ export function resolveApprovalTimeoutMs(options?: {
 
   const rawEnv = (options?.env ?? process.env).AGY_DECK_APPROVAL_TIMEOUT_MS;
   if (rawEnv !== undefined) {
-    const parsed = Number(rawEnv.trim());
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return Math.max(1, Math.floor(parsed));
+    const trimmed = rawEnv.trim();
+    if (trimmed.length > 0) {
+      const parsed = Number(trimmed);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return Math.max(1, Math.floor(parsed));
+      }
     }
   }
 
@@ -88,7 +92,21 @@ export function resolveApprovalTimeoutMs(options?: {
     return Math.max(1, Math.floor(options.fallbackTimeoutMs));
   }
 
-  return DEFAULT_APPROVAL_TIMEOUT_MS;
+  return undefined;
+}
+
+/**
+ * Resolves the approval-wait HTTP timeout in milliseconds, falling back to
+ * {@link DEFAULT_APPROVAL_TIMEOUT_MS} when unset or invalid.
+ */
+export function resolveApprovalTimeoutMs(options?: {
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  fallbackTimeoutMs?: number;
+}): number {
+  return (
+    resolveExplicitApprovalTimeoutMs(options) ?? DEFAULT_APPROVAL_TIMEOUT_MS
+  );
 }
 
 /**
@@ -171,7 +189,10 @@ export async function requestApprovalFromDaemon(
     maxResponseBytes?: number;
   },
 ): Promise<ApprovalTransportResult> {
-  if (options?.signal?.aborted === true) {
+  const signal = options?.signal;
+  const isAborted = (): boolean => signal?.aborted === true;
+
+  if (isAborted()) {
     return { ok: false, aborted: true };
   }
 
@@ -195,6 +216,9 @@ export async function requestApprovalFromDaemon(
   let requester: typeof http.request;
   if (targetUrl.protocol === 'https:') {
     const httpsModule = await import('node:https');
+    if (isAborted()) {
+      return { ok: false, aborted: true };
+    }
     requester = httpsModule.default.request;
   } else if (targetUrl.protocol === 'http:') {
     requester = http.request;
@@ -207,7 +231,7 @@ export async function requestApprovalFromDaemon(
     };
   }
 
-  const configuredTimeoutMs = resolveApprovalTimeoutMs({
+  const explicitTimeoutMs = resolveExplicitApprovalTimeoutMs({
     ...(options?.timeoutMs !== undefined
       ? { timeoutMs: options.timeoutMs }
       : {}),
@@ -219,14 +243,19 @@ export async function requestApprovalFromDaemon(
   const maxResponseBytes =
     options?.maxResponseBytes ?? DEFAULT_MAX_APPROVAL_RESPONSE_BYTES;
 
-  const payloadTimeoutMs = Math.min(
-    configuredTimeoutMs,
-    DEFAULT_APPROVAL_TIMEOUT_MS,
+  const payloadTimeoutMs =
+    explicitTimeoutMs !== undefined
+      ? Math.min(explicitTimeoutMs, DEFAULT_APPROVAL_TIMEOUT_MS)
+      : undefined;
+  const transportTimeoutMs = computeTransportTimeoutMs(
+    payloadTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS,
   );
-  const transportTimeoutMs = computeTransportTimeoutMs(payloadTimeoutMs);
   const requestPayload: ApprovalWaitRequest = {
-    ...payload,
-    timeoutMs: payloadTimeoutMs,
+    sessionId: payload.sessionId,
+    cwd: payload.cwd,
+    toolName: payload.toolName,
+    toolInput: payload.toolInput,
+    ...(payloadTimeoutMs !== undefined ? { timeoutMs: payloadTimeoutMs } : {}),
   };
   const body = JSON.stringify(requestPayload);
 
@@ -245,18 +274,18 @@ export async function requestApprovalFromDaemon(
     };
 
     const onAbort = (): void => {
-      req?.destroy();
       finish({ ok: false, aborted: true });
+      req?.destroy();
     };
 
     const timer = setTimeout(() => {
-      req?.destroy();
       finish({
         ok: false,
         aborted: false,
         code: 'timeout',
         reason: `Approval request timed out after ${String(transportTimeoutMs)}ms`,
       });
+      req?.destroy();
     }, transportTimeoutMs);
 
     options?.signal?.addEventListener('abort', onAbort, { once: true });
@@ -293,13 +322,13 @@ export async function requestApprovalFromDaemon(
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             totalBytes += buf.length;
             if (totalBytes > maxResponseBytes) {
-              req?.destroy();
               finish({
                 ok: false,
                 aborted: false,
                 code: 'invalid_response',
                 reason: 'Daemon approval response exceeded maximum size',
               });
+              req?.destroy();
               return;
             }
             chunks.push(buf);

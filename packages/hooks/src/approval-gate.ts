@@ -9,7 +9,7 @@ import {
 import {
   requestApprovalFromDaemon,
   resolveApprovalEndpoint,
-  resolveApprovalTimeoutMs,
+  resolveExplicitApprovalTimeoutMs,
 } from './approval-gate/transport.js';
 import {
   type ApprovalGateOptions,
@@ -33,6 +33,7 @@ export {
   requestApprovalFromDaemon,
   resolveApprovalEndpoint,
   resolveApprovalTimeoutMs,
+  resolveExplicitApprovalTimeoutMs,
 } from './approval-gate/transport.js';
 export {
   APPROVAL_FALLBACK_MODES,
@@ -109,25 +110,23 @@ export async function runApprovalGate(
 
   const isAborted = (): boolean => signal?.aborted === true;
 
+  const buildAbortedResult = (
+    request: ApprovalGateResult['request'],
+  ): ApprovalGateResult => ({
+    outcome: 'aborted',
+    output: null,
+    stdoutText: '',
+    request,
+    fallbackMode,
+  });
+
   if (isAborted()) {
-    return {
-      outcome: 'aborted',
-      output: null,
-      stdoutText: '',
-      request: null,
-      fallbackMode,
-    };
+    return buildAbortedResult(null);
   }
 
   const rawInput = await readStdin(stdin, maxStdinBytes, signal);
   if (isAborted()) {
-    return {
-      outcome: 'aborted',
-      output: null,
-      stdoutText: '',
-      request: null,
-      fallbackMode,
-    };
+    return buildAbortedResult(null);
   }
 
   const request = parseApprovalInput(rawInput, cwd);
@@ -139,7 +138,7 @@ export async function runApprovalGate(
     ...(options?.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
     env,
   });
-  const timeoutMs = resolveApprovalTimeoutMs({
+  const explicitTimeoutMs = resolveExplicitApprovalTimeoutMs({
     ...(options?.timeoutMs !== undefined
       ? { timeoutMs: options.timeoutMs }
       : {}),
@@ -153,25 +152,29 @@ export async function runApprovalGate(
   try {
     transportResult = await transport(request, {
       endpoint,
-      timeoutMs,
+      env,
+      ...(explicitTimeoutMs !== undefined
+        ? { timeoutMs: explicitTimeoutMs }
+        : {}),
       ...(signal !== undefined ? { signal } : {}),
     });
   } catch {
+    if (isAborted()) {
+      return buildAbortedResult(request);
+    }
     return emitFallback(
       request,
       'Approval transport threw an unexpected error',
     );
   }
 
+  if (isAborted()) {
+    return buildAbortedResult(request);
+  }
+
   if (!transportResult.ok) {
-    if (transportResult.aborted || isAborted()) {
-      return {
-        outcome: 'aborted',
-        output: null,
-        stdoutText: '',
-        request,
-        fallbackMode,
-      };
+    if (transportResult.aborted) {
+      return buildAbortedResult(request);
     }
     return emitFallback(request, transportResult.reason);
   }

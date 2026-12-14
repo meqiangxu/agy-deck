@@ -54,7 +54,11 @@ interface PendingResolverEntry {
 }
 
 function validateDefaultTimeoutMs(value: number): number {
-  if (!Number.isInteger(value) || value < 1) {
+  if (
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > DEFAULT_APPROVAL_TIMEOUT_MS
+  ) {
     throw new RangeError(`Invalid defaultTimeoutMs: ${String(value)}`);
   }
   return value;
@@ -224,11 +228,8 @@ export class ApprovalQueue {
    */
   expireOrphanedApprovals(reason = 'Daemon restarted'): number {
     let expiredCount = 0;
-    for (const approval of this.store.getSnapshot().approvals) {
-      if (
-        approval.status === 'pending' &&
-        !this.pendingResolvers.has(approval.id)
-      ) {
+    for (const approval of this.store.getPendingApprovals()) {
+      if (!this.pendingResolvers.has(approval.id)) {
         const result = this.store.resolveApproval(approval.id, {
           status: 'timeout',
           reason,

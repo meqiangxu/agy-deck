@@ -641,15 +641,18 @@ describe('runApprovalGate & requestApprovalFromDaemon integration', () => {
     }
   });
 
-  it('preserves timeout precedence options > env > payload > default', async () => {
+  it('preserves timeout precedence options > env > payload > omitted', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
     const capturedTimeouts: number[] = [];
     const server = await startHttpServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on('data', (chunk: Buffer) => chunks.push(chunk));
       req.on('end', () => {
-        const parsed = approvalWaitRequestSchema.parse(
-          JSON.parse(Buffer.concat(chunks).toString('utf8')),
-        );
+        const rawJson = JSON.parse(
+          Buffer.concat(chunks).toString('utf8'),
+        ) as Record<string, unknown>;
+        capturedBodies.push(rawJson);
+        const parsed = approvalWaitRequestSchema.parse(rawJson);
         capturedTimeouts.push(parsed.timeoutMs ?? -1);
         const delayMs = parsed.timeoutMs === 120 ? 60 : 5;
         setTimeout(() => {
@@ -730,6 +733,38 @@ describe('runApprovalGate & requestApprovalFromDaemon integration', () => {
       );
       expect(r6.ok).toBe(true);
       expect(capturedTimeouts.at(-1)).toBe(DEFAULT_APPROVAL_TIMEOUT_MS);
+
+      // 7. Omits timeoutMs when no option, env, or payload timeout is set,
+      // even if process.env is stubbed while env: {} is passed.
+      vi.stubEnv('AGY_DECK_APPROVAL_TIMEOUT_MS', '999');
+      try {
+        const r7 = await requestApprovalFromDaemon(payload, {
+          endpoint,
+          env: {},
+        });
+        expect(r7.ok).toBe(true);
+        const r7Body = capturedBodies.at(-1);
+        expect(r7Body).toBeDefined();
+        if (r7Body) {
+          expect(Object.hasOwn(r7Body, 'timeoutMs')).toBe(false);
+        }
+
+        const gateUnsetOut = createCaptureWritable();
+        const gateUnsetRes = await runApprovalGate({
+          stdin: createStdinStream(JSON.stringify(payload)),
+          stdout: gateUnsetOut.stream,
+          baseUrl: server.baseUrl,
+          env: {},
+        });
+        expect(gateUnsetRes.outcome).toBe('decided');
+        const gateUnsetBody = capturedBodies.at(-1);
+        expect(gateUnsetBody).toBeDefined();
+        if (gateUnsetBody) {
+          expect(Object.hasOwn(gateUnsetBody, 'timeoutMs')).toBe(false);
+        }
+      } finally {
+        vi.unstubAllEnvs();
+      }
     } finally {
       await stopHttpServer(server.server);
     }
@@ -1297,5 +1332,106 @@ describe('runApprovalGate edge cases', () => {
         '{"decision":"deny","reason":"Approval transport threw an unexpected error"}\n',
       );
     }
+  });
+
+  it('returns aborted without stdout when signal aborts around transport', async () => {
+    const payload = JSON.stringify({
+      sessionId: 'sess-abort-race',
+      cwd: '/tmp/app',
+      toolName: 'run_command',
+      toolInput: { command: 'ls' },
+    });
+
+    for (const mode of ['allow', 'deny'] as const) {
+      const rejectCtrl = new AbortController();
+      const rejectOut = createCaptureWritable();
+      const rejectRes = await runApprovalGate({
+        stdin: createStdinStream(payload),
+        stdout: rejectOut.stream,
+        env: { AGY_DECK_APPROVAL_FALLBACK: mode },
+        signal: rejectCtrl.signal,
+        transport: () => {
+          rejectCtrl.abort();
+          return Promise.reject(new Error('AbortError'));
+        },
+      });
+      expect(rejectRes).toMatchObject({
+        outcome: 'aborted',
+        output: null,
+        stdoutText: '',
+        fallbackMode: mode,
+      });
+      expect(rejectRes.request?.sessionId).toBe('sess-abort-race');
+      expect(rejectOut.readText()).toBe('');
+    }
+
+    const syncCtrl = new AbortController();
+    const syncOut = createCaptureWritable();
+    const syncRes = await runApprovalGate({
+      stdin: createStdinStream(payload),
+      stdout: syncOut.stream,
+      env: { AGY_DECK_APPROVAL_FALLBACK: 'deny' },
+      signal: syncCtrl.signal,
+      transport: () => {
+        syncCtrl.abort();
+        throw new Error('aborted synchronously');
+      },
+    });
+    expect(syncRes).toMatchObject({
+      outcome: 'aborted',
+      output: null,
+      stdoutText: '',
+      fallbackMode: 'deny',
+    });
+    expect(syncOut.readText()).toBe('');
+
+    const resolveCtrl = new AbortController();
+    const resolveOut = createCaptureWritable();
+    const resolveRes = await runApprovalGate({
+      stdin: createStdinStream(payload),
+      stdout: resolveOut.stream,
+      signal: resolveCtrl.signal,
+      transport: () => {
+        resolveCtrl.abort();
+        return Promise.resolve({
+          ok: true,
+          response: {
+            approvalId: randomUUID(),
+            status: 'approved',
+            decision: 'allow',
+          },
+        });
+      },
+    });
+    expect(resolveRes).toMatchObject({
+      outcome: 'aborted',
+      output: null,
+      stdoutText: '',
+      fallbackMode: 'allow',
+    });
+    expect(resolveOut.readText()).toBe('');
+  });
+
+  it('falls back when stdin is destroyed mid-read without end', async () => {
+    const stdin = new PassThrough();
+    const stdout = createCaptureWritable();
+    const transport = vi.fn();
+
+    const gatePromise = runApprovalGate({
+      stdin,
+      stdout: stdout.stream,
+      env: { AGY_DECK_APPROVAL_FALLBACK: 'deny' },
+      transport,
+    });
+    stdin.write('{"sessionId":"partial"');
+    stdin.destroy();
+
+    const result = await gatePromise;
+    expect(result.outcome).toBe('fallback');
+    expect(result.reason).toBe('Invalid or empty PreToolUse hook payload');
+    expect(transport).not.toHaveBeenCalled();
+    expect(
+      hookDecisionOutputSchema.parse(JSON.parse(stdout.readText())),
+    ).toMatchObject({ decision: 'deny' });
   });
 });

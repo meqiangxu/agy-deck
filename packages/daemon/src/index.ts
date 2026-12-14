@@ -22,6 +22,7 @@ export {
 export {
   DEFAULT_MAX_ACTIVITY_PER_SESSION,
   DEFAULT_MAX_ACTIVITY_TOTAL,
+  DEFAULT_MAX_RESOLVED_APPROVALS,
   type ActivityLogEntry,
   type DaemonDatabaseOptions,
   DaemonDatabase,
@@ -42,7 +43,6 @@ export {
   type GitWorktreeInfo,
   type ParsedGitStatus,
   type ProbeGitOptions,
-  parseGitStatusPorcelain,
   parseGitStatusPorcelainV2,
   parseGitWorktreeList,
   probeGitDirectory,

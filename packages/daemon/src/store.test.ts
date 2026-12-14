@@ -920,7 +920,7 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
     expect(archivedIds).toEqual(['s1', 's2']);
   });
 
-  it('preserves probed repoRoot across status-reporter heartbeats and resets on non-git/cwd change/hydrate', () => {
+  it('preserves probed Git state across heartbeats and hydrate, resetting on cwd change', () => {
     const { store, db, events, projectsCachePath, advanceTime } =
       createStore(1_000);
     store.hydrate(projectsCachePath);
@@ -990,7 +990,7 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
       's-wt',
     ]);
 
-    // No-op probe (repoRoot already matches) still marks repoRoot as probed.
+    // No-op probe (repoRoot already matches) still marks cwd as probed.
     store.ingestStatus({
       id: 's-noop',
       cwd: '/tmp/repo',
@@ -1046,7 +1046,7 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
       }).repoRoot,
     ).toBe('/repo/main');
 
-    // 'not_git' clears probed protection and allows new repoRoot.
+    // 'not_git' clears repoRoot and preserves probed protection on same cwd.
     store.applyGitProbeResults(
       new Map([
         [
@@ -1062,15 +1062,15 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
         ],
       ]),
     );
-    expect(
-      store.ingestStatus({
-        id: 's-wt',
-        cwd: '/repo/wt',
-        repoRoot: '/repo/custom',
-      }).repoRoot,
-    ).toBe('/repo/custom');
+    const afterNotGitHb = store.ingestStatus({
+      id: 's-wt',
+      cwd: '/repo/wt',
+      repoRoot: '/repo/custom',
+    });
+    expect(afterNotGitHb.repoRoot).toBeUndefined();
+    expect('repoRoot' in afterNotGitHb).toBe(false);
 
-    // Re-probe s-main, then verify cwd change invalidates probed protection.
+    // Changing cwd invalidates probed protection and accepts new repoRoot.
     expect(
       store.ingestStatus({
         id: 's-main',
@@ -1079,7 +1079,7 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
       }).repoRoot,
     ).toBe('/repo/other');
 
-    // Re-hydrate clears probedRepoRootCwds.
+    // Re-hydrate preserves probedGitCwds for persisted Git sessions.
     store.hydrate(projectsCachePath);
     expect(db.listSessions().length).toBeGreaterThan(0);
     expect(
@@ -1088,7 +1088,513 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
         cwd: '/tmp/repo',
         repoRoot: '/tmp/repo',
       }).repoRoot,
-    ).toBe('/tmp/repo');
+    ).toBe('/private/tmp/repo');
+  });
+
+  it('prevents non-git and invalid_cwd repoRoot oscillation and handles transitions', () => {
+    const { store, db, events, projectsCachePath, advanceTime } =
+      createStore(1_000);
+    store.hydrate(projectsCachePath);
+
+    // 1. Non-Git oscillation prevention.
+    store.ingestStatus({
+      id: 's-plain',
+      cwd: '/workspace/plain',
+      repoRoot: '/workspace/plain',
+      status: 'running',
+    });
+    const cleared = store.applyGitProbeResults(
+      new Map([
+        [
+          '/workspace/plain',
+          {
+            kind: 'not_git',
+            cwd: '/workspace/plain',
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0]?.repoRoot).toBeUndefined();
+    expect('repoRoot' in (cleared[0] ?? {})).toBe(false);
+
+    // Peer sharing same bogus repoRoot should not have conflicts recomputed.
+    const upsertSpy = vi.spyOn(db, 'upsertSession');
+    const txSpy = vi.spyOn(db, 'runInTransaction');
+
+    advanceTime(1_000);
+    const hb1 = store.ingestStatus({
+      id: 's-plain',
+      cwd: '/workspace/plain',
+      repoRoot: '/workspace/plain',
+      status: 'running',
+    });
+    expect(hb1.repoRoot).toBeUndefined();
+    expect('repoRoot' in hb1).toBe(false);
+    expect(txSpy).not.toHaveBeenCalled();
+
+    advanceTime(1_000);
+    const hb2 = store.ingestStatus({
+      id: 's-plain',
+      cwd: '/workspace/plain/',
+      repoRoot: '/workspace/plain',
+      status: 'running',
+    });
+    expect(hb2.repoRoot).toBeUndefined();
+    expect('repoRoot' in hb2).toBe(false);
+    expect(
+      db.listSessions().find((s) => s.id === 's-plain')?.repoRoot,
+    ).toBeUndefined();
+
+    // Next not_git probe is a pure no-op with 0 DB writes or WS events.
+    events.length = 0;
+    upsertSpy.mockClear();
+    txSpy.mockClear();
+    const secondProbe = store.applyGitProbeResults(
+      new Map([
+        [
+          '/workspace/plain',
+          {
+            kind: 'not_git',
+            cwd: '/workspace/plain',
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    expect(secondProbe).toEqual([]);
+    expect(events).toEqual([]);
+    expect(upsertSpy).not.toHaveBeenCalled();
+    expect(txSpy).not.toHaveBeenCalled();
+
+    // Transient error probe preserves not_git protection.
+    store.applyGitProbeResults(
+      new Map([
+        [
+          '/workspace/plain',
+          {
+            kind: 'error',
+            cwd: '/workspace/plain',
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+            error: 'timeout',
+          },
+        ],
+      ]),
+    );
+    expect(
+      store.ingestStatus({
+        id: 's-plain',
+        cwd: '/workspace/plain',
+        repoRoot: '/workspace/plain',
+      }).repoRoot,
+    ).toBeUndefined();
+
+    // 2. No-op not_git probe (ingested without repoRoot) still protects.
+    store.ingestStatus({
+      id: 's-no-reporoot',
+      cwd: '/workspace/empty',
+      status: 'running',
+    });
+    const emptyProbe = store.applyGitProbeResults(
+      new Map([
+        [
+          '/workspace/empty',
+          {
+            kind: 'not_git',
+            cwd: '/workspace/empty',
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    expect(emptyProbe).toEqual([]);
+    expect(
+      store.ingestStatus({
+        id: 's-no-reporoot',
+        cwd: '/workspace/empty',
+        repoRoot: '/workspace/empty',
+      }).repoRoot,
+    ).toBeUndefined();
+
+    // 3. invalid_cwd oscillation prevention.
+    store.ingestStatus({
+      id: 's-missing',
+      cwd: '/workspace/missing',
+      repoRoot: '/workspace/missing',
+      branch: 'main',
+    });
+    const invalidChanged = store.applyGitProbeResults(
+      new Map([
+        [
+          '/workspace/missing',
+          {
+            kind: 'invalid_cwd',
+            cwd: '/workspace/missing',
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    expect(invalidChanged).toHaveLength(1);
+    expect(invalidChanged[0]?.repoRoot).toBeUndefined();
+    expect(invalidChanged[0]?.branch).toBeUndefined();
+    expect(
+      store.ingestStatus({
+        id: 's-missing',
+        cwd: '/workspace/missing',
+        repoRoot: '/workspace/missing',
+      }).repoRoot,
+    ).toBeUndefined();
+    events.length = 0;
+    expect(
+      store.applyGitProbeResults(
+        new Map([
+          [
+            '/workspace/missing',
+            {
+              kind: 'invalid_cwd',
+              cwd: '/workspace/missing',
+              isGitRepo: false,
+              isWorktree: false,
+              dirtyFiles: [],
+              worktrees: [],
+            },
+          ],
+        ]),
+      ),
+    ).toEqual([]);
+    expect(events).toEqual([]);
+
+    // 4. Same-cwd not_git -> git transition updates metadata and keeps guard.
+    const promoted = store.applyGitProbeResults(
+      new Map([
+        [
+          '/workspace/plain',
+          {
+            kind: 'git',
+            cwd: '/workspace/plain',
+            isGitRepo: true,
+            repoRoot: '/workspace/plain-canonical',
+            worktreeRoot: '/workspace/plain-canonical',
+            branch: 'main',
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    expect(promoted).toHaveLength(1);
+    expect(promoted[0]?.repoRoot).toBe('/workspace/plain-canonical');
+    expect(promoted[0]?.branch).toBe('main');
+    expect(
+      store.ingestStatus({
+        id: 's-plain',
+        cwd: '/workspace/plain',
+        repoRoot: '/workspace/other-root',
+      }).repoRoot,
+    ).toBe('/workspace/plain-canonical');
+  });
+
+  it('guards stale projects.json fallback and resets on archive/cwd change', () => {
+    const cachePath = createTempProjectsCache([
+      {
+        path: '/workspace/plain',
+        name: 'Plain Dir',
+        repoRoot: '/workspace/plain',
+        branch: 'main',
+      },
+    ]);
+    const { store, db, advanceTime } = createStore(1_000);
+    store.hydrate(cachePath);
+
+    store.ingestStatus({
+      id: 's-plain',
+      cwd: '/workspace/plain',
+      status: 'running',
+      currentAction: 'Editing',
+    });
+    expect(store.getSession('s-plain')?.repoRoot).toBe('/workspace/plain');
+    expect(store.getSession('s-plain')?.branch).toBe('main');
+
+    store.applyGitProbeResults(
+      new Map([
+        [
+          '/workspace/plain',
+          {
+            kind: 'not_git',
+            cwd: '/workspace/plain',
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    const activityBefore = db.listActivity('s-plain').length;
+
+    // Heartbeat without branch does not resurrect projects.json fields.
+    advanceTime(1_000);
+    const hb = store.ingestStatus({
+      id: 's-plain',
+      cwd: '/workspace/plain',
+      status: 'running',
+      currentAction: 'Editing',
+    });
+    expect(hb.repoRoot).toBeUndefined();
+    expect(hb.branch).toBeUndefined();
+    expect(db.listActivity('s-plain')).toHaveLength(activityBefore);
+
+    // Explicit normalized.branch still updates branch.
+    advanceTime(1_000);
+    const withBranch = store.ingestStatus({
+      id: 's-plain',
+      cwd: '/workspace/plain',
+      branch: 'custom',
+    });
+    expect(withBranch.branch).toBe('custom');
+    expect(withBranch.repoRoot).toBeUndefined();
+
+    // archiveSession() clears probedGitCwds so unarchiving accepts repoRoot.
+    store.ingestStatus({
+      id: 's-arch1',
+      cwd: '/repo/wt',
+      status: 'running',
+    });
+    store.applyGitProbeResults(
+      new Map([
+        [
+          '/repo/wt',
+          {
+            kind: 'git',
+            cwd: '/repo/wt',
+            isGitRepo: true,
+            repoRoot: '/repo/main',
+            worktreeRoot: '/repo/wt',
+            isWorktree: true,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    store.archiveSession('s-arch1');
+    expect(
+      store.ingestStatus({
+        id: 's-arch1',
+        cwd: '/repo/wt',
+        status: 'running',
+        repoRoot: '/repo/wt-override',
+      }).repoRoot,
+    ).toBe('/repo/wt-override');
+
+    // ingestStatus({ status: 'archived' }) keeps probed repoRoot on snapshot,
+    // then clears protection for future unarchive.
+    store.ingestStatus({
+      id: 's-arch2',
+      cwd: '/repo/wt2',
+      status: 'running',
+    });
+    store.applyGitProbeResults(
+      new Map([
+        [
+          '/repo/wt2',
+          {
+            kind: 'git',
+            cwd: '/repo/wt2',
+            isGitRepo: true,
+            repoRoot: '/repo/main2',
+            worktreeRoot: '/repo/wt2',
+            isWorktree: true,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    const archivedViaIngest = store.ingestStatus({
+      id: 's-arch2',
+      cwd: '/repo/wt2',
+      status: 'archived',
+      repoRoot: '/repo/wt2',
+    });
+    expect(archivedViaIngest.repoRoot).toBe('/repo/main2');
+    expect(
+      store.ingestStatus({
+        id: 's-arch2',
+        cwd: '/repo/wt2',
+        status: 'running',
+        repoRoot: '/repo/wt2-unarchived',
+      }).repoRoot,
+    ).toBe('/repo/wt2-unarchived');
+  });
+
+  it('seeds probedGitCwds in hydrate() only for active sessions with persisted Git metadata', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-store-hydrate-'));
+    ctx.tempDirs.push(dir);
+    const dbPath = path.join(dir, 'daemon.db');
+    const cachePath = createTempProjectsCache([
+      {
+        path: '/workspace/cached-only',
+        name: 'Cached Only',
+        repoRoot: '/workspace/cached-only',
+        branch: 'main',
+      },
+    ]);
+
+    const db1 = new DaemonDatabase(dbPath);
+    ctx.dbs.push(db1);
+    const store1 = new DaemonStore({ db: db1, now: () => 1_000 });
+    store1.hydrate(path.join(dir, 'missing-projects.json'));
+
+    store1.ingestStatus({
+      id: 's-main',
+      cwd: '/repo/main',
+      status: 'running',
+    });
+    store1.ingestStatus({
+      id: 's-wt',
+      cwd: '/repo/wt',
+      status: 'running',
+    });
+    store1.ingestStatus({
+      id: 's-symlink',
+      cwd: '/tmp/repo',
+      status: 'running',
+    });
+    store1.ingestStatus({
+      id: 's-archived',
+      cwd: '/repo/archived-wt',
+      status: 'running',
+    });
+    store1.applyGitProbeResults(
+      new Map([
+        [
+          '/repo/main',
+          {
+            kind: 'git',
+            cwd: '/repo/main',
+            isGitRepo: true,
+            repoRoot: '/repo/main',
+            worktreeRoot: '/repo/main',
+            isWorktree: false,
+            dirtyFiles: ['src/shared.ts'],
+            worktrees: [],
+          },
+        ],
+        [
+          '/repo/wt',
+          {
+            kind: 'git',
+            cwd: '/repo/wt',
+            isGitRepo: true,
+            repoRoot: '/repo/main',
+            worktreeRoot: '/repo/wt',
+            isWorktree: true,
+            dirtyFiles: ['src/shared.ts'],
+            worktrees: [],
+          },
+        ],
+        [
+          '/tmp/repo',
+          {
+            kind: 'git',
+            cwd: '/private/tmp/repo',
+            isGitRepo: true,
+            repoRoot: '/private/tmp/repo',
+            worktreeRoot: '/private/tmp/repo',
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+        [
+          '/repo/archived-wt',
+          {
+            kind: 'git',
+            cwd: '/repo/archived-wt',
+            isGitRepo: true,
+            repoRoot: '/repo/main',
+            worktreeRoot: '/repo/archived-wt',
+            isWorktree: true,
+            dirtyFiles: [],
+            worktrees: [],
+          },
+        ],
+      ]),
+    );
+    store1.archiveSession('s-archived');
+
+    // Persist a session with no repoRoot/isWorktree in SQLite.
+    store1.ingestStatus({
+      id: 's-cached-only',
+      cwd: '/workspace/cached-only',
+      status: 'running',
+    });
+    db1.close();
+
+    // Hydrate into a fresh store before any Git probe runs.
+    const db2 = new DaemonDatabase(dbPath);
+    ctx.dbs.push(db2);
+    const store2 = new DaemonStore({ db: db2, now: () => 2_000 });
+    store2.hydrate(cachePath);
+
+    // Active linked worktree keeps repoRoot and conflicts on early heartbeat.
+    const wtHb = store2.ingestStatus({
+      id: 's-wt',
+      cwd: '/repo/wt',
+      repoRoot: '/repo/wt',
+      status: 'running',
+    });
+    expect(wtHb.repoRoot).toBe('/repo/main');
+    expect(wtHb.conflictWithSessionIds).toEqual(['s-main']);
+
+    // Active non-worktree session with persisted repoRoot keeps symlink root.
+    const symlinkHb = store2.ingestStatus({
+      id: 's-symlink',
+      cwd: '/tmp/repo',
+      repoRoot: '/tmp/repo',
+      status: 'running',
+    });
+    expect(symlinkHb.repoRoot).toBe('/private/tmp/repo');
+
+    // Archived session is NOT seeded; unarchiving accepts new repoRoot.
+    const unarchivedHb = store2.ingestStatus({
+      id: 's-archived',
+      cwd: '/repo/archived-wt',
+      repoRoot: '/repo/archived-override',
+      status: 'running',
+    });
+    expect(unarchivedHb.repoRoot).toBe('/repo/archived-override');
+
+    // projects.json-only enrichment does NOT falsely seed probedGitCwds.
+    expect(store2.getSession('s-cached-only')?.repoRoot).toBe(
+      '/workspace/cached-only',
+    );
+    const cachedHb = store2.ingestStatus({
+      id: 's-cached-only',
+      cwd: '/workspace/cached-only',
+      repoRoot: '/workspace/explicit-root',
+      status: 'running',
+    });
+    expect(cachedHb.repoRoot).toBe('/workspace/explicit-root');
   });
 
   it('keeps blocked status on non-terminal heartbeats while a pending approval exists', () => {
@@ -1397,5 +1903,281 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
       { id: orphanUuid, session_id: 'sess-legacy', status: 'timeout' },
       { id: dupUuid, session_id: 'sess-dup', status: 'approved' },
     ]);
+  });
+
+  it('caps resolved approvals in SQLite and store while keeping pending approvals', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-store-cap-'));
+    ctx.tempDirs.push(dir);
+    const db = new DaemonDatabase(path.join(dir, 'daemon.db'), {
+      maxResolvedApprovals: 2,
+    });
+    ctx.dbs.push(db);
+    let currentNow = 1_000;
+    const store = new DaemonStore({
+      db,
+      now: () => currentNow,
+    });
+    store.hydrate(path.join(dir, 'missing-projects.json'));
+
+    const pendingOld = 'dddddddd-dddd-4ddd-8ddd-000000000001';
+    store.createPendingApproval({
+      id: pendingOld,
+      sessionId: 's-keep',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: { cmd: 'keep' },
+    });
+
+    const resolvedIds = [
+      'dddddddd-dddd-4ddd-8ddd-000000000002',
+      'dddddddd-dddd-4ddd-8ddd-000000000003',
+      'dddddddd-dddd-4ddd-8ddd-000000000004',
+      'dddddddd-dddd-4ddd-8ddd-000000000005',
+    ];
+    for (const [idx, id] of resolvedIds.entries()) {
+      currentNow += 1_000;
+      store.createPendingApproval({
+        id,
+        sessionId: 's-rot',
+        cwd: '/repo/app',
+        toolName: 'write_file',
+        toolInput: { idx },
+      });
+      currentNow += 100;
+      store.resolveApproval(id, { status: 'approved' });
+    }
+
+    const snapshotIds = store.getSnapshot().approvals.map((a) => a.id);
+    const dbIds = db.listApprovals().map((a) => a.id);
+    const expectedIds = [resolvedIds[3], resolvedIds[2], pendingOld];
+    expect(snapshotIds).toEqual(expectedIds);
+    expect(dbIds).toEqual(expectedIds);
+    expect(store.getApproval(resolvedIds[0] ?? '')).toBeUndefined();
+    expect(store.getApproval(resolvedIds[1] ?? '')).toBeUndefined();
+    expect(store.getApproval(pendingOld)?.status).toBe('pending');
+    expect(store.hasPendingApproval('s-keep')).toBe(true);
+    expect(store.hasPendingApproval('s-rot')).toBe(false);
+  });
+
+  it('handles self-eviction when resolving an old pending approval beyond cap', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-store-self-evict-'));
+    ctx.tempDirs.push(dir);
+    const db = new DaemonDatabase(path.join(dir, 'daemon.db'), {
+      maxResolvedApprovals: 2,
+    });
+    ctx.dbs.push(db);
+    const events: WsEvent[] = [];
+    let currentNow = 1_000;
+    const store = new DaemonStore({
+      db,
+      now: () => currentNow,
+      onEvent: (event) => {
+        events.push(event);
+      },
+    });
+    store.hydrate(path.join(dir, 'missing-projects.json'));
+
+    const oldPendingId = 'eeeeeeee-eeee-4eee-8eee-000000000001';
+    store.createPendingApproval({
+      id: oldPendingId,
+      sessionId: 's-old',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: { cmd: 'old' },
+    });
+
+    const newerIds = [
+      'eeeeeeee-eeee-4eee-8eee-000000000002',
+      'eeeeeeee-eeee-4eee-8eee-000000000003',
+    ];
+    for (const id of newerIds) {
+      currentNow += 1_000;
+      store.createPendingApproval({
+        id,
+        sessionId: 's-new',
+        cwd: '/repo/app',
+        toolName: 'run_command',
+        toolInput: {},
+      });
+      currentNow += 100;
+      store.resolveApproval(id, { status: 'approved' });
+    }
+
+    events.length = 0;
+    currentNow += 1_000;
+    const result = store.resolveApproval(oldPendingId, {
+      status: 'rejected',
+      reason: 'Too late',
+    });
+
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.approval.status).toBe('rejected');
+      expect(result.approval.reason).toBe('Too late');
+      expect(result.session?.status).toBe('running');
+    }
+    expect(
+      events.some(
+        (e) => e.type === 'APPROVAL_RESOLVED' && e.payload.id === oldPendingId,
+      ),
+    ).toBe(true);
+    // Evicted from both memory and SQLite because 2 newer resolved rows exist.
+    expect(store.getApproval(oldPendingId)).toBeUndefined();
+    expect(store.hasPendingApproval('s-old')).toBe(false);
+    expect(store.getPendingApprovals('s-old')).toEqual([]);
+    expect(store.getSnapshot().approvals.map((a) => a.id)).toEqual([
+      newerIds[1],
+      newerIds[0],
+    ]);
+    expect(db.listApprovals().map((a) => a.id)).toEqual([
+      newerIds[1],
+      newerIds[0],
+    ]);
+  });
+
+  it('prunes pre-existing excess resolved approvals and rebuilds pending index on hydrate()', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-store-hydrate-'));
+    ctx.tempDirs.push(dir);
+    const dbPath = path.join(dir, 'daemon.db');
+    const wideDb = new DaemonDatabase(dbPath, { maxResolvedApprovals: 10 });
+
+    const r1 = 'ffffffff-ffff-4fff-8fff-000000000001';
+    const r2 = 'ffffffff-ffff-4fff-8fff-000000000002';
+    const r3 = 'ffffffff-ffff-4fff-8fff-000000000003';
+    const p1 = 'ffffffff-ffff-4fff-8fff-000000000004';
+
+    wideDb.upsertApproval({
+      id: r1,
+      sessionId: 's1',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: {},
+      status: 'approved',
+      createdAt: 1_000,
+    });
+    wideDb.upsertApproval({
+      id: r2,
+      sessionId: 's1',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: {},
+      status: 'rejected',
+      createdAt: 2_000,
+    });
+    wideDb.upsertApproval({
+      id: r3,
+      sessionId: 's1',
+      cwd: '/repo/app',
+      toolName: 'run_command',
+      toolInput: {},
+      status: 'timeout',
+      createdAt: 3_000,
+    });
+    wideDb.upsertApproval({
+      id: p1,
+      sessionId: 's1',
+      cwd: '/repo/app',
+      toolName: 'write_file',
+      toolInput: {},
+      status: 'pending',
+      createdAt: 500,
+    });
+    wideDb.close();
+
+    const cappedDb = new DaemonDatabase(dbPath, { maxResolvedApprovals: 1 });
+    ctx.dbs.push(cappedDb);
+    const store = new DaemonStore({ db: cappedDb });
+    const cachePath = path.join(dir, 'missing-projects.json');
+
+    const txSpy = vi.spyOn(cappedDb, 'runInTransaction');
+    store.hydrate(cachePath);
+    expect(txSpy).not.toHaveBeenCalled();
+
+    expect(cappedDb.listApprovals().map((a) => a.id)).toEqual([r3, p1]);
+    expect(store.getSnapshot().approvals.map((a) => a.id)).toEqual([r3, p1]);
+    expect(store.hasPendingApproval('s1')).toBe(true);
+    expect(store.getPendingApprovals('s1').map((a) => a.id)).toEqual([p1]);
+
+    // Re-hydrating clears and rebuilds index cleanly without stale entries.
+    store.hydrate(cachePath);
+    expect(store.hasPendingApproval('s1')).toBe(true);
+    expect(store.getPendingApprovals().map((a) => a.id)).toEqual([p1]);
+  });
+
+  it('maintains pendingApprovalsBySession across multi-pending, resolve, seedMockData, and invalid IDs', () => {
+    const { store, projectsCachePath, advanceTime } = createStore(100_000);
+    store.hydrate(projectsCachePath);
+
+    const a1 = '12121212-1212-4121-8121-000000000001';
+    const a2 = '12121212-1212-4121-8121-000000000002';
+    const b1 = '12121212-1212-4121-8121-000000000003';
+
+    store.createPendingApproval({
+      id: a1,
+      sessionId: 's-multi',
+      cwd: '/repo/app',
+      toolName: 'first_tool',
+      toolInput: {},
+    });
+    advanceTime(500);
+    store.createPendingApproval({
+      id: a2,
+      sessionId: 's-multi',
+      cwd: '/repo/app',
+      toolName: 'second_tool',
+      toolInput: {},
+    });
+    advanceTime(500);
+    store.createPendingApproval({
+      id: b1,
+      sessionId: 's-other',
+      cwd: '/repo/app',
+      toolName: 'other_tool',
+      toolInput: {},
+    });
+
+    expect(store.hasPendingApproval('  s-multi  ')).toBe(true);
+    expect(store.hasPendingApproval('   ')).toBe(false);
+    expect(store.getPendingApprovals('   ')).toEqual([]);
+    expect(store.getPendingApprovals('missing')).toEqual([]);
+    expect(store.getPendingApprovals('  s-multi  ').map((a) => a.id)).toEqual([
+      a2,
+      a1,
+    ]);
+    expect(store.getPendingApprovals().map((a) => a.id)).toEqual([b1, a2, a1]);
+
+    // Resolving a1 keeps s-multi blocked on remaining oldest pending (a2).
+    const firstResolve = store.resolveApproval(a1, { status: 'approved' });
+    expect(firstResolve.ok).toBe(true);
+    if (firstResolve.ok) {
+      expect(firstResolve.session?.status).toBe('blocked');
+      expect(firstResolve.session?.currentAction).toBe(
+        'Waiting for approval: second_tool',
+      );
+    }
+    expect(store.hasPendingApproval('s-multi')).toBe(true);
+    expect(store.getPendingApprovals('s-multi').map((a) => a.id)).toEqual([a2]);
+
+    // Resolving a2 unblocks s-multi and removes its empty set from the index.
+    const secondResolve = store.resolveApproval(a2, { status: 'rejected' });
+    expect(secondResolve.ok).toBe(true);
+    if (secondResolve.ok) {
+      expect(secondResolve.session?.status).toBe('running');
+    }
+    expect(store.hasPendingApproval('s-multi')).toBe(false);
+    expect(store.getPendingApprovals('s-multi')).toEqual([]);
+    expect(store.getPendingApprovals().map((a) => a.id)).toEqual([b1]);
+
+    // seedMockData -> resolve -> re-seed transitions mock back to pending.
+    const seeded = store.seedMockData();
+    const mockId = seeded.approvals[0]?.id ?? '';
+    expect(store.hasPendingApproval('mock-session-billing')).toBe(true);
+    store.resolveApproval(mockId, { status: 'approved' });
+    expect(store.hasPendingApproval('mock-session-billing')).toBe(false);
+    store.seedMockData();
+    expect(store.hasPendingApproval('mock-session-billing')).toBe(true);
+    expect(
+      store.getPendingApprovals('mock-session-billing').map((a) => a.id),
+    ).toEqual([mockId]);
   });
 });

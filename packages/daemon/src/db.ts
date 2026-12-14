@@ -15,10 +15,14 @@ export const DEFAULT_MAX_ACTIVITY_PER_SESSION = 200;
 /** Default maximum activity_log rows retained globally across all sessions. */
 export const DEFAULT_MAX_ACTIVITY_TOTAL = 5_000;
 
+/** Default maximum resolved approval rows retained in SQLite. */
+export const DEFAULT_MAX_RESOLVED_APPROVALS = 500;
+
 /** Options for configuring DaemonDatabase retention limits. */
 export interface DaemonDatabaseOptions {
   maxActivityPerSession?: number;
   maxActivityTotal?: number;
+  maxResolvedApprovals?: number;
 }
 
 /** Persisted activity audit entry stored in SQLite. */
@@ -115,6 +119,10 @@ CREATE INDEX IF NOT EXISTS idx_approvals_session_id
 
 CREATE INDEX IF NOT EXISTS idx_approvals_status
   ON approvals (status);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_resolved_created_id
+  ON approvals (created_at DESC, id ASC)
+  WHERE status != 'pending';
 
 CREATE TABLE IF NOT EXISTS activity_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -308,11 +316,13 @@ export class DaemonDatabase {
   private readonly db: Database.Database;
   private readonly maxActivityPerSession: number;
   private readonly maxActivityTotal: number;
+  private readonly maxResolvedApprovals: number;
   private readonly upsertSessionStmt: Database.Statement;
   private readonly getSessionStmt: Database.Statement;
   private readonly listSessionsStmt: Database.Statement;
   private readonly upsertApprovalStmt: Database.Statement;
   private readonly deleteApprovalByRawIdStmt: Database.Statement;
+  private readonly pruneResolvedApprovalsStmt: Database.Statement;
   private readonly listApprovalsStmt: Database.Statement;
   private readonly insertActivityStmt: Database.Statement;
   private readonly pruneSessionActivityStmt: Database.Statement;
@@ -327,6 +337,10 @@ export class DaemonDatabase {
     this.maxActivityTotal = validatePositiveInt(
       options.maxActivityTotal ?? DEFAULT_MAX_ACTIVITY_TOTAL,
       'maxActivityTotal',
+    );
+    this.maxResolvedApprovals = validatePositiveInt(
+      options.maxResolvedApprovals ?? DEFAULT_MAX_RESOLVED_APPROVALS,
+      'maxResolvedApprovals',
     );
 
     if (dbPath !== ':memory:') {
@@ -434,6 +448,18 @@ export class DaemonDatabase {
         'SELECT * FROM approvals ORDER BY created_at DESC, id ASC',
       );
 
+      this.pruneResolvedApprovalsStmt = this.db.prepare(`
+      DELETE FROM approvals
+      WHERE id IN (
+        SELECT id
+        FROM approvals
+        WHERE status != 'pending'
+        ORDER BY created_at DESC, id ASC
+        LIMIT -1 OFFSET @limit
+      )
+      RETURNING id
+    `);
+
       this.insertActivityStmt = this.db.prepare(`
       INSERT INTO activity_log (session_id, event_type, payload, created_at)
       VALUES (@session_id, @event_type, @payload, @created_at)
@@ -520,8 +546,7 @@ export class DaemonDatabase {
     return sessions;
   }
 
-  /** Inserts or updates an approval record in SQLite. */
-  upsertApproval(approval: ApprovalRequest): void {
+  private writeApprovalRow(approval: ApprovalRequest): ApprovalRequest {
     const normalized = approvalRequestSchema.parse(approval);
     this.upsertApprovalStmt.run({
       id: normalized.id,
@@ -533,6 +558,27 @@ export class DaemonDatabase {
       reason: normalized.reason ?? null,
       created_at: normalized.createdAt,
     });
+    return normalized;
+  }
+
+  /**
+   * Inserts or updates an approval record in SQLite and prunes resolved
+   * approvals beyond the configured retention cap, returning any deleted IDs.
+   */
+  upsertApproval(approval: ApprovalRequest): string[] {
+    const normalized = this.writeApprovalRow(approval);
+    return normalized.status === 'pending' ? [] : this.pruneResolvedApprovals();
+  }
+
+  /**
+   * Deletes resolved approvals beyond the configured retention cap (newest
+   * first) while preserving all pending approvals, returning deleted IDs.
+   */
+  pruneResolvedApprovals(): string[] {
+    const rows = this.pruneResolvedApprovalsStmt.all({
+      limit: this.maxResolvedApprovals,
+    }) as Array<{ id: string }>;
+    return rows.map((row) => row.id.trim());
   }
 
   /** Lists all valid persisted approval requests sorted newest first. */
@@ -560,7 +606,7 @@ export class DaemonDatabase {
         this.deleteApprovalByRawIdStmt.run(rawId);
       }
       for (const winner of collected.winnersToUpsert) {
-        this.upsertApproval(winner);
+        this.writeApprovalRow(winner);
       }
     });
 
