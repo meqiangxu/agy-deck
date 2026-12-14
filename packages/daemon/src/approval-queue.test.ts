@@ -442,4 +442,44 @@ describe('ApprovalQueue', () => {
     queue.decide(UUID_2, { decision: 'allow' });
     await activeWait;
   });
+
+  it('resolves fail-closed if store.resolveApproval throws on timeout', async () => {
+    vi.useFakeTimers();
+    const { store } = createStoreContext(10_000);
+    const queue = new ApprovalQueue({
+      store,
+      defaultTimeoutMs: 5_000,
+      generateId: () => UUID_1,
+    });
+
+    const errorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+    const dbError = new Error('db write failed');
+    vi.spyOn(store, 'resolveApproval').mockImplementation(() => {
+      throw dbError;
+    });
+
+    const waitPromise = queue.waitForApproval({
+      sessionId: 'sess-timeout-err',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: {},
+    });
+
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    await expect(waitPromise).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'timeout',
+      decision: 'deny',
+      reason: 'Approval timed out',
+    });
+    expect(queue.getPendingCount()).toBe(0);
+    expect(queue.hasPending(UUID_1)).toBe(false);
+    expect(errorSpy).toHaveBeenCalledWith(
+      `[daemon] Failed to persist timeout for approval "${UUID_1}":`,
+      dbError,
+    );
+  });
 });
