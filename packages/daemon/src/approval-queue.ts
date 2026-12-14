@@ -9,12 +9,14 @@ import {
   approvalDecideRequestSchema,
   approvalIdSchema,
   approvalWaitRequestSchema,
+  sessionIdSchema,
 } from '@agy-deck/shared';
 import { type DaemonStore } from './store.js';
 
 const TIMEOUT_REASON = 'Approval timed out';
 const DISCONNECT_REASON = 'Client disconnected';
 const SHUTDOWN_REASON = 'Daemon shutting down';
+const SESSION_ARCHIVED_REASON = 'Session archived';
 
 /** Error thrown when an approval wait is attempted after queue shutdown. */
 export class ApprovalQueueClosedError extends Error {
@@ -46,6 +48,7 @@ export type DecideApprovalResult =
 
 interface PendingResolverEntry {
   readonly approvalId: string;
+  readonly sessionId: string;
   readonly timer: ReturnType<typeof setTimeout>;
   readonly abortSignal?: AbortSignal;
   readonly onAbort?: () => void;
@@ -141,6 +144,7 @@ export class ApprovalQueue {
 
       const entry: PendingResolverEntry = {
         approvalId,
+        sessionId: normalized.sessionId,
         timer,
         ...(signal !== undefined ? { abortSignal: signal } : {}),
         ...(onAbort !== undefined ? { onAbort } : {}),
@@ -243,6 +247,57 @@ export class ApprovalQueue {
   }
 
   /**
+   * Rejects all pending approvals (both active waiters and store-only entries)
+   * belonging to an archived or cancelled session.
+   */
+  cancelSessionApprovals(
+    sessionId: string,
+    reason = SESSION_ARCHIVED_REASON,
+  ): number {
+    const parsedId = sessionIdSchema.safeParse(sessionId);
+    if (!parsedId.success) {
+      return 0;
+    }
+
+    const targetSessionId = parsedId.data;
+    let settledCount = 0;
+
+    const matchingIds: string[] = [];
+    for (const [approvalId, entry] of this.pendingResolvers.entries()) {
+      if (entry.sessionId === targetSessionId) {
+        matchingIds.push(approvalId);
+      }
+    }
+
+    const settledWaiterIds = new Set<string>();
+    for (const approvalId of matchingIds) {
+      if (this.settlePendingEntry(approvalId, 'rejected', reason)) {
+        settledWaiterIds.add(approvalId);
+        settledCount += 1;
+      }
+    }
+
+    for (const approval of this.store.getPendingApprovals(targetSessionId)) {
+      try {
+        const result = this.store.resolveApproval(approval.id, {
+          status: 'rejected',
+          reason,
+        });
+        if (result.ok && !settledWaiterIds.has(approval.id)) {
+          settledCount += 1;
+        }
+      } catch (error) {
+        console.error(
+          `[daemon] Failed to cancel approval "${approval.id}":`,
+          error,
+        );
+      }
+    }
+
+    return settledCount;
+  }
+
+  /**
    * Closes the queue and resolves all in-flight approval waiters with a
    * fail-closed timeout response.
    */
@@ -260,9 +315,17 @@ export class ApprovalQueue {
   }
 
   private settleAsTimeout(approvalId: string, reason: string): void {
+    this.settlePendingEntry(approvalId, 'timeout', reason);
+  }
+
+  private settlePendingEntry(
+    approvalId: string,
+    status: 'timeout' | 'rejected',
+    reason: string,
+  ): boolean {
     const entry = this.pendingResolvers.get(approvalId);
     if (!entry || entry.settled) {
-      return;
+      return false;
     }
 
     entry.settled = true;
@@ -271,21 +334,23 @@ export class ApprovalQueue {
 
     try {
       this.store.resolveApproval(approvalId, {
-        status: 'timeout',
+        status,
         reason,
       });
     } catch (error) {
       console.error(
-        `[daemon] Failed to persist timeout for approval "${approvalId}":`,
+        `[daemon] Failed to persist ${status} for approval "${approvalId}":`,
         error,
       );
     } finally {
       entry.resolve({
         approvalId,
-        status: 'timeout',
+        status,
         decision: 'deny',
         reason,
       });
     }
+
+    return true;
   }
 }

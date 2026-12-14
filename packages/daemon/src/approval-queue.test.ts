@@ -742,4 +742,139 @@ describe('ApprovalQueue', () => {
     });
     expect(queue.getPendingCount()).toBe(0);
   });
+
+  it('cancelSessionApprovals settles active waiters for target session only', async () => {
+    vi.useFakeTimers();
+    const { store } = createStoreContext(1_000);
+    const ids = [UUID_1, UUID_2, UUID_3];
+    const queue = new ApprovalQueue({
+      store,
+      generateId: () => ids.shift() ?? UUID_MISSING,
+    });
+
+    const p1 = queue.waitForApproval({
+      sessionId: 'sess-a',
+      cwd: '/workspace/a',
+      toolName: 'run_command',
+      toolInput: { command: 'echo 1' },
+      timeoutMs: 10_000,
+    });
+    const p2 = queue.waitForApproval({
+      sessionId: 'sess-a',
+      cwd: '/workspace/a',
+      toolName: 'write_file',
+      toolInput: { path: 'a.ts' },
+      timeoutMs: 10_000,
+    });
+    const pOther = queue.waitForApproval({
+      sessionId: 'sess-b',
+      cwd: '/workspace/b',
+      toolName: 'run_command',
+      toolInput: { command: 'echo 2' },
+      timeoutMs: 10_000,
+    });
+
+    expect(queue.getPendingCount()).toBe(3);
+
+    const settled = queue.cancelSessionApprovals('sess-a');
+    expect(settled).toBe(2);
+    expect(queue.getPendingCount()).toBe(1);
+    expect(queue.hasPending(UUID_1)).toBe(false);
+    expect(queue.hasPending(UUID_2)).toBe(false);
+    expect(queue.hasPending(UUID_3)).toBe(true);
+
+    await expect(p1).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'rejected',
+      decision: 'deny',
+      reason: 'Session archived',
+    });
+    await expect(p2).resolves.toEqual({
+      approvalId: UUID_2,
+      status: 'rejected',
+      decision: 'deny',
+      reason: 'Session archived',
+    });
+
+    // Idempotent second call
+    expect(queue.cancelSessionApprovals('sess-a')).toBe(0);
+    expect(queue.cancelSessionApprovals('   ')).toBe(0);
+    expect(queue.cancelSessionApprovals('non-existent')).toBe(0);
+
+    // Other session's waiter is unaffected and can still be decided
+    const otherRes = queue.decide(UUID_3, { decision: 'allow' });
+    expect(otherRes.ok).toBe(true);
+    await expect(pOther).resolves.toEqual({
+      approvalId: UUID_3,
+      status: 'approved',
+      decision: 'allow',
+    });
+    expect(queue.getPendingCount()).toBe(0);
+  });
+
+  it('cancelSessionApprovals resolves store-only approvals and supports custom reason', () => {
+    const { store } = createStoreContext(1_000_000);
+    const queue = new ApprovalQueue({ store });
+
+    store.seedMockData();
+    store.createPendingApproval({
+      id: UUID_3,
+      sessionId: 'sess-store-only',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'ls' },
+    });
+
+    expect(store.hasPendingApproval('sess-store-only')).toBe(true);
+    expect(store.hasPendingApproval('mock-session-billing')).toBe(true);
+
+    const count1 = queue.cancelSessionApprovals(
+      'sess-store-only',
+      'Custom archive reason',
+    );
+    expect(count1).toBe(1);
+    expect(store.hasPendingApproval('sess-store-only')).toBe(false);
+    expect(store.getApproval(UUID_3)).toMatchObject({
+      status: 'rejected',
+      reason: 'Custom archive reason',
+    });
+
+    const countMock = queue.cancelSessionApprovals('mock-session-billing');
+    expect(countMock).toBe(1);
+    expect(store.hasPendingApproval('mock-session-billing')).toBe(false);
+  });
+
+  it('cancelSessionApprovals resolves waiter even if store.resolveApproval throws', async () => {
+    const { store } = createStoreContext(3_000);
+    const queue = new ApprovalQueue({
+      store,
+      generateId: () => UUID_1,
+    });
+    const errorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+
+    const waitPromise = queue.waitForApproval({
+      sessionId: 'sess-err',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: {},
+    });
+
+    vi.spyOn(store, 'resolveApproval').mockImplementation(() => {
+      throw new Error('db failure');
+    });
+
+    const count = queue.cancelSessionApprovals('sess-err');
+    expect(count).toBe(1);
+    expect(queue.getPendingCount()).toBe(0);
+    expect(errorSpy).toHaveBeenCalledTimes(2);
+
+    await expect(waitPromise).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'rejected',
+      decision: 'deny',
+      reason: 'Session archived',
+    });
+  });
 });
