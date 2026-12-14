@@ -1,6 +1,6 @@
 import { type SessionState } from '@agy-deck/shared';
 import { useCallback, useMemo } from 'react';
-import { useDashboardStore } from '../../store/useDashboardStore.js';
+import { useDashboardStore } from '../../store/dashboard-store.js';
 import { AttentionQueue } from './AttentionQueue.js';
 import { SessionBoard } from './SessionBoard.js';
 import {
@@ -10,8 +10,8 @@ import {
 
 /** Connects the Mission Control Attention Queue and Session Board to store. */
 export function MissionControlView() {
-  const sessionsRecord = useDashboardStore((state) => state.sessionsById);
-  const approvalsRecord = useDashboardStore((state) => state.approvalsById);
+  const sessionsRecord = useDashboardStore((state) => state.sessions);
+  const approvalsRecord = useDashboardStore((state) => state.approvals);
   const selectedSessionId = useDashboardStore(
     (state) => state.selectedSessionId,
   );
@@ -32,7 +32,6 @@ export function MissionControlView() {
   const handoffSessionId = useDashboardStore((state) => state.handoffSessionId);
 
   const selectSession = useDashboardStore((state) => state.selectSession);
-  const openInspector = useDashboardStore((state) => state.openInspector);
   const setMissionControlGroupBy = useDashboardStore(
     (state) => state.setMissionControlGroupBy,
   );
@@ -83,16 +82,16 @@ export function MissionControlView() {
 
   const handleSelectSession = useCallback(
     (sessionId: string) => {
-      selectSession(sessionId);
+      selectSession(sessionId, 'activity');
     },
     [selectSession],
   );
 
   const handleOpenDiff = useCallback(
     (sessionId: string) => {
-      openInspector(sessionId, 'diff');
+      selectSession(sessionId, 'diff');
     },
-    [openInspector],
+    [selectSession],
   );
 
   const handleArchiveSession = useCallback(

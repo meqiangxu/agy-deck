@@ -1,0 +1,390 @@
+import {
+  type ApprovalDecideRequest,
+  type ApprovalRequest,
+  type InitStatePayload,
+  type SessionState,
+  type WsEvent,
+} from '@agy-deck/shared';
+import { useStore } from 'zustand';
+import { createStore, type StoreApi } from 'zustand/vanilla';
+import {
+  DaemonApiError,
+  archiveSession as archiveSessionRequest,
+  decideApproval as decideApprovalRequest,
+  fetchSessions,
+} from '../api/client.js';
+import { type MissionControlGroupBy } from '../features/mission-control/mission-control-utils.js';
+
+/** WebSocket connection status for the daemon feed. */
+export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected';
+
+/** Primary workspace views available in the left navigation rail. */
+export type DashboardView =
+  'mission-control' | 'review-inbox' | 'repos-worktrees';
+
+/** Tabs available inside the right-hand session inspector drawer. */
+export type InspectorTab = 'activity' | 'diff' | 'reply';
+
+/** Live header badge counts derived from active sessions. */
+export interface DashboardCounts {
+  running: number;
+  blocked: number;
+  review: number;
+}
+
+/** Reactive state held by the dashboard Zustand store. */
+export interface DashboardState {
+  sessions: Record<string, SessionState>;
+  approvals: Record<string, ApprovalRequest>;
+  connectionStatus: ConnectionStatus;
+  hasHydrated: boolean;
+  lastError: string | null;
+  activeView: DashboardView;
+  selectedSessionId: string | null;
+  inspectorTab: InspectorTab;
+  isNewSessionModalOpen: boolean;
+  missionControlGroupBy: MissionControlGroupBy;
+  showArchivedSessions: boolean;
+  submittingApprovalIds: Record<string, boolean>;
+  approvalErrors: Record<string, string>;
+  archivingSessionIds: Record<string, boolean>;
+  archiveErrors: Record<string, string>;
+  handoffSessionId: string | null;
+}
+
+/** Actions mutating the dashboard Zustand store. */
+export interface DashboardActions {
+  applyWsEvent: (event: WsEvent) => void;
+  hydrateSnapshot: (snapshot: InitStatePayload) => void;
+  setConnectionStatus: (status: ConnectionStatus) => void;
+  setLastError: (error: string | null) => void;
+  setActiveView: (view: DashboardView) => void;
+  selectSession: (sessionId: string | null, tab?: InspectorTab) => void;
+  setInspectorTab: (tab: InspectorTab) => void;
+  closeInspector: () => void;
+  setNewSessionModalOpen: (open: boolean) => void;
+  setMissionControlGroupBy: (mode: MissionControlGroupBy) => void;
+  setShowArchivedSessions: (show: boolean) => void;
+  refreshSnapshot: () => Promise<void>;
+  decideApproval: (id: string, payload: ApprovalDecideRequest) => Promise<void>;
+  archiveSession: (id: string) => Promise<void>;
+  openHandoff: (sessionId: string) => void;
+  closeHandoff: () => void;
+  reset: () => void;
+}
+
+/** Combined state and actions for the dashboard store. */
+export type DashboardStore = DashboardState & DashboardActions;
+
+function createInitialState(): DashboardState {
+  return {
+    sessions: {},
+    approvals: {},
+    connectionStatus: 'disconnected',
+    hasHydrated: false,
+    lastError: null,
+    activeView: 'mission-control',
+    selectedSessionId: null,
+    inspectorTab: 'activity',
+    isNewSessionModalOpen: false,
+    missionControlGroupBy: 'status',
+    showArchivedSessions: false,
+    submittingApprovalIds: {},
+    approvalErrors: {},
+    archivingSessionIds: {},
+    archiveErrors: {},
+    handoffSessionId: null,
+  };
+}
+
+function indexById<T extends { id: string }>(items: T[]): Record<string, T> {
+  const record: Record<string, T> = {};
+  for (const item of items) {
+    record[item.id] = item;
+  }
+  return record;
+}
+
+function omitKey<T>(
+  record: Readonly<Record<string, T>>,
+  key: string,
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const [entryKey, value] of Object.entries(record)) {
+    if (entryKey !== key) {
+      next[entryKey] = value;
+    }
+  }
+  return next;
+}
+
+function pruneByKeys<T>(
+  record: Readonly<Record<string, T>>,
+  shouldKeep: (key: string) => boolean,
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (shouldKeep(key)) {
+      next[key] = value;
+    }
+  }
+  return next;
+}
+
+function formatErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message;
+  }
+  return fallback;
+}
+
+function buildHydratedState(
+  state: DashboardState,
+  snapshot: InitStatePayload,
+): Partial<DashboardState> {
+  const nextSessions = indexById(snapshot.sessions);
+  const nextApprovals = indexById(snapshot.approvals);
+  const selectedExists =
+    state.selectedSessionId !== null &&
+    Object.hasOwn(nextSessions, state.selectedSessionId);
+
+  return {
+    sessions: nextSessions,
+    approvals: nextApprovals,
+    hasHydrated: true,
+    lastError: null,
+    selectedSessionId: selectedExists ? state.selectedSessionId : null,
+    submittingApprovalIds: pruneByKeys(
+      state.submittingApprovalIds,
+      (id) => nextApprovals[id]?.status === 'pending',
+    ),
+    approvalErrors: pruneByKeys(
+      state.approvalErrors,
+      (id) => nextApprovals[id]?.status === 'pending',
+    ),
+    archiveErrors: pruneByKeys(
+      state.archiveErrors,
+      (id) =>
+        nextSessions[id] !== undefined &&
+        nextSessions[id].status !== 'archived',
+    ),
+  };
+}
+
+/** Creates an isolated vanilla Zustand store instance for the dashboard. */
+export function createDashboardStore(): StoreApi<DashboardStore> {
+  return createStore<DashboardStore>((set, get) => ({
+    ...createInitialState(),
+
+    hydrateSnapshot: (snapshot) => {
+      set((state) => buildHydratedState(state, snapshot));
+    },
+
+    applyWsEvent: (event) => {
+      switch (event.type) {
+        case 'INIT_STATE': {
+          set((state) => buildHydratedState(state, event.payload));
+          break;
+        }
+        case 'SESSION_UPSERT': {
+          const session = event.payload;
+          set((state) => ({
+            sessions: {
+              ...state.sessions,
+              [session.id]: session,
+            },
+            archiveErrors:
+              session.status === 'archived'
+                ? omitKey(state.archiveErrors, session.id)
+                : state.archiveErrors,
+          }));
+          break;
+        }
+        case 'APPROVAL_CREATED': {
+          const approval = event.payload;
+          set((state) => ({
+            approvals: {
+              ...state.approvals,
+              [approval.id]: approval,
+            },
+          }));
+          break;
+        }
+        case 'APPROVAL_RESOLVED': {
+          const resolved = event.payload;
+          set((state) => {
+            const existing = state.approvals[resolved.id];
+            const nextApproval: ApprovalRequest = existing
+              ? {
+                  ...existing,
+                  ...resolved,
+                }
+              : resolved;
+            return {
+              approvals: {
+                ...state.approvals,
+                [resolved.id]: nextApproval,
+              },
+              submittingApprovalIds: omitKey(
+                state.submittingApprovalIds,
+                resolved.id,
+              ),
+              approvalErrors: omitKey(state.approvalErrors, resolved.id),
+            };
+          });
+          break;
+        }
+      }
+    },
+
+    setConnectionStatus: (connectionStatus) => {
+      set({ connectionStatus });
+    },
+
+    setLastError: (lastError) => {
+      set({ lastError });
+    },
+
+    setActiveView: (activeView) => {
+      set({ activeView });
+    },
+
+    selectSession: (selectedSessionId, tab) => {
+      set((state) => ({
+        selectedSessionId,
+        inspectorTab: tab ?? state.inspectorTab,
+      }));
+    },
+
+    setInspectorTab: (inspectorTab) => {
+      set({ inspectorTab });
+    },
+
+    closeInspector: () => {
+      set({ selectedSessionId: null });
+    },
+
+    setNewSessionModalOpen: (isNewSessionModalOpen) => {
+      set({ isNewSessionModalOpen });
+    },
+
+    setMissionControlGroupBy: (missionControlGroupBy) => {
+      set({ missionControlGroupBy });
+    },
+
+    setShowArchivedSessions: (showArchivedSessions) => {
+      set({ showArchivedSessions });
+    },
+
+    refreshSnapshot: async () => {
+      const snapshot = await fetchSessions();
+      get().hydrateSnapshot(snapshot);
+    },
+
+    decideApproval: async (id, payload) => {
+      if (get().submittingApprovalIds[id]) {
+        return;
+      }
+
+      set((state) => ({
+        submittingApprovalIds: {
+          ...state.submittingApprovalIds,
+          [id]: true,
+        },
+        approvalErrors: omitKey(state.approvalErrors, id),
+      }));
+
+      try {
+        const response = await decideApprovalRequest(id, payload);
+        get().applyWsEvent({
+          type: 'APPROVAL_RESOLVED',
+          payload: response.approval,
+        });
+      } catch (error) {
+        const message = formatErrorMessage(
+          error,
+          'Failed to submit approval decision.',
+        );
+        set((state) => ({
+          submittingApprovalIds: omitKey(state.submittingApprovalIds, id),
+          approvalErrors: {
+            ...state.approvalErrors,
+            [id]: message,
+          },
+        }));
+
+        if (
+          error instanceof DaemonApiError &&
+          (error.status === 404 || error.status === 409)
+        ) {
+          try {
+            await get().refreshSnapshot();
+          } catch {
+            // Preserve inline error if snapshot refresh also fails.
+          }
+        }
+      }
+    },
+
+    archiveSession: async (id) => {
+      if (get().archivingSessionIds[id]) {
+        return;
+      }
+
+      set((state) => ({
+        archivingSessionIds: {
+          ...state.archivingSessionIds,
+          [id]: true,
+        },
+        archiveErrors: omitKey(state.archiveErrors, id),
+      }));
+
+      try {
+        const response = await archiveSessionRequest(id);
+        get().applyWsEvent({
+          type: 'SESSION_UPSERT',
+          payload: response.session,
+        });
+      } catch (error) {
+        const message = formatErrorMessage(error, 'Failed to archive session.');
+        set((state) => ({
+          archiveErrors: {
+            ...state.archiveErrors,
+            [id]: message,
+          },
+        }));
+      } finally {
+        set((state) => ({
+          archivingSessionIds: omitKey(state.archivingSessionIds, id),
+        }));
+      }
+    },
+
+    openHandoff: (handoffSessionId) => {
+      set({ handoffSessionId });
+    },
+
+    closeHandoff: () => {
+      set({ handoffSessionId: null });
+    },
+
+    reset: () => {
+      set(createInitialState());
+    },
+  }));
+}
+
+/** Shared singleton dashboard store used by the React application. */
+export const dashboardStore = createDashboardStore();
+
+/** React hook subscribing to the shared dashboard Zustand store. */
+export function useDashboardStore(): DashboardStore;
+export function useDashboardStore<T>(selector: (state: DashboardStore) => T): T;
+export function useDashboardStore<T>(
+  selector?: (state: DashboardStore) => T,
+): DashboardStore | T {
+  if (selector) {
+    return useStore(dashboardStore, selector);
+  }
+  return useStore(dashboardStore);
+}

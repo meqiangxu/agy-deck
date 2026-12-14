@@ -2,114 +2,216 @@ import {
   API_ROUTES,
   type ApprovalDecideRequest,
   type ApprovalDecideResponse,
+  type DebugMockResponse,
   type GetSessionsResponse,
   type SessionArchiveResponse,
   apiErrorResponseSchema,
+  approvalDecideRequestSchema,
   approvalDecideResponseSchema,
+  approvalIdSchema,
+  debugMockResponseSchema,
   getApprovalDecidePath,
-  getDaemonBaseUrl,
   getSessionArchivePath,
   getSessionsResponseSchema,
   sessionArchiveResponseSchema,
+  sessionIdSchema,
 } from '@agy-deck/shared';
+import { resolveApiBaseUrl } from '../config/endpoints.js';
 
-/** Error thrown when a daemon HTTP API request fails. */
-export class ApiClientError extends Error {
+interface SchemaParser<T> {
+  safeParse(
+    input: unknown,
+  ):
+    { success: true; data: T } | { success: false; error: { message: string } };
+}
+
+/** Error thrown when the daemon HTTP API returns a non-2xx response. */
+export class DaemonApiError extends Error {
   readonly status: number;
-  readonly code?: string;
+  readonly code: string | undefined;
+  readonly details: unknown;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    details?: unknown,
+  ) {
     super(message);
-    this.name = 'ApiClientError';
+    this.name = 'DaemonApiError';
     this.status = status;
-    if (code !== undefined) {
-      this.code = code;
-    }
+    this.code = code;
+    this.details = details;
   }
 }
 
-function buildUrl(baseUrl: string, path: string): string {
-  const normalizedBase = baseUrl.replace(/\/+$/, '');
-  return `${normalizedBase}${path}`;
+/** Configuration options for creating a daemon HTTP API client. */
+export interface DaemonApiClientOptions {
+  baseUrl?: string;
+  fetch?: typeof globalThis.fetch;
 }
 
-async function parseJsonResponse(response: Response): Promise<unknown> {
+/** Typed HTTP API client for communicating with `@agy-deck/daemon`. */
+export interface DaemonApiClient {
+  getSessions(signal?: AbortSignal): Promise<GetSessionsResponse>;
+  decideApproval(
+    approvalId: string,
+    input: ApprovalDecideRequest,
+    signal?: AbortSignal,
+  ): Promise<ApprovalDecideResponse>;
+  archiveSession(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<SessionArchiveResponse>;
+  seedMockData(signal?: AbortSignal): Promise<DebugMockResponse>;
+}
+
+async function parseJsonBody(response: Response): Promise<unknown> {
   const text = await response.text();
-  if (!text) {
-    return null;
+  if (text.trim().length === 0) {
+    throw new Error(`Empty response body (HTTP ${String(response.status)})`);
   }
   try {
     return JSON.parse(text) as unknown;
   } catch {
-    return null;
-  }
-}
-
-async function throwApiError(response: Response): Promise<never> {
-  const body = await parseJsonResponse(response);
-  const parsed = apiErrorResponseSchema.safeParse(body);
-  if (parsed.success) {
-    throw new ApiClientError(
-      parsed.data.error,
-      response.status,
-      parsed.data.code,
+    throw new Error(
+      `Invalid JSON response from daemon (HTTP ${String(response.status)})`,
     );
   }
-  const fallback =
-    response.statusText.trim().length > 0
-      ? `HTTP ${String(response.status)}: ${response.statusText}`
-      : `HTTP ${String(response.status)}`;
-  throw new ApiClientError(fallback, response.status);
 }
 
-/** Fetches the full sessions and approvals snapshot from the daemon. */
-export async function fetchSessions(
-  baseUrl = getDaemonBaseUrl(),
-): Promise<GetSessionsResponse> {
-  const response = await fetch(buildUrl(baseUrl, API_ROUTES.sessions), {
-    method: 'GET',
-    headers: { Accept: 'application/json' },
-  });
-  if (!response.ok) {
-    return throwApiError(response);
+async function parseApiError(response: Response): Promise<DaemonApiError> {
+  try {
+    const raw = (await response.json()) as unknown;
+    const parsed = apiErrorResponseSchema.safeParse(raw);
+    if (parsed.success) {
+      return new DaemonApiError(
+        parsed.data.error,
+        response.status,
+        parsed.data.code,
+        parsed.data.details,
+      );
+    }
+  } catch {
+    // Fall back to HTTP status text when error body is not JSON.
   }
-  const body = await parseJsonResponse(response);
-  return getSessionsResponseSchema.parse(body);
+
+  const fallbackMessage =
+    response.statusText || `HTTP ${String(response.status)}`;
+  return new DaemonApiError(fallbackMessage, response.status);
 }
 
-/** Submits an approval decision (allow or deny) to the daemon. */
-export async function decideApproval(
-  id: string,
-  payload: ApprovalDecideRequest,
-  baseUrl = getDaemonBaseUrl(),
-): Promise<ApprovalDecideResponse> {
-  const response = await fetch(buildUrl(baseUrl, getApprovalDecidePath(id)), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
+async function requestJson<T>(
+  fetchFn: typeof globalThis.fetch,
+  url: string,
+  init: RequestInit,
+  schema: SchemaParser<T>,
+): Promise<T> {
+  const response = await fetchFn(url, init);
+  if (!response.ok) {
+    throw await parseApiError(response);
+  }
+
+  const payload = await parseJsonBody(response);
+  const parsed = schema.safeParse(payload);
+  if (!parsed.success) {
+    throw new Error(`Invalid daemon response schema: ${parsed.error.message}`);
+  }
+  return parsed.data;
+}
+
+/** Creates a schema-validated daemon HTTP API client. */
+export function createDaemonApiClient(
+  options: DaemonApiClientOptions = {},
+): DaemonApiClient {
+  const baseUrl = resolveApiBaseUrl(options.baseUrl);
+  const fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
+
+  const buildUrl = (path: string): string => `${baseUrl}${path}`;
+
+  return {
+    getSessions(signal?: AbortSignal): Promise<GetSessionsResponse> {
+      return requestJson(
+        fetchFn,
+        buildUrl(API_ROUTES.sessions),
+        { method: 'GET', signal },
+        getSessionsResponseSchema,
+      );
     },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok) {
-    return throwApiError(response);
-  }
-  const body = await parseJsonResponse(response);
-  return approvalDecideResponseSchema.parse(body);
+
+    async decideApproval(
+      approvalId: string,
+      input: ApprovalDecideRequest,
+      signal?: AbortSignal,
+    ): Promise<ApprovalDecideResponse> {
+      const validId = approvalIdSchema.parse(approvalId);
+      const validInput = approvalDecideRequestSchema.parse(input);
+      return requestJson(
+        fetchFn,
+        buildUrl(getApprovalDecidePath(validId)),
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(validInput),
+          signal,
+        },
+        approvalDecideResponseSchema,
+      );
+    },
+
+    async archiveSession(
+      sessionId: string,
+      signal?: AbortSignal,
+    ): Promise<SessionArchiveResponse> {
+      const validId = sessionIdSchema.parse(sessionId);
+      return requestJson(
+        fetchFn,
+        buildUrl(getSessionArchivePath(validId)),
+        { method: 'POST', signal },
+        sessionArchiveResponseSchema,
+      );
+    },
+
+    seedMockData(signal?: AbortSignal): Promise<DebugMockResponse> {
+      return requestJson(
+        fetchFn,
+        buildUrl(API_ROUTES.debugMock),
+        { method: 'POST', signal },
+        debugMockResponseSchema,
+      );
+    },
+  };
 }
 
-/** Archives a session via POST /api/sessions/:id/archive. */
-export async function archiveSession(
-  id: string,
-  baseUrl = getDaemonBaseUrl(),
+function getDefaultClient(): DaemonApiClient {
+  return createDaemonApiClient();
+}
+
+/** Fetches the current sessions and approvals snapshot from the daemon. */
+export function fetchSessions(
+  signal?: AbortSignal,
+): Promise<GetSessionsResponse> {
+  return getDefaultClient().getSessions(signal);
+}
+
+/** Submits a human decision for a pending approval request. */
+export function decideApproval(
+  approvalId: string,
+  input: ApprovalDecideRequest,
+  signal?: AbortSignal,
+): Promise<ApprovalDecideResponse> {
+  return getDefaultClient().decideApproval(approvalId, input, signal);
+}
+
+/** Archives a session in the daemon. */
+export function archiveSession(
+  sessionId: string,
+  signal?: AbortSignal,
 ): Promise<SessionArchiveResponse> {
-  const response = await fetch(buildUrl(baseUrl, getSessionArchivePath(id)), {
-    method: 'POST',
-    headers: { Accept: 'application/json' },
-  });
-  if (!response.ok) {
-    return throwApiError(response);
-  }
-  const body = await parseJsonResponse(response);
-  return sessionArchiveResponseSchema.parse(body);
+  return getDefaultClient().archiveSession(sessionId, signal);
+}
+
+/** Seeds synthetic mock sessions and approvals in the daemon. */
+export function seedMockData(signal?: AbortSignal): Promise<DebugMockResponse> {
+  return getDefaultClient().seedMockData(signal);
 }

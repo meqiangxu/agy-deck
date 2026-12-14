@@ -1,6 +1,6 @@
 import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useDashboardStore } from './useDashboardStore.js';
+import { dashboardStore } from './dashboard-store.js';
 
 function makeSession(overrides: Partial<SessionState> = {}): SessionState {
   return {
@@ -33,10 +33,10 @@ function makeApproval(
   };
 }
 
-describe('useDashboardStore', () => {
+describe('dashboardStore mission-control actions', () => {
   beforeEach(() => {
-    useDashboardStore.getState().reset();
-    useDashboardStore.getState().setConnectionStatus('connected');
+    dashboardStore.getState().reset();
+    dashboardStore.getState().setConnectionStatus('connected');
   });
 
   afterEach(() => {
@@ -45,7 +45,7 @@ describe('useDashboardStore', () => {
 
   it('records approval error on 500 and preserves pending state', async () => {
     const approval = makeApproval();
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'APPROVAL_CREATED',
       payload: approval,
     });
@@ -60,11 +60,11 @@ describe('useDashboardStore', () => {
       ),
     );
 
-    await useDashboardStore
+    await dashboardStore
       .getState()
       .decideApproval(approval.id, { decision: 'allow' });
 
-    const state = useDashboardStore.getState();
+    const state = dashboardStore.getState();
     expect(state.submittingApprovalIds[approval.id]).toBeUndefined();
     expect(state.approvalErrors[approval.id]).toBe('Internal error');
   });
@@ -73,8 +73,8 @@ describe('useDashboardStore', () => {
     const a1 = makeApproval({ id: '00000000-0000-4000-8000-000000000001' });
     const a2 = makeApproval({ id: '00000000-0000-4000-8000-000000000002' });
 
-    useDashboardStore.setState({
-      approvalsById: { [a1.id]: a1, [a2.id]: a2 },
+    dashboardStore.setState({
+      approvals: { [a1.id]: a1, [a2.id]: a2 },
       approvalErrors: { [a2.id]: 'Transient error' },
     });
 
@@ -96,20 +96,20 @@ describe('useDashboardStore', () => {
         ),
       );
 
-    await useDashboardStore
+    await dashboardStore
       .getState()
       .decideApproval(a1.id, { decision: 'allow' });
 
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    const state = useDashboardStore.getState();
-    expect(state.approvalsById[a1.id]?.status).toBe('approved');
+    const state = dashboardStore.getState();
+    expect(state.approvals[a1.id]?.status).toBe('approved');
     expect(state.approvalErrors[a1.id]).toBeUndefined();
     expect(state.approvalErrors[a2.id]).toBe('Transient error');
   });
 
   it('records archiveError on failure and clears it on SESSION_UPSERT', async () => {
     const session = makeSession();
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'SESSION_UPSERT',
       payload: session,
     });
@@ -121,20 +121,18 @@ describe('useDashboardStore', () => {
       }),
     );
 
-    await useDashboardStore.getState().archiveSession(session.id);
-    expect(useDashboardStore.getState().archiveErrors[session.id]).toBe(
+    await dashboardStore.getState().archiveSession(session.id);
+    expect(dashboardStore.getState().archiveErrors[session.id]).toBe(
       'Archive failed',
     );
     expect(
-      useDashboardStore.getState().archivingSessionIds[session.id],
+      dashboardStore.getState().archivingSessionIds[session.id],
     ).toBeUndefined();
 
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'SESSION_UPSERT',
       payload: { ...session, status: 'archived' },
     });
-    expect(
-      useDashboardStore.getState().archiveErrors[session.id],
-    ).toBeUndefined();
+    expect(dashboardStore.getState().archiveErrors[session.id]).toBeUndefined();
   });
 });

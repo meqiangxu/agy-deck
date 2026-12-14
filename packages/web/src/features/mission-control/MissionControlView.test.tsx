@@ -2,7 +2,7 @@ import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useDashboardStore } from '../../store/useDashboardStore.js';
+import { dashboardStore } from '../../store/dashboard-store.js';
 import { MissionControlView } from './MissionControlView.js';
 
 function makeSession(overrides: Partial<SessionState> = {}): SessionState {
@@ -40,8 +40,8 @@ function makeApproval(
 
 describe('MissionControlView integration', () => {
   beforeEach(() => {
-    useDashboardStore.getState().reset();
-    useDashboardStore.getState().setConnectionStatus('connected');
+    dashboardStore.getState().reset();
+    dashboardStore.getState().setConnectionStatus('connected');
   });
 
   afterEach(() => {
@@ -70,7 +70,7 @@ describe('MissionControlView integration', () => {
     render(<MissionControlView />);
 
     act(() => {
-      useDashboardStore.getState().applyWsEvent({
+      dashboardStore.getState().applyWsEvent({
         type: 'INIT_STATE',
         payload: { sessions: [s1, s2], approvals: [] },
       });
@@ -81,7 +81,7 @@ describe('MissionControlView integration', () => {
     ).not.toBeInTheDocument();
 
     act(() => {
-      useDashboardStore.getState().applyWsEvent({
+      dashboardStore.getState().applyWsEvent({
         type: 'APPROVAL_CREATED',
         payload: approval,
       });
@@ -92,7 +92,9 @@ describe('MissionControlView integration', () => {
 
     await user.click(within(queue).getByRole('button', { name: /Approve/ }));
     expect(fetchMock).toHaveBeenCalledWith(
-      `http://127.0.0.1:4099/api/approvals/${approval.id}/decide`,
+      expect.stringMatching(
+        new RegExp(`/api/approvals/${approval.id}/decide$`),
+      ),
       expect.objectContaining({
         method: 'POST',
         body: JSON.stringify({ decision: 'allow' }),
@@ -141,7 +143,7 @@ describe('MissionControlView integration', () => {
     );
 
     act(() => {
-      useDashboardStore.getState().applyWsEvent({
+      dashboardStore.getState().applyWsEvent({
         type: 'INIT_STATE',
         payload: { sessions: [s1], approvals: [approval] },
       });
@@ -158,7 +160,9 @@ describe('MissionControlView integration', () => {
 
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        `http://127.0.0.1:4099/api/approvals/${approval.id}/decide`,
+        expect.stringMatching(
+          new RegExp(`/api/approvals/${approval.id}/decide$`),
+        ),
         expect.objectContaining({
           method: 'POST',
           body: JSON.stringify({
@@ -185,7 +189,7 @@ describe('MissionControlView integration', () => {
     });
 
     act(() => {
-      useDashboardStore.getState().applyWsEvent({
+      dashboardStore.getState().applyWsEvent({
         type: 'INIT_STATE',
         payload: { sessions: [s1, s2], approvals: [] },
       });
@@ -196,16 +200,16 @@ describe('MissionControlView integration', () => {
     expect(screen.queryByTestId('lane-archived')).not.toBeInTheDocument();
 
     await user.click(screen.getByTestId('session-card-s1'));
-    expect(useDashboardStore.getState().selectedSessionId).toBe('s1');
+    expect(dashboardStore.getState().selectedSessionId).toBe('s1');
 
     await user.click(screen.getByRole('button', { name: 'Repo' }));
-    expect(useDashboardStore.getState().selectedSessionId).toBe('s1');
+    expect(dashboardStore.getState().selectedSessionId).toBe('s1');
     expect(
       screen.getByTestId('repo-group-/workspace/app-a'),
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Show Archived (1)' }));
-    expect(useDashboardStore.getState().selectedSessionId).toBe('s1');
+    expect(dashboardStore.getState().selectedSessionId).toBe('s1');
     expect(screen.getByText('Other / No Git Repo')).toBeInTheDocument();
   });
 
@@ -224,7 +228,7 @@ describe('MissionControlView integration', () => {
     );
 
     act(() => {
-      useDashboardStore.getState().applyWsEvent({
+      dashboardStore.getState().applyWsEvent({
         type: 'INIT_STATE',
         payload: { sessions: [s1], approvals: [] },
       });
@@ -234,19 +238,19 @@ describe('MissionControlView integration', () => {
 
     const card = screen.getByTestId('session-card-s1');
     await user.click(within(card).getByRole('button', { name: 'Diff' }));
-    expect(useDashboardStore.getState().selectedSessionId).toBe('s1');
-    expect(useDashboardStore.getState().inspectorTab).toBe('diff');
+    expect(dashboardStore.getState().selectedSessionId).toBe('s1');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
 
     await user.click(within(card).getByRole('button', { name: 'Archive' }));
     await waitFor(() => {
       expect(fetchMock).toHaveBeenCalledWith(
-        'http://127.0.0.1:4099/api/sessions/s1/archive',
+        expect.stringMatching(/\/api\/sessions\/s1\/archive$/),
         expect.objectContaining({ method: 'POST' }),
       );
     });
 
     act(() => {
-      useDashboardStore.getState().applyWsEvent({
+      dashboardStore.getState().applyWsEvent({
         type: 'SESSION_UPSERT',
         payload: { ...s1, status: 'archived' },
       });

@@ -1,12 +1,37 @@
-import { MissionControlView } from './features/mission-control/MissionControlView.js';
+import { InspectorDrawer } from './components/InspectorDrawer.js';
+import { MainWorkspace } from './components/MainWorkspace.js';
+import { NewSessionModal } from './components/NewSessionModal.js';
+import { SidebarNav } from './components/SidebarNav.js';
+import { TopBar } from './components/TopBar.js';
+import { useDaemonConnection } from './ws/use-daemon-connection.js';
 
-/** Root Mission Control workspace shell. */
-export function App() {
+/** Props for {@link App}. */
+export interface AppProps {
+  connectWs?: boolean;
+  wsUrl?: string;
+  showDevTools?: boolean;
+}
+
+/** Root 4-zone Mission Control dashboard layout. */
+export function App({
+  connectWs = true,
+  wsUrl,
+  showDevTools = import.meta.env.DEV,
+}: AppProps) {
+  useDaemonConnection({
+    enabled: connectWs,
+    ...(wsUrl !== undefined ? { wsUrl } : {}),
+  });
+
   return (
-    <main className="min-h-screen bg-slate-950 p-6 text-slate-100">
-      <div className="mx-auto max-w-7xl">
-        <MissionControlView />
+    <div className="flex h-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100">
+      <TopBar showDevTools={showDevTools} />
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <SidebarNav />
+        <MainWorkspace />
       </div>
-    </main>
+      <InspectorDrawer />
+      <NewSessionModal />
+    </div>
   );
 }
