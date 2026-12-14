@@ -18,6 +18,8 @@ export {
 } from './components/common/StatusBadge.js';
 export {
   CodeDiffTab,
+  MAX_DIFF_PREVIEW_CHARS,
+  MAX_UNTRACKED_PREVIEW_CHARS,
   type CodeDiffTabProps,
   type SessionDiffFetcher,
 } from './components/inspector/CodeDiffTab.js';
@@ -90,6 +92,7 @@ export {
 } from './features/mission-control/mission-control-utils.js';
 export {
   DEFAULT_MAX_ACTIVITY_ENTRIES,
+  EMPTY_SESSION_ACTIVITIES,
   type SessionActivityEntry,
   type TimelineFilter,
   type TimelineItem,
@@ -134,8 +137,11 @@ export {
   selectDashboardCounts,
   selectOrderedApprovals,
   selectOrderedSessions,
+  selectPendingApprovalCount,
   selectPendingApprovals,
+  selectReviewSessionCount,
   selectReviewSessions,
+  selectSessionCount,
 } from './store/selectors.js';
 export {
   useDaemonConnection,

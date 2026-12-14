@@ -75,3 +75,36 @@ export function selectDashboardCounts(
 
   return { running, blocked, review };
 }
+
+/** Counts non-archived sessions with one or more dirty files. */
+export function selectReviewSessionCount(
+  sessions: Record<string, SessionState>,
+): number {
+  let count = 0;
+  for (const session of Object.values(sessions)) {
+    if (session.status !== 'archived' && session.dirtyFiles.length > 0) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+/** Counts all sessions in the store without sorting. */
+export function selectSessionCount(
+  sessions: Record<string, SessionState>,
+): number {
+  return Object.keys(sessions).length;
+}
+
+/** Counts approvals currently in `pending` status without sorting. */
+export function selectPendingApprovalCount(
+  approvals: Record<string, ApprovalRequest>,
+): number {
+  let count = 0;
+  for (const approval of Object.values(approvals)) {
+    if (approval.status === 'pending') {
+      count += 1;
+    }
+  }
+  return count;
+}

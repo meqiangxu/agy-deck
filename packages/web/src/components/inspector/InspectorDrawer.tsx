@@ -1,5 +1,7 @@
+import { type SessionState } from '@agy-deck/shared';
 import { X } from 'lucide-react';
-import { type KeyboardEvent, useEffect, useRef } from 'react';
+import { type KeyboardEvent, memo, useEffect, useMemo, useRef } from 'react';
+import { EMPTY_SESSION_ACTIVITIES } from '../../lib/activity-feed.js';
 import {
   type InspectorTab,
   useDashboardStore,
@@ -24,19 +26,60 @@ const TABS: ReadonlyArray<{
   { id: 'reply', label: 'Quick Reply' },
 ];
 
-/**
- * 45%-width right-hand slide-over drawer with WAI-ARIA tabs for Live Activity,
- * Code Diff, and Quick Reply, plus Escape-to-close support.
- */
-export function InspectorDrawer({
+const InspectorActivityPanel = memo(function InspectorActivityPanel({
+  sessionId,
+}: {
+  readonly sessionId: string;
+}) {
+  const activities = useDashboardStore(
+    (s) => s.activityBySessionId[sessionId] ?? EMPTY_SESSION_ACTIVITIES,
+  );
+  const approvals = useDashboardStore((s) => s.approvals);
+  const allApprovals = useMemo(() => Object.values(approvals), [approvals]);
+
+  return (
+    <LiveActivityTab
+      sessionId={sessionId}
+      activities={activities}
+      approvals={allApprovals}
+    />
+  );
+});
+
+function InspectorDiffPanel({
+  session,
+  diffFetcher,
+}: {
+  readonly session: SessionState;
+  readonly diffFetcher?: SessionDiffFetcher;
+}) {
+  const sessions = useDashboardStore((s) => s.sessions);
+  const allSessions = useMemo(() => Object.values(sessions), [sessions]);
+
+  return (
+    <CodeDiffTab
+      session={session}
+      allSessions={allSessions}
+      diffFetcher={diffFetcher}
+    />
+  );
+}
+
+interface InspectorDrawerContentProps extends InspectorDrawerProps {
+  readonly selectedSessionId: string;
+}
+
+function InspectorDrawerContent({
+  selectedSessionId,
   diffFetcher,
   onSendReply,
-}: InspectorDrawerProps) {
-  const selectedSessionId = useDashboardStore((s) => s.selectedSessionId);
+}: InspectorDrawerContentProps) {
   const inspectorTab = useDashboardStore((s) => s.inspectorTab);
-  const sessions = useDashboardStore((s) => s.sessions);
-  const approvals = useDashboardStore((s) => s.approvals);
-  const activityBySessionId = useDashboardStore((s) => s.activityBySessionId);
+  const session = useDashboardStore((s) => s.sessions[selectedSessionId]);
+  const parentSessionId = session?.parentSessionId;
+  const parentSession = useDashboardStore((s) =>
+    parentSessionId !== undefined ? s.sessions[parentSessionId] : undefined,
+  );
   const isNewSessionModalOpen = useDashboardStore(
     (s) => s.isNewSessionModalOpen,
   );
@@ -50,7 +93,7 @@ export function InspectorDrawer({
   >({});
 
   useEffect(() => {
-    if (selectedSessionId === null || isNewSessionModalOpen) {
+    if (isNewSessionModalOpen) {
       return;
     }
 
@@ -69,15 +112,7 @@ export function InspectorDrawer({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [selectedSessionId, isNewSessionModalOpen, closeInspector]);
-
-  if (selectedSessionId === null) {
-    return null;
-  }
-
-  const session = sessions[selectedSessionId];
-  const allSessions = Object.values(sessions);
-  const allApprovals = Object.values(approvals);
+  }, [isNewSessionModalOpen, closeInspector]);
 
   const handleTabKeyDown = (
     event: KeyboardEvent<HTMLButtonElement>,
@@ -146,11 +181,7 @@ export function InspectorDrawer({
         <>
           <InspectorHeader
             session={session}
-            parentSession={
-              session.parentSessionId !== undefined
-                ? sessions[session.parentSessionId]
-                : undefined
-            }
+            parentSession={parentSession}
             onSelectSession={(parentId) => {
               selectSession(parentId);
             }}
@@ -201,17 +232,12 @@ export function InspectorDrawer({
             className="flex-1 overflow-y-auto p-5"
           >
             {inspectorTab === 'activity' && (
-              <LiveActivityTab
-                sessionId={session.id}
-                activities={activityBySessionId[session.id] ?? []}
-                approvals={allApprovals}
-              />
+              <InspectorActivityPanel sessionId={session.id} />
             )}
             {inspectorTab === 'diff' && (
-              <CodeDiffTab
+              <InspectorDiffPanel
                 key={session.id}
                 session={session}
-                allSessions={allSessions}
                 diffFetcher={diffFetcher}
               />
             )}
@@ -226,5 +252,28 @@ export function InspectorDrawer({
         </>
       )}
     </aside>
+  );
+}
+
+/**
+ * 45%-width right-hand slide-over drawer with WAI-ARIA tabs for Live Activity,
+ * Code Diff, and Quick Reply, plus Escape-to-close support.
+ */
+export function InspectorDrawer({
+  diffFetcher,
+  onSendReply,
+}: InspectorDrawerProps) {
+  const selectedSessionId = useDashboardStore((s) => s.selectedSessionId);
+
+  if (selectedSessionId === null) {
+    return null;
+  }
+
+  return (
+    <InspectorDrawerContent
+      selectedSessionId={selectedSessionId}
+      diffFetcher={diffFetcher}
+      onSendReply={onSendReply}
+    />
   );
 }

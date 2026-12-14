@@ -465,4 +465,41 @@ describe('AttentionQueue', () => {
     await user.click(screen.getByRole('button', { name: 'Archive' }));
     expect(onArchiveSession).toHaveBeenCalledWith('err-2');
   });
+
+  it('memoizes formatted toolInput while typing in Reject input', async () => {
+    const user = userEvent.setup();
+    const approval = makeApproval({
+      toolName: 'custom_tool',
+      toolInput: { nested: { key: 'value' }, count: 2 },
+    });
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+
+    render(
+      <AttentionQueue
+        approvals={[approval]}
+        errorSessions={[]}
+        sessionsById={new Map()}
+        submittingApprovalIds={{}}
+        approvalErrors={{}}
+        archivingSessionIds={{}}
+        archiveErrors={{}}
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+        onSelectSession={vi.fn()}
+        onArchiveSession={vi.fn()}
+      />,
+    );
+
+    const countToolInputStringify = () =>
+      stringifySpy.mock.calls.filter(
+        ([arg]) => typeof arg === 'object' && arg !== null && 'nested' in arg,
+      ).length;
+
+    expect(countToolInputStringify()).toBe(1);
+
+    await user.click(screen.getByRole('button', { name: 'Reject' }));
+    await user.type(screen.getByLabelText('Rejection reason'), 'abcde');
+
+    expect(countToolInputStringify()).toBe(1);
+  });
 });

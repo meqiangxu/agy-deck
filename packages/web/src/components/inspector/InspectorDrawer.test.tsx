@@ -12,11 +12,16 @@ import {
   waitFor,
 } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
+import { Profiler } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DaemonApiError } from '../../api/client.js';
 import { App } from '../../App.js';
 import { dashboardStore } from '../../store/dashboard-store.js';
-import { CodeDiffTab } from './CodeDiffTab.js';
+import {
+  CodeDiffTab,
+  MAX_DIFF_PREVIEW_CHARS,
+  MAX_UNTRACKED_PREVIEW_CHARS,
+} from './CodeDiffTab.js';
 import { InspectorDrawer } from './InspectorDrawer.js';
 
 function makeSession(
@@ -463,6 +468,156 @@ describe('InspectorDrawer', () => {
     );
   });
 
+  it('skips re-renders when closed and on unrelated or no-op heartbeats', () => {
+    const onRender = vi.fn();
+    const s1 = makeSession({
+      id: 's-1',
+      title: 'Session 1',
+      status: 'running',
+      currentAction: 'Running tests',
+    });
+    const s2 = makeSession({
+      id: 's-2',
+      title: 'Session 2',
+      status: 'idle',
+      currentAction: 'Waiting',
+    });
+
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1, s2], approvals: [] },
+    });
+
+    render(
+      <Profiler id="inspector-drawer" onRender={onRender}>
+        <InspectorDrawer />
+      </Profiler>,
+    );
+
+    onRender.mockClear();
+
+    // Closed drawer ignores SESSION_UPSERT and APPROVAL_CREATED.
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'SESSION_UPSERT',
+        payload: makeSession({
+          id: 's-1',
+          currentAction: 'Updated while closed',
+          updatedAt: 1_700_000_001_000,
+        }),
+      });
+      dashboardStore.getState().applyWsEvent({
+        type: 'APPROVAL_CREATED',
+        payload: {
+          id: '22222222-2222-4222-8222-222222222222',
+          sessionId: 's-1',
+          cwd: '/repos/agy-deck',
+          toolName: 'run_command',
+          toolInput: { command: 'pnpm test' },
+          status: 'pending',
+          createdAt: 1_700_000_002_000,
+        },
+      });
+    });
+    expect(onRender).not.toHaveBeenCalled();
+
+    // Open on Live Activity for s-1.
+    act(() => {
+      dashboardStore.getState().selectSession('s-1', 'activity');
+    });
+    expect(screen.getByTestId('inspector-drawer')).toBeInTheDocument();
+    onRender.mockClear();
+
+    // Unrelated s-2 heartbeat does not re-render open s-1 drawer.
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'SESSION_UPSERT',
+        payload: makeSession({
+          id: 's-2',
+          currentAction: 'Still waiting',
+          updatedAt: 1_700_000_003_000,
+        }),
+      });
+    });
+    expect(onRender).not.toHaveBeenCalled();
+
+    // No-op heartbeat for s-1 preserves activityBySessionId reference.
+    const activityBefore = dashboardStore.getState().activityBySessionId['s-1'];
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'SESSION_UPSERT',
+        payload: makeSession({
+          id: 's-1',
+          currentAction: 'Updated while closed',
+          contextUsagePct: 60,
+          updatedAt: 1_700_000_004_000,
+        }),
+      });
+    });
+    expect(dashboardStore.getState().activityBySessionId['s-1']).toBe(
+      activityBefore,
+    );
+  });
+
+  it('truncates oversized tracked diffs and untracked files in CodeDiffTab', async () => {
+    const s1 = makeSession({
+      id: 'diff-trunc',
+      dirtyFiles: ['big.ts', 'new.txt'],
+    });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('diff-trunc', 'diff');
+
+    const oversizedDiff = 'd'.repeat(MAX_DIFF_PREVIEW_CHARS + 25);
+    const oversizedUntracked = 'u'.repeat(MAX_UNTRACKED_PREVIEW_CHARS + 10);
+    const diffFetcher = vi
+      .fn()
+      .mockResolvedValueOnce({
+        sessionId: 'diff-trunc',
+        diff: oversizedDiff,
+        dirtyFiles: ['big.ts', 'new.txt'],
+        untrackedFiles: [
+          { path: 'new.txt', binary: false, content: oversizedUntracked },
+        ],
+      })
+      .mockResolvedValueOnce({
+        sessionId: 'diff-trunc',
+        diff: 'e'.repeat(MAX_DIFF_PREVIEW_CHARS),
+        dirtyFiles: ['big.ts'],
+        untrackedFiles: [],
+      });
+
+    render(<InspectorDrawer diffFetcher={diffFetcher} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('diff-truncated-notice')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('diff-truncated-notice')).toHaveTextContent(
+      '25 characters omitted',
+    );
+    expect(screen.getByTestId('untracked-truncated-notice')).toHaveTextContent(
+      '10 characters omitted',
+    );
+
+    const pres = screen
+      .getByTestId('diff-preview-panel')
+      .querySelectorAll('pre');
+    expect(pres[0]?.textContent.length).toBe(MAX_DIFF_PREVIEW_CHARS);
+    expect(pres[1]?.textContent.length).toBe(MAX_UNTRACKED_PREVIEW_CHARS);
+
+    // Exact-limit diff shows no truncation notice.
+    act(() => {
+      screen.getByRole('button', { name: 'Refresh' }).click();
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId('diff-truncated-notice'),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   it('deduplicates conflictWithSessionIds in InspectorHeader', () => {
     const session = makeSession({
       id: 'dup-1',
@@ -473,7 +628,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [session], approvals: [] },
     });
-    dashboardStore.getState().openInspector('dup-1');
+    dashboardStore.getState().selectSession('dup-1');
 
     render(<InspectorDrawer />);
 
@@ -492,7 +647,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [session], approvals: [] },
     });
-    dashboardStore.getState().openInspector('esc-1', 'reply');
+    dashboardStore.getState().selectSession('esc-1', 'reply');
 
     render(<InspectorDrawer />);
 
@@ -523,7 +678,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [session], approvals: [] },
     });
-    dashboardStore.getState().openInspector('clean-refresh', 'diff');
+    dashboardStore.getState().selectSession('clean-refresh', 'diff');
 
     const diffFetcher = vi
       .fn()
@@ -572,7 +727,7 @@ describe('InspectorDrawer', () => {
       type: 'INIT_STATE',
       payload: { sessions: [sessionA, sessionB], approvals: [] },
     });
-    dashboardStore.getState().openInspector('session-a', 'diff');
+    dashboardStore.getState().selectSession('session-a', 'diff');
 
     let resolveB!: (value: SessionDiffResponse) => void;
     const diffFetcher = vi.fn((sessionId: string) => {
@@ -596,7 +751,7 @@ describe('InspectorDrawer', () => {
     });
 
     act(() => {
-      dashboardStore.getState().openInspector('session-b', 'diff');
+      dashboardStore.getState().selectSession('session-b', 'diff');
     });
 
     expect(

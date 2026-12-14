@@ -7,9 +7,14 @@ import {
   screen,
 } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
+import { Profiler } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App.js';
+import { MainWorkspace } from '../components/MainWorkspace.js';
+import { SidebarNav } from '../components/SidebarNav.js';
+import { TopBar } from '../components/TopBar.js';
 import { dashboardStore } from '../store/dashboard-store.js';
+import * as selectors from '../store/selectors.js';
 
 function makeSession(
   id: string,
@@ -150,6 +155,80 @@ describe('App 4-zone layout', () => {
     });
   });
 
+  it('skips unnecessary TopBar, SidebarNav, and MainWorkspace re-renders on no-op heartbeats', () => {
+    dashboardStore.getState().setConnectionStatus('connected');
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: {
+        sessions: [
+          makeSession('s1', {
+            status: 'running',
+            dirtyFiles: ['a.ts'],
+            contextUsagePct: 20,
+          }),
+        ],
+        approvals: [],
+      },
+    });
+
+    const topBarRenders = vi.fn();
+    const sidebarRenders = vi.fn();
+    const orderedSessionsSpy = vi.spyOn(selectors, 'selectOrderedSessions');
+    const pendingApprovalsSpy = vi.spyOn(selectors, 'selectPendingApprovals');
+
+    render(
+      <>
+        <Profiler id="top-bar" onRender={topBarRenders}>
+          <TopBar showDevTools={false} />
+        </Profiler>
+        <Profiler id="sidebar-nav" onRender={sidebarRenders}>
+          <SidebarNav />
+        </Profiler>
+        <MainWorkspace />
+      </>,
+    );
+
+    expect(orderedSessionsSpy).not.toHaveBeenCalled();
+    expect(pendingApprovalsSpy).toHaveBeenCalledTimes(1);
+
+    topBarRenders.mockClear();
+    sidebarRenders.mockClear();
+    pendingApprovalsSpy.mockClear();
+
+    // Heartbeat that leaves counts unchanged
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'SESSION_UPSERT',
+        payload: makeSession('s1', {
+          status: 'running',
+          dirtyFiles: ['a.ts'],
+          contextUsagePct: 55,
+          updatedAt: 1_700_000_005_000,
+        }),
+      });
+    });
+
+    expect(topBarRenders).not.toHaveBeenCalled();
+    expect(sidebarRenders).not.toHaveBeenCalled();
+    expect(orderedSessionsSpy).not.toHaveBeenCalled();
+    expect(pendingApprovalsSpy).not.toHaveBeenCalled();
+
+    // Status transition running -> blocked updates TopBar only
+    act(() => {
+      dashboardStore.getState().applyWsEvent({
+        type: 'SESSION_UPSERT',
+        payload: makeSession('s1', {
+          status: 'blocked',
+          dirtyFiles: ['a.ts'],
+          updatedAt: 1_700_000_010_000,
+        }),
+      });
+    });
+
+    expect(topBarRenders).toHaveBeenCalledTimes(1);
+    expect(sidebarRenders).not.toHaveBeenCalled();
+  });
+
   it('excludes archived sessions from MainWorkspace active session count', () => {
     const running = makeSession('run-1', { status: 'running' });
     const archived = makeSession('arch-1', { status: 'archived' });
@@ -187,7 +266,7 @@ describe('App 4-zone layout', () => {
         type: 'INIT_STATE',
         payload: { sessions: [session], approvals: [approval] },
       });
-      dashboardStore.getState().openInspector('s-1');
+      dashboardStore.getState().selectSession('s-1');
     });
 
     render(<App connectWs={false} />);

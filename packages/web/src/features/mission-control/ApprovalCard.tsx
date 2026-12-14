@@ -1,5 +1,11 @@
 import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
-import { type KeyboardEvent, type SubmitEvent, useState } from 'react';
+import {
+  type KeyboardEvent,
+  type SubmitEvent,
+  memo,
+  useMemo,
+  useState,
+} from 'react';
 import { formatToolInput } from '../../lib/tool-input.js';
 
 export interface ApprovalCardProps {
@@ -17,7 +23,7 @@ export interface ApprovalCardProps {
 }
 
 /** Renders a pending tool approval card with Approve and inline Reject. */
-export function ApprovalCard({
+export const ApprovalCard = memo(function ApprovalCard({
   approval,
   session,
   isFocused,
@@ -32,7 +38,10 @@ export function ApprovalCard({
 }: ApprovalCardProps) {
   const [isRejecting, setIsRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
-  const { primaryCommand, formattedJson } = formatToolInput(approval.toolInput);
+  const { primaryCommand, formattedJson } = useMemo(
+    () => formatToolInput(approval.toolInput),
+    [approval.toolInput],
+  );
   const trimmedTitle = session?.title.trim();
   const sessionTitle =
     trimmedTitle && trimmedTitle.length > 0 ? trimmedTitle : approval.sessionId;
@@ -190,4 +199,4 @@ export function ApprovalCard({
       ) : null}
     </article>
   );
-}
+});

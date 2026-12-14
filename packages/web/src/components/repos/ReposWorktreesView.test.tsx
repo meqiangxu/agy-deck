@@ -167,6 +167,57 @@ describe('ReposWorktreesView', () => {
     expect(dashboardStore.getState().inspectorTab).toBe('diff');
   });
 
+  it('prefers non-archived owner and preserves overlap markers in RepoGroupCard', async () => {
+    const user = userEvent.setup();
+    const archivedOwner = makeSession({
+      id: 'a-archived',
+      title: 'Archived Owner',
+      cwd: '/repos/app',
+      repoRoot: '/repos/app',
+      status: 'archived',
+      dirtyFiles: ['shared.ts', 'old.ts'],
+    });
+    const activeOwner = makeSession({
+      id: 'b-active',
+      title: 'Active Owner',
+      cwd: '/repos/app',
+      repoRoot: '/repos/app',
+      status: 'running',
+      dirtyFiles: ['shared.ts'],
+    });
+    const activePeer = makeSession({
+      id: 'c-peer',
+      title: 'Active Peer',
+      cwd: '/repos/app',
+      repoRoot: '/repos/app',
+      status: 'idle',
+      dirtyFiles: ['shared.ts', 'peer.ts'],
+    });
+
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: {
+        sessions: [archivedOwner, activeOwner, activePeer],
+        approvals: [],
+      },
+    });
+
+    render(<App connectWs={false} showDevTools={false} />);
+    await user.click(screen.getByRole('button', { name: 'Repos & Worktrees' }));
+    await user.click(screen.getByLabelText(/Show archived \(1\)/i));
+
+    // Overlapping file shows conflict banner and prefers non-archived owner.
+    expect(screen.getByTestId('overlapping-files-banner')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'shared.ts' }));
+    expect(dashboardStore.getState().selectedSessionId).toBe('b-active');
+
+    await user.click(screen.getByRole('button', { name: 'peer.ts' }));
+    expect(dashboardStore.getState().selectedSessionId).toBe('c-peer');
+
+    await user.click(screen.getByRole('button', { name: 'old.ts' }));
+    expect(dashboardStore.getState().selectedSessionId).toBe('a-archived');
+  });
+
   it('persists showArchivedSessions across view switches and stays synced', async () => {
     const user = userEvent.setup();
     const active = makeSession({
