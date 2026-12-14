@@ -72,9 +72,7 @@ export function createDaemonServer(
 
     const activeApprovalQueue = new ApprovalQueue({
       store,
-      ...(options.approvalTimeoutMs !== undefined
-        ? { defaultTimeoutMs: options.approvalTimeoutMs }
-        : {}),
+      defaultTimeoutMs: config.approvalTimeoutMs,
     });
     activeApprovalQueue.expireOrphanedApprovals('Daemon restarted');
     approvalQueue = activeApprovalQueue;
@@ -98,6 +96,7 @@ export function createDaemonServer(
     const httpServer = createAdaptorServer({
       fetch: app.fetch,
     }) as HttpServer;
+    httpServer.requestTimeout = 0;
 
     activeWsHub.attach(httpServer, API_ROUTES.ws, () => store.getSnapshot());
 

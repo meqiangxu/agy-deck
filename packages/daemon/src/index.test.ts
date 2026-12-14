@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_APPROVAL_TIMEOUT_MS } from '@agy-deck/shared';
 import {
   getDefaultDaemonConfig,
   isLoopbackOrigin,
@@ -30,6 +31,7 @@ describe('resolveDaemonConfig', () => {
         AGY_DECK_GIT_PROBE_TIMEOUT_MS: '1500',
         AGY_DECK_GIT_PROBE_DEBOUNCE_MS: '0',
         AGY_DECK_GIT_PROBE_CONCURRENCY: '2',
+        AGY_DECK_APPROVAL_TIMEOUT_MS: '600000',
       },
     );
 
@@ -44,7 +46,20 @@ describe('resolveDaemonConfig', () => {
       gitProbeTimeoutMs: 1_500,
       gitProbeDebounceMs: 0,
       gitProbeConcurrency: 2,
+      approvalTimeoutMs: 600_000,
     });
+  });
+
+  it('defaults approvalTimeoutMs and lets options override env', () => {
+    expect(resolveDaemonConfig({}, {}).approvalTimeoutMs).toBe(
+      DEFAULT_APPROVAL_TIMEOUT_MS,
+    );
+    expect(
+      resolveDaemonConfig(
+        { approvalTimeoutMs: 120_000 },
+        { AGY_DECK_APPROVAL_TIMEOUT_MS: '600000' },
+      ).approvalTimeoutMs,
+    ).toBe(120_000);
   });
 
   it('rejects non-loopback hosts', () => {
@@ -78,6 +93,24 @@ describe('resolveDaemonConfig', () => {
     expect(() => resolveDaemonConfig({ gitProbeConcurrency: 0 })).toThrow(
       RangeError,
     );
+    expect(() => resolveDaemonConfig({ approvalTimeoutMs: 0 })).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonConfig({ approvalTimeoutMs: -1 })).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonConfig({ approvalTimeoutMs: 1.5 })).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      resolveDaemonConfig({}, { AGY_DECK_APPROVAL_TIMEOUT_MS: '0' }),
+    ).toThrow(RangeError);
+    expect(() =>
+      resolveDaemonConfig({}, { AGY_DECK_APPROVAL_TIMEOUT_MS: '-10' }),
+    ).toThrow(RangeError);
+    expect(() =>
+      resolveDaemonConfig({}, { AGY_DECK_APPROVAL_TIMEOUT_MS: 'not-a-number' }),
+    ).toThrow(RangeError);
   });
 });
 

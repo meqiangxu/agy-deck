@@ -1,6 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import {
+  DEFAULT_APPROVAL_TIMEOUT_MS,
   DEFAULT_DAEMON_HOST,
   DEFAULT_DAEMON_PORT,
   DEFAULT_GIT_PROBE_INTERVAL_MS,
@@ -56,6 +57,7 @@ export interface DaemonConfig {
   gitProbeTimeoutMs: number;
   gitProbeDebounceMs: number;
   gitProbeConcurrency: number;
+  approvalTimeoutMs: number;
 }
 
 /** Programmatic overrides for creating a daemon server instance. */
@@ -251,6 +253,17 @@ export function resolveDaemonConfig(
           Number.MAX_SAFE_INTEGER,
         );
 
+  const approvalTimeoutMs =
+    options.approvalTimeoutMs !== undefined
+      ? validatePositiveInt(options.approvalTimeoutMs, 'approvalTimeoutMs')
+      : parseIntegerOption(
+          env.AGY_DECK_APPROVAL_TIMEOUT_MS,
+          DEFAULT_APPROVAL_TIMEOUT_MS,
+          'AGY_DECK_APPROVAL_TIMEOUT_MS',
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+
   return {
     host,
     port,
@@ -262,5 +275,6 @@ export function resolveDaemonConfig(
     gitProbeTimeoutMs,
     gitProbeDebounceMs,
     gitProbeConcurrency,
+    approvalTimeoutMs,
   };
 }
