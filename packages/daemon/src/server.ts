@@ -20,6 +20,7 @@ export interface DaemonServer {
   readonly config: DaemonConfig;
   readonly store: DaemonStore;
   readonly approvalQueue: ApprovalQueue;
+  readonly gitProbeScheduler: GitProbeScheduler;
   start(): Promise<DaemonRuntimeInfo>;
   stop(): Promise<void>;
 }
@@ -66,15 +67,16 @@ export function createDaemonServer(
       onSessionCwdChange: (session) => {
         schedulerRef.current?.scheduleCwd(session.cwd);
       },
+      onSessionArchive: () => {
+        schedulerRef.current?.pruneWorktrees();
+      },
     });
 
     store.hydrate(config.projectsCachePath);
 
     const activeApprovalQueue = new ApprovalQueue({
       store,
-      ...(options.approvalTimeoutMs !== undefined
-        ? { defaultTimeoutMs: options.approvalTimeoutMs }
-        : {}),
+      defaultTimeoutMs: config.approvalTimeoutMs,
     });
     activeApprovalQueue.expireOrphanedApprovals('Daemon restarted');
     approvalQueue = activeApprovalQueue;
@@ -98,6 +100,7 @@ export function createDaemonServer(
     const httpServer = createAdaptorServer({
       fetch: app.fetch,
     }) as HttpServer;
+    httpServer.requestTimeout = 0;
 
     activeWsHub.attach(httpServer, API_ROUTES.ws, () => store.getSnapshot());
 
@@ -246,6 +249,7 @@ export function createDaemonServer(
       config,
       store,
       approvalQueue: activeApprovalQueue,
+      gitProbeScheduler,
       start,
       stop,
     };

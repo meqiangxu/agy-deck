@@ -640,6 +640,100 @@ describe('runApprovalGate & requestApprovalFromDaemon integration', () => {
       await stopHttpServer(hangingServer.server);
     }
   });
+
+  it('preserves timeout precedence options > env > payload > default', async () => {
+    const capturedTimeouts: number[] = [];
+    const server = await startHttpServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        const parsed = approvalWaitRequestSchema.parse(
+          JSON.parse(Buffer.concat(chunks).toString('utf8')),
+        );
+        capturedTimeouts.push(parsed.timeoutMs ?? -1);
+        const delayMs = parsed.timeoutMs === 120 ? 60 : 5;
+        setTimeout(() => {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              approvalId: randomUUID(),
+              status: 'approved',
+              decision: 'allow',
+            }),
+          );
+        }, delayMs);
+      });
+    });
+
+    try {
+      const endpoint = `${server.baseUrl}/api/approvals/wait`;
+
+      // 1. options.timeoutMs (120) overrides smaller payload.timeoutMs (30).
+      const r1 = await requestApprovalFromDaemon(
+        { ...payload, timeoutMs: 30 },
+        { endpoint, timeoutMs: 120 },
+      );
+      expect(r1.ok).toBe(true);
+      expect(capturedTimeouts.at(-1)).toBe(120);
+
+      // 2. options.timeoutMs (40) overrides larger payload.timeoutMs (200).
+      const r2 = await requestApprovalFromDaemon(
+        { ...payload, timeoutMs: 200 },
+        { endpoint, timeoutMs: 40 },
+      );
+      expect(r2.ok).toBe(true);
+      expect(capturedTimeouts.at(-1)).toBe(40);
+
+      // 3. AGY_DECK_APPROVAL_TIMEOUT_MS overrides smaller payload.timeoutMs.
+      const r3 = await requestApprovalFromDaemon(
+        { ...payload, timeoutMs: 30 },
+        { endpoint, env: { AGY_DECK_APPROVAL_TIMEOUT_MS: '120' } },
+      );
+      expect(r3.ok).toBe(true);
+      expect(capturedTimeouts.at(-1)).toBe(120);
+
+      const gateOut = createCaptureWritable();
+      const gateRes = await runApprovalGate({
+        stdin: createStdinStream(JSON.stringify({ ...payload, timeoutMs: 30 })),
+        stdout: gateOut.stream,
+        baseUrl: server.baseUrl,
+        env: { AGY_DECK_APPROVAL_TIMEOUT_MS: '120' },
+      });
+      expect(gateRes.outcome).toBe('decided');
+      expect(capturedTimeouts.at(-1)).toBe(120);
+
+      // 4. options.timeoutMs overrides AGY_DECK_APPROVAL_TIMEOUT_MS.
+      const r4 = await requestApprovalFromDaemon(
+        { ...payload, timeoutMs: 30 },
+        {
+          endpoint,
+          timeoutMs: 90,
+          env: { AGY_DECK_APPROVAL_TIMEOUT_MS: '120' },
+        },
+      );
+      expect(r4.ok).toBe(true);
+      expect(capturedTimeouts.at(-1)).toBe(90);
+
+      // 5. Fallback to payload.timeoutMs when neither options nor env is set.
+      const r5 = await requestApprovalFromDaemon(
+        { ...payload, timeoutMs: 75 },
+        { endpoint, env: {} },
+      );
+      expect(r5.ok).toBe(true);
+      expect(capturedTimeouts.at(-1)).toBe(75);
+
+      // 6. Overrides exceeding DEFAULT_APPROVAL_TIMEOUT_MS are clamped.
+      const r6 = await requestApprovalFromDaemon(
+        { ...payload, timeoutMs: 30 },
+        { endpoint, timeoutMs: DEFAULT_APPROVAL_TIMEOUT_MS + 60_000 },
+      );
+      expect(r6.ok).toBe(true);
+      expect(capturedTimeouts.at(-1)).toBe(DEFAULT_APPROVAL_TIMEOUT_MS);
+    } finally {
+      await stopHttpServer(server.server);
+    }
+  });
 });
 
 interface PendingEntry {

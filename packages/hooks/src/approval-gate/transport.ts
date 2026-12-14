@@ -166,6 +166,7 @@ export async function requestApprovalFromDaemon(
   options?: {
     endpoint?: string;
     timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
     maxResponseBytes?: number;
   },
@@ -176,7 +177,12 @@ export async function requestApprovalFromDaemon(
 
   let targetUrl: URL;
   try {
-    targetUrl = new URL(options?.endpoint ?? resolveApprovalEndpoint());
+    targetUrl = new URL(
+      options?.endpoint ??
+        resolveApprovalEndpoint(
+          options?.env !== undefined ? { env: options.env } : undefined,
+        ),
+    );
   } catch {
     return {
       ok: false,
@@ -205,6 +211,7 @@ export async function requestApprovalFromDaemon(
     ...(options?.timeoutMs !== undefined
       ? { timeoutMs: options.timeoutMs }
       : {}),
+    ...(options?.env !== undefined ? { env: options.env } : {}),
     ...(payload.timeoutMs !== undefined
       ? { fallbackTimeoutMs: payload.timeoutMs }
       : {}),
@@ -213,7 +220,6 @@ export async function requestApprovalFromDaemon(
     options?.maxResponseBytes ?? DEFAULT_MAX_APPROVAL_RESPONSE_BYTES;
 
   const payloadTimeoutMs = Math.min(
-    Math.max(1, Math.floor(payload.timeoutMs ?? configuredTimeoutMs)),
     configuredTimeoutMs,
     DEFAULT_APPROVAL_TIMEOUT_MS,
   );

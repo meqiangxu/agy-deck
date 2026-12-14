@@ -39,6 +39,8 @@ export class GitProbeScheduler {
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly worktreesByRepoRoot = new Map<string, GitWorktreeInfo[]>();
   private readonly abortController = new AbortController();
+  private activeProbes = 0;
+  private readonly slotWaiters: Array<(acquired: boolean) => void> = [];
   private sweepInFlight = false;
   private stopped = false;
 
@@ -53,6 +55,54 @@ export class GitProbeScheduler {
 
   private isStopped(): boolean {
     return this.stopped;
+  }
+
+  private acquireSlot(): Promise<boolean> {
+    if (this.isStopped()) {
+      return Promise.resolve(false);
+    }
+    if (this.activeProbes < this.concurrency) {
+      this.activeProbes += 1;
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      this.slotWaiters.push(resolve);
+    });
+  }
+
+  private releaseSlot(): void {
+    while (this.slotWaiters.length > 0) {
+      const next = this.slotWaiters.shift();
+      if (next === undefined) {
+        continue;
+      }
+      if (this.isStopped()) {
+        next(false);
+        continue;
+      }
+      next(true);
+      return;
+    }
+    this.activeProbes = Math.max(0, this.activeProbes - 1);
+  }
+
+  private async runProbeSafe(cwdKey: string): Promise<GitProbeResult> {
+    try {
+      return await this.probeFn(cwdKey, {
+        timeoutMs: this.timeoutMs,
+        signal: this.abortController.signal,
+      });
+    } catch (error: unknown) {
+      return {
+        kind: 'error',
+        cwd: cwdKey,
+        isGitRepo: false,
+        isWorktree: false,
+        dirtyFiles: [],
+        worktrees: [],
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 
   /** Starts the periodic Git probe timer if not already running or stopped. */
@@ -70,6 +120,10 @@ export class GitProbeScheduler {
     if (typeof this.timer.unref === 'function') {
       this.timer.unref();
     }
+
+    void this.probeAll().catch((error: unknown) => {
+      console.error('[daemon] Initial git probe sweep failed:', error);
+    });
   }
 
   /**
@@ -88,9 +142,12 @@ export class GitProbeScheduler {
     }
     this.debounceTimers.clear();
     this.pendingCwds.clear();
+    for (const wake of this.slotWaiters.splice(0)) {
+      wake(false);
+    }
     this.abortController.abort();
 
-    if (this.inFlightPromises.size > 0) {
+    while (this.inFlightPromises.size > 0) {
       await Promise.allSettled([...this.inFlightPromises]);
     }
   }
@@ -150,6 +207,7 @@ export class GitProbeScheduler {
         }
       }
       if (uniqueCwds.size === 0) {
+        this.pruneWorktrees();
         return [];
       }
       return await this.probeCwds([...uniqueCwds]);
@@ -164,6 +222,26 @@ export class GitProbeScheduler {
       return [];
     }
     return await this.probeCwds([path.resolve(cwd)]);
+  }
+
+  /**
+   * Prunes cached worktrees whose repository no longer has any active session.
+   */
+  pruneWorktrees(): void {
+    if (this.worktreesByRepoRoot.size === 0) {
+      return;
+    }
+    const activeRepoRoots = new Set<string>();
+    for (const session of this.store.getSnapshot().sessions) {
+      if (session.status !== 'archived' && session.repoRoot !== undefined) {
+        activeRepoRoots.add(path.resolve(session.repoRoot));
+      }
+    }
+    for (const repoRoot of this.worktreesByRepoRoot.keys()) {
+      if (!activeRepoRoots.has(repoRoot)) {
+        this.worktreesByRepoRoot.delete(repoRoot);
+      }
+    }
   }
 
   /** Returns cached worktree metadata for a canonical repoRoot. */
@@ -190,7 +268,7 @@ export class GitProbeScheduler {
     }
 
     const toRun: string[] = [];
-    for (const cwdKey of cwdKeys) {
+    for (const cwdKey of new Set(cwdKeys)) {
       if (this.inFlightCwds.has(cwdKey)) {
         this.pendingCwds.add(cwdKey);
       } else {
@@ -223,24 +301,30 @@ export class GitProbeScheduler {
                 return;
               }
 
-              const result = await this.probeFn(cwdKey, {
-                timeoutMs: this.timeoutMs,
-                signal: this.abortController.signal,
-              });
-              resultsByCwd.set(cwdKey, result);
+              const acquired = await this.acquireSlot();
+              if (!acquired) {
+                return;
+              }
 
-              if (result.kind === 'error' && !this.isStopped()) {
-                console.warn(
-                  `[daemon] Git probe failed for ${cwdKey}: ${result.error ?? 'unknown error'}`,
-                );
-              } else if (
-                result.kind === 'git' &&
-                result.repoRoot !== undefined
-              ) {
-                this.worktreesByRepoRoot.set(
-                  result.repoRoot,
-                  result.worktrees.map((entry) => ({ ...entry })),
-                );
+              try {
+                if (this.isStopped()) {
+                  return;
+                }
+                const result = await this.runProbeSafe(cwdKey);
+                if (this.isStopped()) {
+                  return;
+                }
+                resultsByCwd.set(cwdKey, result);
+
+                if (result.kind === 'error') {
+                  console.warn(
+                    `[daemon] Git probe failed for ${cwdKey}: ${
+                      result.error ?? 'unknown error'
+                    }`,
+                  );
+                }
+              } finally {
+                this.releaseSlot();
               }
             }
           })(),
@@ -268,6 +352,16 @@ export class GitProbeScheduler {
     for (const session of this.store.applyGitProbeResults(resultsByCwd)) {
       updatedSessions.set(session.id, session);
     }
+
+    for (const result of resultsByCwd.values()) {
+      if (result.kind === 'git' && result.repoRoot !== undefined) {
+        this.worktreesByRepoRoot.set(
+          path.resolve(result.repoRoot),
+          result.worktrees.map((entry) => ({ ...entry })),
+        );
+      }
+    }
+    this.pruneWorktrees();
 
     const trailingCwds: string[] = [];
     for (const cwdKey of toRun) {

@@ -35,11 +35,24 @@ export interface GitProbeResult {
   error?: string;
 }
 
+/** Parsed branch and dirty-file metadata from porcelain v2 status output. */
+export interface ParsedGitStatus {
+  branch?: string;
+  dirtyFiles: string[];
+}
+
 /** Options controlling a single Git directory probe. */
 export interface ProbeGitOptions {
   timeoutMs?: number;
   maxBufferBytes?: number;
   signal?: AbortSignal;
+}
+
+interface ExecGitOptions {
+  timeoutMs: number;
+  maxBufferBytes: number;
+  signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
 }
 
 interface ExecGitSuccess {
@@ -60,6 +73,108 @@ type ExecGitResult = ExecGitSuccess | ExecGitFailure;
 function normalizePorcelainPath(rawPath: string): string | undefined {
   const normalized = rawPath.replace(/\\/g, '/').replace(/\/+$/, '');
   return normalized.length > 0 ? normalized : undefined;
+}
+
+function sliceAfterSpaces(
+  entry: string,
+  spaceCount: number,
+): string | undefined {
+  let seen = 0;
+  for (let index = 0; index < entry.length; index += 1) {
+    if (entry[index] === ' ') {
+      seen += 1;
+      if (seen === spaceCount) {
+        return entry.slice(index + 1);
+      }
+    }
+  }
+  return undefined;
+}
+
+const BRANCH_HEAD_PREFIX = '# branch.head ';
+
+/**
+ * Parses `git status --porcelain=v2 --branch -z -uall` output into branch
+ * metadata and sorted, deduplicated repo-relative POSIX dirty file paths.
+ */
+export function parseGitStatusPorcelainV2(stdout: string): ParsedGitStatus {
+  const tokens = stdout.split('\0');
+  const files = new Set<string>();
+  let branch: string | undefined;
+
+  for (let index = 0; index < tokens.length; index += 1) {
+    const entry = tokens[index];
+    if (entry === undefined || entry.length === 0) {
+      continue;
+    }
+
+    if (entry.startsWith(BRANCH_HEAD_PREFIX)) {
+      const head = entry.slice(BRANCH_HEAD_PREFIX.length);
+      if (head === '(detached)') {
+        branch = 'HEAD';
+      } else if (head.length > 0) {
+        branch = head;
+      }
+      continue;
+    }
+
+    if (entry.startsWith('# ') || entry.startsWith('! ')) {
+      continue;
+    }
+
+    if (entry.startsWith('? ')) {
+      const filePath = normalizePorcelainPath(entry.slice(2));
+      if (filePath !== undefined) {
+        files.add(filePath);
+      }
+      continue;
+    }
+
+    if (entry.startsWith('1 ')) {
+      const rawPath = sliceAfterSpaces(entry, 8);
+      const filePath =
+        rawPath !== undefined ? normalizePorcelainPath(rawPath) : undefined;
+      if (filePath !== undefined) {
+        files.add(filePath);
+      }
+      continue;
+    }
+
+    if (entry.startsWith('2 ')) {
+      const rawPath = sliceAfterSpaces(entry, 9);
+      const filePath =
+        rawPath !== undefined ? normalizePorcelainPath(rawPath) : undefined;
+      if (filePath !== undefined) {
+        files.add(filePath);
+      }
+      index += 1;
+      const origRaw = tokens[index];
+      if (origRaw !== undefined) {
+        const origPath = normalizePorcelainPath(origRaw);
+        if (origPath !== undefined) {
+          files.add(origPath);
+        }
+      }
+      continue;
+    }
+
+    if (entry.startsWith('u ')) {
+      const rawPath = sliceAfterSpaces(entry, 10);
+      const filePath =
+        rawPath !== undefined ? normalizePorcelainPath(rawPath) : undefined;
+      if (filePath !== undefined) {
+        files.add(filePath);
+      }
+    }
+  }
+
+  const parsed: ParsedGitStatus = {
+    dirtyFiles: [...files].sort(),
+  };
+  if (branch !== undefined) {
+    parsed.branch = branch;
+  }
+  return parsed;
 }
 
 /**
@@ -206,11 +321,7 @@ export function buildGitEnv(
 function execGit(
   cwd: string,
   args: readonly string[],
-  options: {
-    timeoutMs: number;
-    maxBufferBytes: number;
-    signal?: AbortSignal;
-  },
+  options: ExecGitOptions,
 ): Promise<ExecGitResult> {
   return new Promise((resolve) => {
     execFile(
@@ -223,7 +334,7 @@ function execGit(
         encoding: 'utf8',
         windowsHide: true,
         signal: options.signal,
-        env: buildGitEnv(process.env),
+        env: options.env ?? buildGitEnv(process.env),
       },
       (error, stdout, stderr) => {
         if (!error) {
@@ -258,40 +369,6 @@ async function canonicalizePath(targetPath: string): Promise<string> {
 
 function isNotGitRepoFailure(failure: ExecGitFailure): boolean {
   return failure.code === 128 && /not a git repository/i.test(failure.stderr);
-}
-
-async function resolveGitBranch(
-  cwd: string,
-  execOptions: {
-    timeoutMs: number;
-    maxBufferBytes: number;
-    signal?: AbortSignal;
-  },
-): Promise<{ ok: true; branch?: string } | { ok: false; error: string }> {
-  const abbrev = await execGit(
-    cwd,
-    ['rev-parse', '--abbrev-ref', 'HEAD'],
-    execOptions,
-  );
-  if (abbrev.ok) {
-    const trimmed = abbrev.stdout.trim();
-    return trimmed.length > 0 ? { ok: true, branch: trimmed } : { ok: true };
-  }
-
-  if (abbrev.code === 128 && !abbrev.aborted) {
-    const symbolic = await execGit(
-      cwd,
-      ['symbolic-ref', '--short', 'HEAD'],
-      execOptions,
-    );
-    if (symbolic.ok) {
-      const trimmed = symbolic.stdout.trim();
-      return trimmed.length > 0 ? { ok: true, branch: trimmed } : { ok: true };
-    }
-    return { ok: false, error: symbolic.message };
-  }
-
-  return { ok: false, error: abbrev.message };
 }
 
 /**
@@ -341,10 +418,11 @@ export async function probeGitDirectory(
     };
   }
 
-  const execOptions = {
+  const execOptions: ExecGitOptions = {
     timeoutMs,
     maxBufferBytes,
     signal: options.signal,
+    env: buildGitEnv(process.env),
   };
 
   const toplevelRes = await execGit(
@@ -387,23 +465,15 @@ export async function probeGitDirectory(
     };
   }
 
-  const [branchRes, statusRes, worktreeRes] = await Promise.all([
-    resolveGitBranch(cwd, execOptions),
-    execGit(cwd, ['status', '--porcelain', '-z', '-uall'], execOptions),
+  const [statusRes, worktreeRes] = await Promise.all([
+    execGit(
+      cwd,
+      ['status', '--porcelain=v2', '--branch', '-z', '-uall'],
+      execOptions,
+    ),
     execGit(cwd, ['worktree', 'list', '--porcelain'], execOptions),
   ]);
 
-  if (!branchRes.ok) {
-    return {
-      kind: 'error',
-      cwd,
-      isGitRepo: false,
-      isWorktree: false,
-      dirtyFiles: [],
-      worktrees: [],
-      error: branchRes.error,
-    };
-  }
   if (!statusRes.ok) {
     return {
       kind: 'error',
@@ -427,7 +497,8 @@ export async function probeGitDirectory(
     };
   }
 
-  const dirtyFiles = parseGitStatusPorcelain(statusRes.stdout);
+  const parsedStatus = parseGitStatusPorcelainV2(statusRes.stdout);
+  const dirtyFiles = parsedStatus.dirtyFiles;
   const parsedWorktrees = parseGitWorktreeList(worktreeRes.stdout);
 
   const [toplevel, worktrees] = await Promise.all([
@@ -455,8 +526,8 @@ export async function probeGitDirectory(
     dirtyFiles,
     worktrees,
   };
-  if (branchRes.branch !== undefined) {
-    result.branch = branchRes.branch;
+  if (parsedStatus.branch !== undefined) {
+    result.branch = parsedStatus.branch;
   }
   return result;
 }

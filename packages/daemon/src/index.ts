@@ -40,8 +40,10 @@ export {
   type GitProbeOutcomeKind,
   type GitProbeResult,
   type GitWorktreeInfo,
+  type ParsedGitStatus,
   type ProbeGitOptions,
   parseGitStatusPorcelain,
+  parseGitStatusPorcelainV2,
   parseGitWorktreeList,
   probeGitDirectory,
 } from './git-prober.js';

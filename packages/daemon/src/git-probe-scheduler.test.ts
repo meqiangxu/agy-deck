@@ -248,8 +248,8 @@ describe('GitProbeScheduler', () => {
     const { store } = createTestStore();
     store.ingestStatus({ id: 's1', cwd: '/repo/interval' });
 
-    const errorSpy = vi
-      .spyOn(console, 'error')
+    const warnSpy = vi
+      .spyOn(console, 'warn')
       .mockImplementation(() => undefined);
     let shouldFail = false;
     let probeCount = 0;
@@ -273,24 +273,24 @@ describe('GitProbeScheduler', () => {
     scheduler.start();
 
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(probeCount).toBe(1);
+    // 1 immediate probe on start() + 1 periodic probe at 1_000ms.
+    expect(probeCount).toBe(2);
 
     shouldFail = true;
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(probeCount).toBe(2);
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[daemon] Git probe sweep failed:',
-      expect.any(Error),
+    expect(probeCount).toBe(3);
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[daemon] Git probe failed for /repo/interval: sweep boom',
     );
 
     await scheduler.stop();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(probeCount).toBe(2);
+    expect(probeCount).toBe(3);
 
     // Calling start() after stop() is a no-op.
     scheduler.start();
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(probeCount).toBe(2);
+    expect(probeCount).toBe(3);
   });
 
   it('returns defensive copies from getWorktrees() and getAllWorktrees()', async () => {
@@ -351,8 +351,8 @@ describe('GitProbeScheduler', () => {
     store.ingestStatus({ id: 's1', cwd: '/repo/zero' });
     store.ingestStatus({ id: 's2', cwd: '/repo/nonzero' });
 
-    const errorSpy = vi
-      .spyOn(console, 'error')
+    const warnSpy = vi
+      .spyOn(console, 'warn')
       .mockImplementation(() => undefined);
 
     const zeroScheduler = new GitProbeScheduler({
@@ -368,9 +368,8 @@ describe('GitProbeScheduler', () => {
     for (let i = 0; i < 10; i += 1) {
       await Promise.resolve();
     }
-    expect(errorSpy).toHaveBeenCalledWith(
-      '[daemon] Debounced git probe failed:',
-      expect.any(Error),
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[daemon] Git probe failed for /repo/zero: zero debounce boom',
     );
 
     const delayedScheduler = new GitProbeScheduler({
@@ -384,7 +383,10 @@ describe('GitProbeScheduler', () => {
 
     delayedScheduler.scheduleCwd('/repo/nonzero');
     await vi.advanceTimersByTimeAsync(50);
-    expect(errorSpy).toHaveBeenCalledTimes(2);
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[daemon] Git probe failed for /repo/nonzero: delayed debounce boom',
+    );
+    expect(warnSpy).toHaveBeenCalledTimes(2);
 
     await zeroScheduler.stop();
     await delayedScheduler.stop();
@@ -506,5 +508,250 @@ describe('GitProbeScheduler', () => {
     await Promise.all([stopPromise, delayedProbe]);
 
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('isolates probeFn throws/rejections and drains trailing pendingCwds', async () => {
+    const { store } = createTestStore();
+    store.ingestStatus({ id: 's-ok', cwd: '/repo/ok' });
+    store.ingestStatus({ id: 's-reject', cwd: '/repo/reject' });
+    store.ingestStatus({ id: 's-throw', cwd: '/repo/throw' });
+
+    store.applyGitProbeResults(
+      new Map([['/repo/reject', makeGitResult('/repo/reject', ['prior.ts'])]]),
+    );
+
+    const warnSpy = vi
+      .spyOn(console, 'warn')
+      .mockImplementation(() => undefined);
+
+    let rejectCalls = 0;
+    let releaseOk: (() => void) | undefined;
+    const scheduler = new GitProbeScheduler({
+      store,
+      intervalMs: 60_000,
+      timeoutMs: 1_000,
+      debounceMs: 0,
+      concurrency: 3,
+      probeFn: async (cwd) => {
+        if (cwd === '/repo/reject') {
+          rejectCalls += 1;
+          if (rejectCalls === 1) {
+            throw new Error('async failure');
+          }
+          return makeGitResult(cwd, ['recovered.ts']);
+        }
+        if (cwd === '/repo/throw') {
+          return (() => {
+            throw new Error('sync boom');
+          })();
+        }
+        await new Promise<void>((resolve) => {
+          releaseOk = resolve;
+        });
+        return makeGitResult(cwd, ['ok.ts']);
+      },
+    });
+
+    const sweepPromise = scheduler.probeAll();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Queue a trailing probe for /repo/reject while it is still inFlightCwds.
+    const trailingPromise = scheduler.probeCwd('/repo/reject');
+    releaseOk?.();
+
+    await Promise.all([sweepPromise, trailingPromise]);
+
+    expect(store.getSession('s-ok')?.dirtyFiles).toEqual(['ok.ts']);
+    expect(store.getSession('s-reject')?.dirtyFiles).toEqual(['recovered.ts']);
+    expect(rejectCalls).toBe(2);
+    expect(warnSpy).toHaveBeenCalled();
+
+    await scheduler.stop();
+  });
+
+  it('enforces global concurrency across overlapping probeAll, probeCwd, and scheduleCwd', async () => {
+    const { store } = createTestStore();
+    store.ingestStatus({ id: 's1', cwd: '/repo/1' });
+    store.ingestStatus({ id: 's2', cwd: '/repo/2' });
+    store.ingestStatus({ id: 's3', cwd: '/repo/3' });
+    store.ingestStatus({ id: 's4', cwd: '/repo/4' });
+
+    let active = 0;
+    let maxActive = 0;
+    const probed: string[] = [];
+
+    const scheduler = new GitProbeScheduler({
+      store,
+      intervalMs: 60_000,
+      timeoutMs: 1_000,
+      debounceMs: 0,
+      concurrency: 2,
+      probeFn: async (cwd) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        probed.push(cwd);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        active -= 1;
+        return makeGitResult(cwd, []);
+      },
+    });
+
+    const pAll = scheduler.probeAll();
+    const pCwd = scheduler.probeCwd('/repo/5');
+    scheduler.scheduleCwd('/repo/6');
+
+    await Promise.all([pAll, pCwd]);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(maxActive).toBe(2);
+    expect(new Set(probed)).toEqual(
+      new Set([
+        '/repo/1',
+        '/repo/2',
+        '/repo/3',
+        '/repo/4',
+        '/repo/5',
+        '/repo/6',
+      ]),
+    );
+
+    await scheduler.stop();
+  });
+
+  it('wakes queued semaphore waiters on stop() without running queued probes', async () => {
+    const { store } = createTestStore();
+    store.ingestStatus({ id: 's1', cwd: '/repo/q1' });
+    store.ingestStatus({ id: 's2', cwd: '/repo/q2' });
+    store.ingestStatus({ id: 's3', cwd: '/repo/q3' });
+
+    const started: string[] = [];
+    const scheduler = new GitProbeScheduler({
+      store,
+      intervalMs: 60_000,
+      timeoutMs: 1_000,
+      debounceMs: 10,
+      concurrency: 1,
+      probeFn: (cwd, options) => {
+        started.push(cwd);
+        return new Promise<GitProbeResult>((resolve) => {
+          options?.signal?.addEventListener('abort', () => {
+            resolve(makeGitResult(cwd, ['post-stop.ts']));
+          });
+        });
+      },
+    });
+
+    const probePromise = scheduler.probeAll();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(started).toEqual(['/repo/q1']);
+    await scheduler.stop();
+    await probePromise;
+
+    expect(started).toEqual(['/repo/q1']);
+    expect(store.getSession('s1')?.dirtyFiles).toEqual([]);
+    expect(scheduler.getAllWorktrees().size).toBe(0);
+  });
+
+  it('prunes worktreesByRepoRoot on archive, empty sweep, mid-probe archive, and not_git', async () => {
+    const { store } = createTestStore();
+    store.ingestStatus({ id: 'sa', cwd: '/repo/a' });
+    store.ingestStatus({ id: 'sb', cwd: '/repo/b' });
+
+    let mode: 'git' | 'not_git' = 'git';
+    const releaseMidProbes: Array<() => void> = [];
+    let holdMidProbe = false;
+
+    const scheduler = new GitProbeScheduler({
+      store,
+      intervalMs: 60_000,
+      timeoutMs: 1_000,
+      debounceMs: 10,
+      concurrency: 2,
+      probeFn: async (cwd) => {
+        if (holdMidProbe) {
+          await new Promise<void>((resolve) => {
+            releaseMidProbes.push(resolve);
+          });
+        }
+        if (mode === 'not_git' && cwd === '/repo/b') {
+          return {
+            kind: 'not_git',
+            cwd,
+            isGitRepo: false,
+            isWorktree: false,
+            dirtyFiles: [],
+            worktrees: [],
+          };
+        }
+        return makeGitResult(cwd, []);
+      },
+    });
+
+    await scheduler.probeAll();
+    expect(scheduler.getWorktrees('/repo/a')).toHaveLength(1);
+    expect(scheduler.getWorktrees('/repo/b')).toHaveLength(1);
+
+    // Archiving repo A + probeAll() prunes A while retaining B.
+    store.archiveSession('sa');
+    await scheduler.probeAll();
+    expect(scheduler.getWorktrees('/repo/a')).toEqual([]);
+    expect(scheduler.getWorktrees('/repo/b')).toHaveLength(1);
+
+    // Switching repo B to not_git prunes B.
+    mode = 'not_git';
+    await scheduler.probeAll();
+    expect(scheduler.getAllWorktrees().size).toBe(0);
+
+    // Mid-probe archive does not leave a stale worktree entry.
+    mode = 'git';
+    store.ingestStatus({ id: 'sc', cwd: '/repo/c' });
+    holdMidProbe = true;
+    const midProbePromise = scheduler.probeAll();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    store.archiveSession('sc');
+    for (const release of releaseMidProbes.splice(0)) {
+      release();
+    }
+    await midProbePromise;
+    expect(scheduler.getWorktrees('/repo/c')).toEqual([]);
+
+    // Empty probeAll() prunes any remaining cached entries.
+    holdMidProbe = false;
+    store.archiveSession('sb');
+    store.ingestStatus({ id: 'sd', cwd: '/repo/d' });
+    await scheduler.probeAll();
+    expect(scheduler.getWorktrees('/repo/d')).toHaveLength(1);
+    store.archiveSession('sd');
+    await scheduler.probeAll();
+    expect(scheduler.getAllWorktrees().size).toBe(0);
+
+    await scheduler.stop();
+  });
+
+  it('triggers an immediate initial probeAll() on start() and ignores duplicate start()', async () => {
+    const { store } = createTestStore();
+    store.ingestStatus({ id: 's1', cwd: '/repo/init' });
+
+    const probed: string[] = [];
+    const scheduler = new GitProbeScheduler({
+      store,
+      intervalMs: 60_000,
+      timeoutMs: 1_000,
+      debounceMs: 10,
+      concurrency: 1,
+      probeFn: (cwd) => {
+        probed.push(cwd);
+        return Promise.resolve(makeGitResult(cwd, ['init.ts']));
+      },
+    });
+
+    scheduler.start();
+    scheduler.start();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(probed).toEqual(['/repo/init']);
+    expect(store.getSession('s1')?.dirtyFiles).toEqual(['init.ts']);
+
+    await scheduler.stop();
   });
 });

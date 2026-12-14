@@ -6,6 +6,7 @@ import {
   type IngestStatusRequest,
   type ResolvedApprovalStatus,
   type SessionState,
+  type SessionStatus,
   type WsEvent,
   approvalIdSchema,
   approvalRequestSchema,
@@ -24,6 +25,19 @@ import {
 } from './projects-cache.js';
 
 const MOCK_APPROVAL_ID = '11111111-1111-4111-8111-111111111111';
+
+function isTerminalSessionStatus(status: SessionStatus): boolean {
+  switch (status) {
+    case 'archived':
+    case 'done':
+    case 'error':
+      return true;
+    case 'running':
+    case 'blocked':
+    case 'idle':
+      return false;
+  }
+}
 
 function hasMeaningfulIngestChange(
   previous: SessionState | undefined,
@@ -82,6 +96,7 @@ export interface DaemonStoreOptions {
   now?: () => number;
   onEvent?: (event: WsEvent) => void;
   onSessionCwdChange?: (session: SessionState) => void;
+  onSessionArchive?: (session: SessionState) => void;
 }
 
 /**
@@ -93,10 +108,12 @@ export class DaemonStore {
   private readonly now: () => number;
   private readonly onEvent?: (event: WsEvent) => void;
   private readonly onSessionCwdChange?: (session: SessionState) => void;
+  private readonly onSessionArchive?: (session: SessionState) => void;
   private readonly sessions = new Map<string, SessionState>();
   private readonly approvals = new Map<string, ApprovalRequest>();
   private readonly lastHeartbeatAt = new Map<string, number>();
   private readonly lastClientUpdatedAt = new Map<string, number>();
+  private readonly probedRepoRootCwds = new Map<string, string>();
   private projects = new Map<string, CachedProjectInfo>();
 
   constructor(options: DaemonStoreOptions) {
@@ -104,6 +121,7 @@ export class DaemonStore {
     this.now = options.now ?? (() => Date.now());
     this.onEvent = options.onEvent;
     this.onSessionCwdChange = options.onSessionCwdChange;
+    this.onSessionArchive = options.onSessionArchive;
   }
 
   /**
@@ -116,6 +134,7 @@ export class DaemonStore {
     this.approvals.clear();
     this.lastHeartbeatAt.clear();
     this.lastClientUpdatedAt.clear();
+    this.probedRepoRootCwds.clear();
 
     const hydratedAt = this.now();
     const persistedSessions = this.db.listSessions();
@@ -256,15 +275,20 @@ export class DaemonStore {
           : (cachedProject?.title ??
             (path.basename(normalized.cwd) || normalized.cwd));
 
-    const resolvedStatus =
-      normalized.status ??
-      (existing?.status === 'blocked' ? 'blocked' : 'running');
+    const hasPendingApproval = this.hasPendingApproval(normalized.id);
+    const resolvedStatus: SessionStatus =
+      hasPendingApproval &&
+      (normalized.status === undefined ||
+        !isTerminalSessionStatus(normalized.status))
+        ? 'blocked'
+        : (normalized.status ??
+          (existing?.status === 'blocked' ? 'blocked' : 'running'));
 
     const updatedAt = receivedAt;
 
+    const resolvedCwd = path.resolve(normalized.cwd);
     const cwdChanged =
-      existing !== undefined &&
-      path.resolve(existing.cwd) !== path.resolve(normalized.cwd);
+      existing !== undefined && path.resolve(existing.cwd) !== resolvedCwd;
 
     const dirtyFiles = normalized.dirtyFiles
       ? [...normalized.dirtyFiles]
@@ -292,10 +316,16 @@ export class DaemonStore {
       updatedAt,
     };
 
-    const repoRoot =
-      normalized.repoRoot ??
-      (!cwdChanged ? existing?.repoRoot : undefined) ??
-      cachedProject?.repoRoot;
+    const hasProbedRepoRoot =
+      existing !== undefined &&
+      !cwdChanged &&
+      existing.repoRoot !== undefined &&
+      this.probedRepoRootCwds.get(normalized.id) === resolvedCwd;
+    const repoRoot = hasProbedRepoRoot
+      ? existing.repoRoot
+      : (normalized.repoRoot ??
+        (!cwdChanged ? existing?.repoRoot : undefined) ??
+        cachedProject?.repoRoot);
     if (repoRoot !== undefined) {
       session.repoRoot = repoRoot;
     }
@@ -319,36 +349,15 @@ export class DaemonStore {
       session.parentSessionId = parentSessionId;
     }
 
-    const updatedPeers: SessionState[] = [];
     const conflictsMayHaveChanged =
       existing?.status !== session.status ||
       existing.cwd !== session.cwd ||
       existing.repoRoot !== session.repoRoot ||
       !stringArraysEqual(existing.dirtyFiles, session.dirtyFiles);
 
-    if (conflictsMayHaveChanged) {
-      const nextSessions = new Map(this.sessions);
-      nextSessions.set(session.id, session);
-      const conflictsById = computeSessionConflicts(nextSessions.values());
-      session.conflictWithSessionIds = conflictsById.get(session.id) ?? [];
-
-      for (const peer of this.sessions.values()) {
-        if (peer.id === session.id) {
-          continue;
-        }
-        const nextPeerConflicts = conflictsById.get(peer.id) ?? [];
-        if (
-          !stringArraysEqual(peer.conflictWithSessionIds, nextPeerConflicts)
-        ) {
-          updatedPeers.push({
-            ...peer,
-            dirtyFiles: [...peer.dirtyFiles],
-            conflictWithSessionIds: nextPeerConflicts,
-            updatedAt: receivedAt,
-          });
-        }
-      }
-    }
+    const updatedPeers = conflictsMayHaveChanged
+      ? this.recomputeConflictsForSession(session, receivedAt)
+      : [];
 
     const meaningfulChange = hasMeaningfulIngestChange(existing, session);
     if (meaningfulChange || updatedPeers.length > 0) {
@@ -382,6 +391,9 @@ export class DaemonStore {
     }
 
     this.sessions.set(session.id, session);
+    if (cwdChanged) {
+      this.probedRepoRootCwds.delete(session.id);
+    }
     if (clientUpdatedAt !== undefined) {
       // Bound ordering key by daemon receipt time so future-skewed timestamps
       // cannot poison the out-of-order guard for subsequent real heartbeats.
@@ -408,6 +420,11 @@ export class DaemonStore {
         path.resolve(existing.cwd) !== path.resolve(session.cwd))
     ) {
       this.onSessionCwdChange?.(session);
+    } else if (
+      session.status === 'archived' &&
+      existing?.status !== 'archived'
+    ) {
+      this.onSessionArchive?.(session);
     }
 
     return session;
@@ -426,19 +443,25 @@ export class DaemonStore {
     }
 
     const candidates = new Map<string, SessionState>();
+    const probedRepoRootUpdates: Array<[string, string | undefined]> = [];
     for (const [id, session] of this.sessions.entries()) {
       if (session.status === 'archived') {
         candidates.set(id, session);
         continue;
       }
 
-      const probe = resultsByCwd.get(path.resolve(session.cwd));
+      const resolvedCwd = path.resolve(session.cwd);
+      const probe = resultsByCwd.get(resolvedCwd);
       if (!probe || probe.kind === 'error') {
         candidates.set(id, session);
         continue;
       }
 
       if (probe.kind === 'git') {
+        probedRepoRootUpdates.push([
+          id,
+          probe.repoRoot !== undefined ? resolvedCwd : undefined,
+        ]);
         const next: SessionState = {
           ...session,
           isWorktree: probe.isWorktree,
@@ -459,6 +482,7 @@ export class DaemonStore {
         continue;
       }
 
+      probedRepoRootUpdates.push([id, undefined]);
       const notGit: SessionState = {
         ...session,
         isWorktree: false,
@@ -499,7 +523,18 @@ export class DaemonStore {
       });
     }
 
+    const applyProbedRepoRootUpdates = (): void => {
+      for (const [id, probedCwd] of probedRepoRootUpdates) {
+        if (probedCwd !== undefined) {
+          this.probedRepoRootCwds.set(id, probedCwd);
+        } else {
+          this.probedRepoRootCwds.delete(id);
+        }
+      }
+    };
+
     if (changedSessions.length === 0) {
+      applyProbedRepoRootUpdates();
       return [];
     }
 
@@ -509,6 +544,7 @@ export class DaemonStore {
       }
     });
 
+    applyProbedRepoRootUpdates();
     for (const session of changedSessions) {
       this.sessions.set(session.id, session);
       this.emit({ type: 'SESSION_UPSERT', payload: session });
@@ -581,6 +617,10 @@ export class DaemonStore {
       this.emit({ type: 'SESSION_UPSERT', payload: peer });
     }
 
+    if (existing.status !== 'archived') {
+      this.onSessionArchive?.(archived);
+    }
+
     return archived;
   }
 
@@ -642,8 +682,16 @@ export class DaemonStore {
       }
     }
 
+    const wasArchived = existingSession?.status === 'archived';
+    const updatedPeers = wasArchived
+      ? this.recomputeConflictsForSession(session, timestamp)
+      : [];
+
     this.db.runInTransaction(() => {
       this.db.upsertSession(session);
+      for (const peer of updatedPeers) {
+        this.db.upsertSession(peer);
+      }
       this.db.upsertApproval(approval);
       this.db.appendActivity(
         session.id,
@@ -658,11 +706,21 @@ export class DaemonStore {
     });
 
     this.sessions.set(session.id, session);
+    for (const peer of updatedPeers) {
+      this.sessions.set(peer.id, peer);
+    }
     this.lastHeartbeatAt.delete(session.id);
     this.approvals.set(approval.id, approval);
 
     this.emit({ type: 'SESSION_UPSERT', payload: session });
+    for (const peer of updatedPeers) {
+      this.emit({ type: 'SESSION_UPSERT', payload: peer });
+    }
     this.emit({ type: 'APPROVAL_CREATED', payload: approval });
+
+    if (!existingSession || wasArchived) {
+      this.onSessionCwdChange?.(session);
+    }
 
     return { approval, session };
   }
@@ -922,6 +980,7 @@ export class DaemonStore {
     for (const session of mockSessions) {
       this.sessions.set(session.id, session);
       this.lastClientUpdatedAt.delete(session.id);
+      this.probedRepoRootCwds.delete(session.id);
       if (session.status === 'running') {
         this.lastHeartbeatAt.set(session.id, timestamp);
       } else {
@@ -938,6 +997,42 @@ export class DaemonStore {
       sessions: mockSessions,
       approvals: [mockApproval],
     };
+  }
+
+  private hasPendingApproval(sessionId: string): boolean {
+    for (const approval of this.approvals.values()) {
+      if (approval.sessionId === sessionId && approval.status === 'pending') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private recomputeConflictsForSession(
+    session: SessionState,
+    timestamp: number,
+  ): SessionState[] {
+    const nextSessions = new Map(this.sessions);
+    nextSessions.set(session.id, session);
+    const conflictsById = computeSessionConflicts(nextSessions.values());
+    session.conflictWithSessionIds = conflictsById.get(session.id) ?? [];
+
+    const updatedPeers: SessionState[] = [];
+    for (const peer of this.sessions.values()) {
+      if (peer.id === session.id) {
+        continue;
+      }
+      const nextPeerConflicts = conflictsById.get(peer.id) ?? [];
+      if (!stringArraysEqual(peer.conflictWithSessionIds, nextPeerConflicts)) {
+        updatedPeers.push({
+          ...peer,
+          dirtyFiles: [...peer.dirtyFiles],
+          conflictWithSessionIds: nextPeerConflicts,
+          updatedAt: timestamp,
+        });
+      }
+    }
+    return updatedPeers;
   }
 
   private emit(event: WsEvent): void {

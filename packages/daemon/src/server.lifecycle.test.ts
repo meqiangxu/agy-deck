@@ -224,4 +224,19 @@ describe('createDaemonServer lifecycle', () => {
       agent.destroy();
     }
   });
+
+  it('disables Node requestTimeout while keeping headersTimeout intact', () => {
+    const dir = createTempDir();
+    let capturedServer: http.Server | undefined;
+    vi.spyOn(WsHub.prototype, 'attach').mockImplementation((httpServer) => {
+      capturedServer = httpServer;
+    });
+
+    const server = createDaemonServer(createServerOptions(dir));
+    ctx.servers.push(server);
+
+    expect(capturedServer).toBeDefined();
+    expect(capturedServer?.requestTimeout).toBe(0);
+    expect(capturedServer?.headersTimeout).toBeGreaterThan(0);
+  });
 });
