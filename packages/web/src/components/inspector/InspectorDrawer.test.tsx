@@ -374,7 +374,7 @@ describe('InspectorDrawer', () => {
         payload: makeSession({
           id: 'diff-1',
           dirtyFiles: ['b.ts'],
-          updatedAt: 2_000,
+          updatedAt: s1.updatedAt + 1_000,
         }),
       });
     });
