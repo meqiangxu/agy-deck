@@ -2,6 +2,7 @@ import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDashboardStore } from './dashboard-store.js';
 import {
+  getPendingApprovals,
   selectDashboardCounts,
   selectOrderedApprovals,
   selectOrderedSessions,
@@ -153,7 +154,7 @@ describe('dashboardStore', () => {
 
     expect(
       selectPendingApprovals(store.getState().approvals).map((a) => a.id),
-    ).toEqual([APPROVAL_2, APPROVAL_1]);
+    ).toEqual([APPROVAL_1, APPROVAL_2]);
 
     store.getState().applyWsEvent({
       type: 'APPROVAL_RESOLVED',
@@ -183,7 +184,12 @@ describe('dashboardStore', () => {
     expect(store.getState().inspectorTab).toBe('reply');
     expect(store.getState().isNewSessionModalOpen).toBe(true);
 
-    store.getState().closeInspector();
+    // Omitting tab preserves the current inspectorTab.
+    store.getState().selectSession('sess-2');
+    expect(store.getState().selectedSessionId).toBe('sess-2');
+    expect(store.getState().inspectorTab).toBe('reply');
+
+    store.getState().selectSession(null);
     expect(store.getState().selectedSessionId).toBeNull();
 
     store.getState().reset();
@@ -498,5 +504,12 @@ describe('dashboard selectors', () => {
       APPROVAL_1,
       APPROVAL_2,
     ]);
+    expect(selectPendingApprovals(approvals).map((a) => a.id)).toEqual([
+      APPROVAL_1,
+      APPROVAL_2,
+    ]);
+    expect(
+      getPendingApprovals(Object.values(approvals)).map((a) => a.id),
+    ).toEqual([APPROVAL_1, APPROVAL_2]);
   });
 });

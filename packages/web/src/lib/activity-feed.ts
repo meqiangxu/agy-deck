@@ -160,30 +160,4 @@ export function buildSessionTimeline(
   return items;
 }
 
-const PRIMARY_INPUT_KEYS = [
-  'command',
-  'CommandLine',
-  'path',
-  'Path',
-  'TargetFile',
-  'file',
-  'url',
-  'query',
-] as const;
-
-/** Formats an approval's `toolInput` into a concise human-readable summary. */
-export function formatToolInputSummary(
-  toolInput: Record<string, unknown>,
-): string {
-  for (const key of PRIMARY_INPUT_KEYS) {
-    const value = toolInput[key];
-    if (typeof value === 'string' && value.trim().length > 0) {
-      return value.trim();
-    }
-  }
-  const keys = Object.keys(toolInput);
-  if (keys.length === 0) {
-    return '{}';
-  }
-  return JSON.stringify(toolInput, null, 2);
-}
+export { formatToolInputSummary } from './tool-input.js';

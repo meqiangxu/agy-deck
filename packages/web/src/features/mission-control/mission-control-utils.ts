@@ -1,8 +1,11 @@
-import {
-  type ApprovalRequest,
-  type SessionState,
-  type SessionStatus,
-} from '@agy-deck/shared';
+import { type SessionState, type SessionStatus } from '@agy-deck/shared';
+import { getBaseName, normalizePosixPath } from '../../lib/repo-grouping.js';
+
+export {
+  type FormattedToolInput,
+  formatToolInput,
+} from '../../lib/tool-input.js';
+export { getPendingApprovals } from '../../store/selectors.js';
 
 export type ContextUsageLevel = 'normal' | 'warning' | 'critical';
 
@@ -15,11 +18,6 @@ export interface SessionGroup {
   label: string;
   subtitle?: string;
   sessions: SessionState[];
-}
-
-export interface FormattedToolInput {
-  primaryCommand?: string;
-  formattedJson?: string;
 }
 
 const NO_REPO_GROUP_ID = '__no_repo__';
@@ -69,15 +67,6 @@ export function getStatusLane(status: SessionStatus): StatusLaneId {
     case 'archived':
       return 'archived';
   }
-}
-
-/** Filters pending approvals and sorts them oldest-first (FIFO). */
-export function getPendingApprovals(
-  approvals: readonly ApprovalRequest[],
-): ApprovalRequest[] {
-  return approvals
-    .filter((approval) => approval.status === 'pending')
-    .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 }
 
 /** Filters error sessions and sorts them newest-first. */
@@ -131,25 +120,6 @@ export function groupSessionsByStatus(
   return groups;
 }
 
-function normalizeRepoRoot(repoRoot: string): string {
-  const trimmed = repoRoot.trim();
-  if (trimmed === '/') {
-    return '/';
-  }
-  const stripped = trimmed.replace(/[\\/]+$/, '');
-  return stripped.length > 0 ? stripped : trimmed;
-}
-
-function getRepoBasename(repoRoot: string): string {
-  const normalized = normalizeRepoRoot(repoRoot);
-  if (normalized === '/') {
-    return '/';
-  }
-  const parts = normalized.split(/[\\/]/);
-  const last = parts[parts.length - 1];
-  return last && last.length > 0 ? last : normalized;
-}
-
 function compareRepoSessionUrgency(a: SessionState, b: SessionState): number {
   const urgencyDiff =
     STATUS_URGENCY_ORDER[a.status] - STATUS_URGENCY_ORDER[b.status];
@@ -180,7 +150,7 @@ export function groupSessionsByRepo(
       noRepoSessions.push(session);
       continue;
     }
-    const root = normalizeRepoRoot(rawRoot);
+    const root = normalizePosixPath(rawRoot);
     const existing = repoBuckets.get(root);
     if (existing) {
       existing.push(session);
@@ -192,7 +162,7 @@ export function groupSessionsByRepo(
   const repoGroups: SessionGroup[] = Array.from(repoBuckets.entries()).map(
     ([root, groupSessions]) => ({
       id: root,
-      label: getRepoBasename(root),
+      label: getBaseName(root),
       subtitle: root,
       sessions: [...groupSessions].sort(compareRepoSessionUrgency),
     }),
@@ -232,52 +202,6 @@ export function resolveConflictPeerTitles(
   }
 
   return titles;
-}
-
-const COMMAND_KEYS = ['command', 'cmd', 'CommandLine', 'command_line'] as const;
-
-/** Formats toolInput without truncation, extracting any shell command. */
-export function formatToolInput(
-  toolInput: Record<string, unknown>,
-): FormattedToolInput {
-  let commandKey: string | undefined;
-  let primaryCommand: string | undefined;
-
-  for (const key of COMMAND_KEYS) {
-    const candidate = toolInput[key];
-    if (typeof candidate === 'string' && candidate.trim().length > 0) {
-      commandKey = key;
-      primaryCommand = candidate;
-      break;
-    }
-  }
-
-  const remaining: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(toolInput)) {
-    if (key !== commandKey) {
-      remaining[key] = value;
-    }
-  }
-
-  const hasRemaining = Object.keys(remaining).length > 0;
-  let formattedJson: string | undefined;
-
-  if (hasRemaining) {
-    try {
-      formattedJson = JSON.stringify(remaining, null, 2);
-    } catch {
-      formattedJson = '[Unserializable toolInput]';
-    }
-  }
-
-  if (primaryCommand === undefined && formattedJson === undefined) {
-    formattedJson = '{}';
-  }
-
-  return {
-    ...(primaryCommand !== undefined ? { primaryCommand } : {}),
-    ...(formattedJson !== undefined ? { formattedJson } : {}),
-  };
 }
 
 const EDITABLE_TARGET_SELECTOR = [

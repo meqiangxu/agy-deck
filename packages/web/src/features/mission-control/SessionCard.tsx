@@ -1,4 +1,5 @@
-import { type SessionState, type SessionStatus } from '@agy-deck/shared';
+import { type SessionState } from '@agy-deck/shared';
+import { StatusBadge } from '../../components/common/StatusBadge.js';
 import { ContextUsageBar } from './ContextUsageBar.js';
 import { getContextUsageLevel } from './mission-control-utils.js';
 
@@ -12,44 +13,6 @@ export interface SessionCardProps {
   onOpenDiff: (sessionId: string) => void;
   onHandoff: (sessionId: string) => void;
   onArchive: (sessionId: string) => void;
-}
-
-function getStatusBadge(status: SessionStatus): {
-  label: string;
-  classes: string;
-} {
-  switch (status) {
-    case 'running':
-      return {
-        label: 'Running',
-        classes: 'bg-emerald-500/20 text-emerald-300',
-      };
-    case 'blocked':
-      return {
-        label: 'Blocked',
-        classes: 'bg-amber-500/20 text-amber-300',
-      };
-    case 'error':
-      return {
-        label: 'Error',
-        classes: 'bg-red-500/20 text-red-300',
-      };
-    case 'idle':
-      return {
-        label: 'Idle',
-        classes: 'bg-slate-700/80 text-slate-300',
-      };
-    case 'done':
-      return {
-        label: 'Done',
-        classes: 'bg-sky-500/20 text-sky-300',
-      };
-    case 'archived':
-      return {
-        label: 'Archived',
-        classes: 'bg-slate-800 text-slate-400',
-      };
-  }
 }
 
 /**
@@ -69,7 +32,6 @@ export function SessionCard({
 }: SessionCardProps) {
   const title = session.title.trim() || session.id;
   const actionText = session.currentAction.trim() || 'No active action';
-  const statusBadge = getStatusBadge(session.status);
   const isCritical =
     getContextUsageLevel(session.contextUsagePct) === 'critical';
   const conflictSummary = conflictTitles.join(', ');
@@ -98,11 +60,7 @@ export function SessionCard({
         >
           {title}
         </button>
-        <span
-          className={`shrink-0 rounded px-2 py-0.5 text-[11px] font-semibold ${statusBadge.classes}`}
-        >
-          {statusBadge.label}
-        </span>
+        <StatusBadge status={session.status} className="shrink-0" />
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5">

@@ -67,7 +67,6 @@ export interface DashboardActions {
   setLastError: (error: string | null) => void;
   setActiveView: (view: DashboardView) => void;
   selectSession: (sessionId: string | null, tab?: InspectorTab) => void;
-  openInspector: (sessionId: string, tab?: InspectorTab) => void;
   setInspectorTab: (tab: InspectorTab) => void;
   closeInspector: () => void;
   recordQuickReply: (
@@ -329,13 +328,6 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
         selectedSessionId,
         inspectorTab: tab ?? state.inspectorTab,
       }));
-    },
-
-    openInspector: (sessionId, tab = 'activity') => {
-      set({
-        selectedSessionId: sessionId,
-        inspectorTab: tab,
-      });
     },
 
     setInspectorTab: (inspectorTab) => {

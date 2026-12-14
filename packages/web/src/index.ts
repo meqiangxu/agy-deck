@@ -76,15 +76,12 @@ export {
 } from './features/mission-control/SessionCard.js';
 export {
   type ContextUsageLevel,
-  type FormattedToolInput,
   type MissionControlGroupBy,
   type SessionGroup,
   type StatusLaneId,
   clampContextUsagePct,
-  formatToolInput,
   getContextUsageLevel,
   getErrorSessions,
-  getPendingApprovals,
   getStatusLane,
   groupSessionsByRepo,
   groupSessionsByStatus,
@@ -99,7 +96,6 @@ export {
   appendSessionActivity,
   buildSessionTimeline,
   createReplyActivityEntry,
-  formatToolInputSummary,
 } from './lib/activity-feed.js';
 export {
   type BuildRepoWorktreeOptions,
@@ -110,10 +106,17 @@ export {
   type WorktreeGroup,
   buildRepoWorktreeModel,
   findSessionForDirtyFile,
+  getBaseName,
   getSessionConflictingFiles,
   normalizePosixPath,
   normalizeSessionDirtyFileKey,
 } from './lib/repo-grouping.js';
+export {
+  type FormattedToolInput,
+  formatToolInput,
+  formatToolInputSummary,
+  safeFormatToolInputJson,
+} from './lib/tool-input.js';
 export {
   createDashboardStore,
   dashboardStore,
@@ -127,6 +130,7 @@ export {
   type InspectorTab,
 } from './store/dashboard-store.js';
 export {
+  getPendingApprovals,
   selectDashboardCounts,
   selectOrderedApprovals,
   selectOrderedSessions,

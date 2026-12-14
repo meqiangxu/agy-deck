@@ -1,6 +1,6 @@
 import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
 import { type KeyboardEvent, type SubmitEvent, useState } from 'react';
-import { formatToolInput } from './mission-control-utils.js';
+import { formatToolInput } from '../../lib/tool-input.js';
 
 export interface ApprovalCardProps {
   approval: ApprovalRequest;

@@ -117,12 +117,15 @@ export interface BuildRepoWorktreeOptions {
   readonly includeArchived?: boolean;
 }
 
-function getBaseName(normalizedPath: string): string {
-  if (normalizedPath === '/') {
+/** Extracts the final path segment (or root marker) from any path string. */
+export function getBaseName(pathValue: string): string {
+  const normalized = normalizePosixPath(pathValue);
+  if (normalized === '/') {
     return '/';
   }
-  const parts = normalizedPath.split('/');
-  return parts[parts.length - 1] ?? normalizedPath;
+  const parts = normalized.split('/');
+  const last = parts[parts.length - 1];
+  return last !== undefined && last.length > 0 ? last : normalized;
 }
 
 function toDisplayRelativePath(
@@ -307,8 +310,9 @@ export function buildRepoWorktreeModel(
 
   for (const session of visibleSessions) {
     const normalizedCwd = normalizePosixPath(session.cwd);
-    if (session.repoRoot !== undefined) {
-      const normalizedRoot = normalizePosixPath(session.repoRoot);
+    const rawRoot = session.repoRoot?.trim();
+    if (rawRoot !== undefined && rawRoot.length > 0) {
+      const normalizedRoot = normalizePosixPath(rawRoot);
       let worktrees = repoBuckets.get(normalizedRoot);
       if (!worktrees) {
         worktrees = new Map<string, SessionState[]>();

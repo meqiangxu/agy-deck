@@ -2,6 +2,7 @@ import { type SessionState } from '@agy-deck/shared';
 import { describe, expect, it } from 'vitest';
 import {
   buildRepoWorktreeModel,
+  getBaseName,
   getSessionConflictingFiles,
   normalizePosixPath,
   normalizeSessionDirtyFileKey,
@@ -181,5 +182,31 @@ describe('buildRepoWorktreeModel', () => {
     });
     expect(model.repos[0]?.totalSessions).toBe(2);
     expect(model.repos[0]?.overlappingFiles).toHaveLength(0);
+  });
+
+  it('places whitespace-only repoRoot into nonGitGroups', () => {
+    const blankRoot = makeSession({
+      id: 'blank-root',
+      cwd: '/tmp/scratch',
+      repoRoot: '   ',
+    });
+    const model = buildRepoWorktreeModel([blankRoot]);
+    expect(model.repos).toHaveLength(0);
+    expect(model.nonGitGroups).toHaveLength(1);
+    expect(model.nonGitGroups[0]?.cwd).toBe('/tmp/scratch');
+  });
+});
+
+describe('getBaseName', () => {
+  it('extracts basenames for POSIX, Windows, root, and relative paths', () => {
+    expect(getBaseName('/workspace/app')).toBe('app');
+    expect(getBaseName('/workspace/app/')).toBe('app');
+    expect(getBaseName('C:\\repo\\app\\')).toBe('app');
+    expect(getBaseName('/')).toBe('/');
+    expect(getBaseName('///')).toBe('/');
+    expect(getBaseName('C:/')).toBe('C:/');
+    expect(getBaseName('C:\\')).toBe('C:/');
+    expect(getBaseName('relative/dir/file.ts')).toBe('file.ts');
+    expect(getBaseName('.')).toBe('.');
   });
 });
