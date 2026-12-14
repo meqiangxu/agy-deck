@@ -129,7 +129,7 @@ export async function runApprovalGate(
     return buildAbortedResult(null);
   }
 
-  const request = parseApprovalInput(rawInput, cwd);
+  const request = parseApprovalInput(rawInput, cwd, env);
   if (request === null) {
     return emitFallback(null, 'Invalid or empty PreToolUse hook payload');
   }

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AGY_DECK_SESSION_ID_ENV } from '@agy-deck/shared';
 import {
   SessionLaunchError,
   createSessionLauncher,
@@ -105,16 +106,25 @@ describe('createSessionLauncher', () => {
       prompt: 'Add tests for launcher',
     });
 
-    expect(spawnMock).toHaveBeenCalledWith(
-      '/usr/local/bin/agy',
-      ['-p', 'Add tests for launcher'],
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const firstCall = spawnMock.mock.calls[0] as unknown as [
+      string,
+      string[],
       {
-        cwd: path.resolve(dir),
-        shell: false,
-        stdio: 'ignore',
-        detached: true,
+        cwd: string;
+        env: Record<string, string | undefined>;
+        shell: boolean;
+        stdio: string;
+        detached: boolean;
       },
-    );
+    ];
+    expect(firstCall[0]).toBe('/usr/local/bin/agy');
+    expect(firstCall[1]).toEqual(['-p', 'Add tests for launcher']);
+    expect(firstCall[2].cwd).toBe(path.resolve(dir));
+    expect(firstCall[2].env[AGY_DECK_SESSION_ID_ENV]).toBe('sess-generated-1');
+    expect(firstCall[2].shell).toBe(false);
+    expect(firstCall[2].stdio).toBe('ignore');
+    expect(firstCall[2].detached).toBe(true);
     expect(child.unref).toHaveBeenCalledTimes(1);
     expect(result).toEqual({
       sessionId: 'sess-generated-1',
@@ -127,6 +137,53 @@ describe('createSessionLauncher', () => {
     expect(() => {
       child.emit('error', new Error('late child error'));
     }).not.toThrow();
+  });
+
+  it('propagates params.sessionId and resolves AGY_DECK_AGY_BIN > AGY_BIN > agy', async () => {
+    const dir = createTempDir();
+    const spawnMock = vi.fn(() => {
+      const child = new MockChildProcess();
+      queueMicrotask(() => {
+        child.emit('spawn');
+      });
+      return child;
+    });
+
+    const launcher = createSessionLauncher({
+      env: { AGY_DECK_AGY_BIN: '/deck/agy', AGY_BIN: '/legacy/agy' },
+      spawnFn: spawnMock as unknown as typeof spawn,
+      generateId: () => 'fallback-id',
+    });
+
+    const result = await launcher({
+      cwd: dir,
+      prompt: 'Custom session ID test',
+      sessionId: 'handoff-child-99',
+    });
+
+    expect(spawnMock).toHaveBeenCalledTimes(1);
+    const customCall = spawnMock.mock.calls[0] as unknown as [
+      string,
+      string[],
+      { env: Record<string, string | undefined> },
+    ];
+    expect(customCall[0]).toBe('/deck/agy');
+    expect(customCall[1]).toEqual(['-p', 'Custom session ID test']);
+    expect(customCall[2].env[AGY_DECK_SESSION_ID_ENV]).toBe('handoff-child-99');
+    expect(result.sessionId).toBe('handoff-child-99');
+
+    const fallbackLauncher = createSessionLauncher({
+      env: { AGY_BIN: '/legacy/agy' },
+      spawnFn: spawnMock as unknown as typeof spawn,
+      generateId: () => 'fallback-id-2',
+    });
+    await fallbackLauncher({ cwd: dir, prompt: 'Fallback bin test' });
+    const fallbackCall = spawnMock.mock.calls[1] as unknown as [
+      string,
+      string[],
+    ];
+    expect(fallbackCall[0]).toBe('/legacy/agy');
+    expect(fallbackCall[1]).toEqual(['-p', 'Fallback bin test']);
   });
 
   it('maps ENOENT spawn errors to 503 LAUNCH_FAILED and generic errors to 502', async () => {

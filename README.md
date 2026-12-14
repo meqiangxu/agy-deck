@@ -28,7 +28,8 @@ agy-deck/
 - **Node.js**: `>= 20.19.0`
 - **pnpm**: `12.x` (workspace package manager)
 - **Antigravity CLI (`agy`)**: Installed and available on `PATH` (or via
-  `AGY_BIN`) for launching sessions, quick replies, and handoffs.
+  `AGY_DECK_AGY_BIN` / `AGY_BIN`) for launching sessions, quick replies, and
+  handoffs.
 
 ## Installation & Build
 
@@ -113,21 +114,22 @@ Both hooks fail open when the daemon is offline so `agy` never hangs if
 
 ## Environment Variables
 
-| Component | Variable                             | Default                                         | Description                                          |
-| --------- | ------------------------------------ | ----------------------------------------------- | ---------------------------------------------------- |
-| Daemon    | `AGY_DECK_HOST`                      | `127.0.0.1`                                     | Loopback bind host (`127.0.0.1`, `localhost`, `::1`) |
-| Daemon    | `AGY_DECK_PORT`                      | `4099`                                          | HTTP & WebSocket listen port                         |
-| Daemon    | `AGY_DECK_DB_PATH`                   | `~/.agy-deck/daemon.db`                         | SQLite persistence file path                         |
-| Daemon    | `AGY_DECK_PROJECTS_CACHE_PATH`       | `~/.gemini/antigravity-cli/cache/projects.json` | Antigravity project metadata cache                   |
-| Daemon    | `AGY_DECK_HEARTBEAT_IDLE_TIMEOUT_MS` | `15000`                                         | Idle watchdog timeout in milliseconds                |
-| Daemon    | `AGY_DECK_GIT_PROBE_INTERVAL_MS`     | `5000`                                          | Periodic Git worktree probe interval                 |
-| Daemon    | `AGY_DECK_APPROVAL_TIMEOUT_MS`       | `300000`                                        | Long-poll approval timeout (max 5m)                  |
-| Daemon    | `AGY_BIN`                            | `agy`                                           | Path or name of the `agy` CLI executable             |
-| Hooks     | `AGY_DECK_DAEMON_URL`                | `http://127.0.0.1:4099`                         | Daemon HTTP URL for hooks                            |
-| Hooks     | `AGY_DECK_STATUS_TIMEOUT_MS`         | `200`                                           | `status-reporter` HTTP timeout                       |
-| Hooks     | `AGY_DECK_APPROVAL_TIMEOUT_MS`       | `300000`                                        | `approval-gate` long-poll timeout                    |
-| Web       | `VITE_DAEMON_BASE_URL`               | Same-origin (`/api`)                            | Optional explicit daemon HTTP base URL               |
-| Web       | `VITE_DAEMON_WS_URL`                 | Same-origin (`/ws`)                             | Optional explicit daemon WebSocket URL               |
+| Component | Variable                             | Default                                         | Description                                                             |
+| --------- | ------------------------------------ | ----------------------------------------------- | ----------------------------------------------------------------------- |
+| Daemon    | `AGY_DECK_HOST`                      | `127.0.0.1`                                     | Loopback bind host (`127.0.0.1`, `localhost`, `::1`)                    |
+| Daemon    | `AGY_DECK_PORT`                      | `4099`                                          | HTTP & WebSocket listen port                                            |
+| Daemon    | `AGY_DECK_DB_PATH`                   | `~/.agy-deck/daemon.db`                         | SQLite persistence file path                                            |
+| Daemon    | `AGY_DECK_PROJECTS_CACHE_PATH`       | `~/.gemini/antigravity-cli/cache/projects.json` | Antigravity project metadata cache                                      |
+| Daemon    | `AGY_DECK_HEARTBEAT_IDLE_TIMEOUT_MS` | `15000`                                         | Idle watchdog timeout in milliseconds                                   |
+| Daemon    | `AGY_DECK_GIT_PROBE_INTERVAL_MS`     | `5000`                                          | Periodic Git worktree probe interval                                    |
+| Daemon    | `AGY_DECK_APPROVAL_TIMEOUT_MS`       | `300000`                                        | Long-poll approval timeout (max 5m)                                     |
+| Daemon    | `AGY_DECK_AGY_BIN` / `AGY_BIN`       | `agy`                                           | Path or name of the `agy` CLI executable (`AGY_DECK_AGY_BIN` preferred) |
+| Hooks     | `AGY_DECK_DAEMON_URL`                | `http://127.0.0.1:4099`                         | Daemon HTTP URL for hooks                                               |
+| Hooks     | `AGY_DECK_STATUS_TIMEOUT_MS`         | `200`                                           | `status-reporter` HTTP timeout                                          |
+| Hooks     | `AGY_DECK_APPROVAL_TIMEOUT_MS`       | `300000`                                        | `approval-gate` long-poll timeout                                       |
+| Hooks     | `AGY_DECK_SESSION_ID`                | _(set by daemon)_                               | Propagated session ID for spawned child correlation                     |
+| Web       | `VITE_DAEMON_BASE_URL`               | Same-origin (`/api`)                            | Optional explicit daemon HTTP base URL                                  |
+| Web       | `VITE_DAEMON_WS_URL`                 | Same-origin (`/ws`)                             | Optional explicit daemon WebSocket URL                                  |
 
 ## Features
 
@@ -156,7 +158,8 @@ Both hooks fail open when the daemon is offline so `agy` never hangs if
 - **Approvals timing out / auto-allowing**: `approval-gate` fails open after
   `AGY_DECK_APPROVAL_TIMEOUT_MS` (default 5 minutes) or if the daemon is down.
 - **`agy` binary not found (`503 LAUNCH_FAILED`)**: Ensure `agy` is on `PATH` or
-  set `AGY_BIN=/path/to/agy` before starting `@agy-deck/daemon`.
+  set `AGY_DECK_AGY_BIN=/path/to/agy` (or `AGY_BIN=/path/to/agy`) before
+  starting `@agy-deck/daemon`.
 - **403 Forbidden Origin**: The daemon enforces loopback-only CORS (`localhost`,
   `127.0.0.1`, `[::1]`). Open the web UI via a loopback URL.
 - **`better-sqlite3` native module mismatch**: Run

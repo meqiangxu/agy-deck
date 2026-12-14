@@ -40,6 +40,7 @@ import { type DaemonStore } from './store.js';
 
 /** Optional dependencies and lifecycle hooks for `createApp`. */
 export interface CreateAppOptions {
+  agyBin?: string;
   launchSession?: SessionLauncher;
   gitDiffExecutor?: GitDiffExecutor;
   agyExecutor?: AgyExecutor;
@@ -118,13 +119,18 @@ export function createApp(
   options: CreateAppOptions = {},
 ): Hono {
   const app = new Hono();
-  const launchSession = options.launchSession ?? createSessionLauncher();
+  const launchSession =
+    options.launchSession ?? createSessionLauncher({ agyBin: options.agyBin });
   const gitDiffExecutor =
     options.gitDiffExecutor ??
     new GitDiffExecutor({ commandRunner: options.commandRunner });
   const agyExecutor =
     options.agyExecutor ??
-    new AgyExecutor({ commandRunner: options.commandRunner });
+    new AgyExecutor({
+      agyBin: options.agyBin,
+      commandRunner: options.commandRunner,
+      launchSession,
+    });
 
   app.use('*', async (c, next) => {
     const origin = c.req.header('origin');
@@ -363,7 +369,7 @@ export function createApp(
       return jsonError(
         c,
         400,
-        'Session ID must not be empty',
+        parsedId.error.issues[0]?.message ?? 'Invalid session ID',
         'VALIDATION_ERROR',
       );
     }
@@ -405,7 +411,7 @@ export function createApp(
       return jsonError(
         c,
         400,
-        'Session ID must not be empty',
+        parsedId.error.issues[0]?.message ?? 'Invalid session ID',
         'VALIDATION_ERROR',
       );
     }
@@ -478,7 +484,7 @@ export function createApp(
       return jsonError(
         c,
         400,
-        'Session ID must not be empty',
+        parsedId.error.issues[0]?.message ?? 'Invalid session ID',
         'VALIDATION_ERROR',
       );
     }
@@ -555,7 +561,7 @@ export function createApp(
     if (!parsedId.success) {
       return c.json<ApiErrorResponse>(
         {
-          error: 'Session ID must not be empty',
+          error: parsedId.error.issues[0]?.message ?? 'Invalid session ID',
           code: 'VALIDATION_ERROR',
         },
         400,

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { hasControlChars } from './config.js';
 
 /** Validates a string that is neither empty nor whitespace-only. */
 export const nonEmptyStringSchema = z
@@ -11,7 +12,13 @@ export const nonEmptyStringSchema = z
 export const sessionIdSchema = z
   .string()
   .trim()
-  .min(1, { message: 'Session ID must not be empty or whitespace-only' });
+  .min(1, { message: 'Session ID must not be empty or whitespace-only' })
+  .refine((value) => !value.startsWith('-'), {
+    message: 'Session ID must not start with "-"',
+  })
+  .refine((value) => !hasControlChars(value), {
+    message: 'Session ID must not contain control characters',
+  });
 
 /** Trims outer whitespace and validates a UUID approval identifier. */
 export const approvalIdSchema = z

@@ -13,6 +13,7 @@ import {
 import { DaemonDatabase } from './db.js';
 import { GitDiffExecutor } from './git-diff.js';
 import { GitProbeScheduler } from './git-probe-scheduler.js';
+import { createSessionLauncher } from './session-launcher.js';
 import { DaemonStore } from './store.js';
 import { HeartbeatWatchdog } from './watchdog.js';
 import { WsHub } from './ws-hub.js';
@@ -105,14 +106,18 @@ export function createDaemonServer(
       commandRunner: options.commandRunner,
       timeoutMs: config.gitDiffTimeoutMs,
     });
+    const launchSession =
+      options.launchSession ?? createSessionLauncher({ agyBin: config.agyBin });
     const agyExecutor = new AgyExecutor({
       agyBin: config.agyBin,
       commandRunner: options.commandRunner,
+      launchSession,
       timeoutMs: config.agyCommandTimeoutMs,
     });
 
     const app = createApp(store, activeApprovalQueue, {
-      launchSession: options.launchSession,
+      agyBin: config.agyBin,
+      launchSession,
       gitDiffExecutor,
       agyExecutor,
       commandRunner: options.commandRunner,

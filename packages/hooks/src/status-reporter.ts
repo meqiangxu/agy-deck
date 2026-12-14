@@ -42,7 +42,7 @@ export async function runStatusReporter(
   const transport = options?.transport ?? postStatusToDaemon;
 
   const rawInput = await readStdin(stdin, maxStdinBytes);
-  const parsed = parseStatusInput(rawInput, cwd);
+  const parsed = parseStatusInput(rawInput, cwd, env);
   const statusLine = formatStatusLine(parsed.display);
 
   try {

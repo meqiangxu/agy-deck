@@ -7,6 +7,7 @@ import {
   DEFAULT_GIT_PROBE_TIMEOUT_MS,
   getDefaultDaemonConfig,
   isLoopbackOrigin,
+  resolveAgyBin,
   resolveDaemonConfig,
 } from './index.js';
 
@@ -77,9 +78,35 @@ describe('resolveDaemonConfig', () => {
       RangeError,
     );
     expect(() => resolveDaemonConfig({ agyBin: '   ' })).toThrow(RangeError);
+    expect(() => resolveDaemonConfig({ agyBin: '/bin/agy\0' })).toThrow(
+      RangeError,
+    );
     expect(() => resolveDaemonConfig({ agyCommandTimeoutMs: 0 })).toThrow(
       RangeError,
     );
+  });
+
+  it('resolves agyBin precedence: options > AGY_DECK_AGY_BIN > AGY_BIN > default', () => {
+    expect(resolveAgyBin(undefined, {})).toBe(DEFAULT_AGY_BIN);
+    expect(resolveAgyBin(undefined, { AGY_BIN: '/opt/agy' })).toBe('/opt/agy');
+    expect(
+      resolveAgyBin(undefined, {
+        AGY_DECK_AGY_BIN: '   ',
+        AGY_BIN: '/opt/agy',
+      }),
+    ).toBe('/opt/agy');
+    expect(
+      resolveAgyBin(undefined, {
+        AGY_DECK_AGY_BIN: '/deck/agy',
+        AGY_BIN: '/opt/agy',
+      }),
+    ).toBe('/deck/agy');
+    expect(
+      resolveAgyBin('/explicit/agy', {
+        AGY_DECK_AGY_BIN: '/deck/agy',
+        AGY_BIN: '/opt/agy',
+      }),
+    ).toBe('/explicit/agy');
   });
 
   it('defaults approvalTimeoutMs and lets options override env', () => {

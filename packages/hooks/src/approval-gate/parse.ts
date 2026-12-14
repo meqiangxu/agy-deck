@@ -1,6 +1,8 @@
 import {
+  AGY_DECK_SESSION_ID_ENV,
   type ApprovalWaitRequest,
   DEFAULT_APPROVAL_TIMEOUT_MS,
+  normalizeSessionId,
 } from '@agy-deck/shared';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -11,6 +13,16 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
   for (const value of values) {
     if (typeof value === 'string' && value.trim().length > 0) {
       return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function pickValidSessionId(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    const normalized = normalizeSessionId(value);
+    if (normalized !== null) {
+      return normalized;
     }
   }
   return undefined;
@@ -57,6 +69,7 @@ function normalizeToolInput(value: unknown): Record<string, unknown> {
 export function parseApprovalInput(
   rawInput: string,
   fallbackCwd: string = process.cwd(),
+  env: NodeJS.ProcessEnv = {},
 ): ApprovalWaitRequest | null {
   const trimmed = rawInput.trim();
   if (trimmed.length === 0) {
@@ -77,7 +90,8 @@ export function parseApprovalInput(
   const workspace = isRecord(parsed.workspace) ? parsed.workspace : undefined;
   const tool = isRecord(parsed.tool) ? parsed.tool : undefined;
 
-  const sessionId = pickNonEmptyString(
+  const sessionId = pickValidSessionId(
+    env[AGY_DECK_SESSION_ID_ENV],
     parsed.sessionId,
     parsed.session_id,
     parsed.conversationId,

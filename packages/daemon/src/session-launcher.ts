@@ -1,13 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import { AGY_DECK_SESSION_ID_ENV, sessionIdSchema } from '@agy-deck/shared';
+import { resolveAgyBin } from './config.js';
+import { DirectoryValidationError, validateDirectory } from './directory.js';
 
 /** Input parameters for launching a new Antigravity CLI session. */
 export interface LaunchSessionParams {
   cwd: string;
   prompt: string;
   title?: string;
+  sessionId?: string;
 }
 
 /** Metadata returned after spawning a new Antigravity CLI session. */
@@ -48,6 +50,7 @@ export interface CreateSessionLauncherOptions {
   agyBin?: string;
   spawnFn?: typeof spawn;
   generateId?: () => string;
+  env?: NodeJS.ProcessEnv;
 }
 
 const MAX_DERIVED_TITLE_LENGTH = 80;
@@ -57,36 +60,14 @@ const MAX_DERIVED_TITLE_LENGTH = 80;
  * exists on disk, and refers to a directory.
  */
 export async function validateSessionCwd(cwd: string): Promise<string> {
-  const trimmed = cwd.trim();
-  if (trimmed.length === 0 || trimmed.includes('\0')) {
-    throw new SessionLaunchError(
-      'Working directory must be a non-empty valid path',
-      'INVALID_CWD',
-      400,
-    );
-  }
-
-  const resolved = path.resolve(trimmed);
-  let stats: Awaited<ReturnType<typeof fs.stat>>;
   try {
-    stats = await fs.stat(resolved);
-  } catch {
-    throw new SessionLaunchError(
-      `Working directory does not exist: "${resolved}"`,
-      'INVALID_CWD',
-      400,
-    );
+    return await validateDirectory(cwd, { label: 'Working directory' });
+  } catch (error) {
+    if (error instanceof DirectoryValidationError) {
+      throw new SessionLaunchError(error.message, 'INVALID_CWD', 400);
+    }
+    throw error;
   }
-
-  if (!stats.isDirectory()) {
-    throw new SessionLaunchError(
-      `Working directory is not a directory: "${resolved}"`,
-      'INVALID_CWD',
-      400,
-    );
-  }
-
-  return resolved;
 }
 
 /**
@@ -132,16 +113,25 @@ function getSpawnErrorCode(error: unknown): string | undefined {
 export function createSessionLauncher(
   options: CreateSessionLauncherOptions = {},
 ): SessionLauncher {
+  if (options.agyBin !== undefined) {
+    resolveAgyBin(options.agyBin);
+  }
   const spawnFn = options.spawnFn ?? spawn;
   const generateId = options.generateId ?? randomUUID;
 
   return async (params: LaunchSessionParams): Promise<LaunchSessionResult> => {
     const resolvedCwd = await validateSessionCwd(params.cwd);
-    const configuredBin = options.agyBin ?? process.env.AGY_BIN;
-    const agyBin =
-      configuredBin && configuredBin.trim().length > 0
-        ? configuredBin.trim()
-        : 'agy';
+    const launchEnv = options.env ?? process.env;
+    const agyBin = resolveAgyBin(options.agyBin, launchEnv);
+    const parsedId = sessionIdSchema.safeParse(
+      params.sessionId ?? generateId(),
+    );
+    if (!parsedId.success) {
+      throw new RangeError(
+        parsedId.error.issues[0]?.message ?? 'Invalid session ID',
+      );
+    }
+    const sessionId = parsedId.data;
     const title = deriveSessionTitle(params.prompt, params.title);
 
     return await new Promise<LaunchSessionResult>((resolve, reject) => {
@@ -149,6 +139,10 @@ export function createSessionLauncher(
       try {
         child = spawnFn(agyBin, ['-p', params.prompt], {
           cwd: resolvedCwd,
+          env: {
+            ...launchEnv,
+            [AGY_DECK_SESSION_ID_ENV]: sessionId,
+          },
           shell: false,
           stdio: 'ignore',
           detached: true,
@@ -186,7 +180,7 @@ export function createSessionLauncher(
         child.on('error', noopErrorListener);
         child.unref();
         resolve({
-          sessionId: generateId(),
+          sessionId,
           cwd: resolvedCwd,
           title,
           pid: child.pid,

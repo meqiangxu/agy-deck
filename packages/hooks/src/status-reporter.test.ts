@@ -7,7 +7,10 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { ingestStatusRequestSchema } from '@agy-deck/shared';
+import {
+  AGY_DECK_SESSION_ID_ENV,
+  ingestStatusRequestSchema,
+} from '@agy-deck/shared';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   formatStatusLine,
@@ -391,6 +394,63 @@ describe('parseStatusInput', () => {
     );
     expect(noId.ingestPayload).toBeNull();
     expect(noId.display.branch).toBe('feat/x');
+  });
+
+  it('prefers valid AGY_DECK_SESSION_ID over stdin IDs and falls back when invalid', () => {
+    const withEnv = parseStatusInput(
+      JSON.stringify({ id: 'stdin-id', cwd: '/tmp/demo' }),
+      '/tmp/demo',
+      { [AGY_DECK_SESSION_ID_ENV]: '  daemon-sess-1  ' },
+    );
+    expect(withEnv.ingestPayload?.id).toBe('daemon-sess-1');
+
+    const suppliedWhenMissing = parseStatusInput(
+      JSON.stringify({ cwd: '/tmp/demo', status: 'running' }),
+      '/tmp/demo',
+      { [AGY_DECK_SESSION_ID_ENV]: 'daemon-sess-2' },
+    );
+    expect(suppliedWhenMissing.ingestPayload?.id).toBe('daemon-sess-2');
+
+    const invalidEnvFallback = parseStatusInput(
+      JSON.stringify({ session_id: 'stdin-sess', cwd: '/tmp/demo' }),
+      '/tmp/demo',
+      { [AGY_DECK_SESSION_ID_ENV]: '-evil' },
+    );
+    expect(invalidEnvFallback.ingestPayload?.id).toBe('stdin-sess');
+
+    const invalidStdin = parseStatusInput(
+      JSON.stringify({ id: '-bad-id', cwd: '/tmp/demo' }),
+      '/tmp/demo',
+      {},
+    );
+    expect(invalidStdin.ingestPayload).toBeNull();
+
+    const emptyStdinWithEnv = parseStatusInput('', '/tmp/demo', {
+      [AGY_DECK_SESSION_ID_ENV]: 'daemon-sess-3',
+    });
+    expect(emptyStdinWithEnv.ingestPayload).toBeNull();
+  });
+
+  it('forwards env.AGY_DECK_SESSION_ID in runStatusReporter', async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const transport = vi.fn().mockResolvedValue(true);
+
+    const runPromise = runStatusReporter({
+      stdin,
+      stdout,
+      cwd: '/tmp/demo',
+      env: { [AGY_DECK_SESSION_ID_ENV]: 'runner-sess-1' },
+      transport,
+    });
+    stdin.end(JSON.stringify({ id: 'stdin-other', cwd: '/tmp/demo' }));
+    const res = await runPromise;
+
+    expect(res.posted).toBe(true);
+    expect(transport).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'runner-sess-1' }),
+      expect.any(Object),
+    );
   });
 });
 

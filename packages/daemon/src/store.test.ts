@@ -2249,6 +2249,7 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
       summary: 'Step 1 done',
     });
     expect(child1.title).toBe('Handoff: Auth refactor');
+    expect(child1.status).toBe('running');
     expect(child1.parentSessionId).toBe('parent-1');
     expect(child1.repoRoot).toBe('/workspace/repo');
     expect(child1.branch).toBe('feat/auth');

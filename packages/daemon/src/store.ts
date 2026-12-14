@@ -820,7 +820,7 @@ export class DaemonStore {
           title,
           cwd: input.cwd,
           isWorktree: sameCwdAsParent ? parent.isWorktree : false,
-          status: 'idle',
+          status: 'running',
           currentAction: 'Handed off from parent session',
           contextUsagePct: 0,
           dirtyFiles: [],
