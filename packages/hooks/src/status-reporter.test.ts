@@ -204,7 +204,6 @@ describe('parseStatusInput', () => {
     expect(validated).toEqual({
       id: 'cli-42',
       cwd: '/tmp/repo/packages/hooks',
-      title: 'Gemini 2.5 Pro',
       repoRoot: '/tmp/repo',
       branch: 'main',
       isWorktree: false,
@@ -216,7 +215,109 @@ describe('parseStatusInput', () => {
       parentSessionId: 'root-1',
       updatedAt: 1700000100,
     });
+    expect(validated.title).toBeUndefined();
+    expect(
+      Object.prototype.hasOwnProperty.call(parsed.ingestPayload ?? {}, 'title'),
+    ).toBe(false);
     expect(parsed.display.projectName).toBe('repo');
+  });
+
+  it('omits title unless a non-empty string is explicitly provided', () => {
+    const omitted = parseStatusInput(
+      JSON.stringify({
+        id: 'sess-no-title',
+        cwd: '/tmp/repo',
+        model: { display_name: 'Gemini 2.5 Pro' },
+      }),
+    );
+    expect(omitted.ingestPayload?.title).toBeUndefined();
+    expect('title' in (omitted.ingestPayload ?? {})).toBe(false);
+
+    for (const emptyTitle of ['', '   ', null, 123]) {
+      const parsed = parseStatusInput(
+        JSON.stringify({
+          id: 'sess-empty-title',
+          cwd: '/tmp/repo',
+          title: emptyTitle,
+          model: { display_name: 'Gemini 2.5 Pro' },
+        }),
+      );
+      expect(parsed.ingestPayload?.title).toBeUndefined();
+      expect('title' in (parsed.ingestPayload ?? {})).toBe(false);
+    }
+
+    const explicit = parseStatusInput(
+      JSON.stringify({
+        id: 'sess-explicit-title',
+        cwd: '/tmp/repo',
+        title: '  Fix auth bug  ',
+        model: { display_name: 'Gemini 2.5 Pro' },
+      }),
+    );
+    expect(explicit.ingestPayload?.title).toBe('Fix auth bug');
+  });
+
+  it('prefers git.root over workspace.project_dir for repoRoot', () => {
+    const monorepo = parseStatusInput(
+      JSON.stringify({
+        id: 'sess-monorepo',
+        workspace: {
+          current_dir: '/tmp/monorepo/packages/hooks/src',
+          project_dir: '/tmp/monorepo/packages/hooks',
+        },
+        git: {
+          root: '/tmp/monorepo',
+        },
+      }),
+    );
+    expect(monorepo.ingestPayload?.repoRoot).toBe('/tmp/monorepo');
+    expect(monorepo.display.projectName).toBe('monorepo');
+
+    const fallbackToProjectDir = parseStatusInput(
+      JSON.stringify({
+        id: 'sess-no-git-root',
+        workspace: {
+          current_dir: '/tmp/workspace/sub',
+          project_dir: '/tmp/workspace',
+        },
+        git: {
+          root: '   ',
+        },
+      }),
+    );
+    expect(fallbackToProjectDir.ingestPayload?.repoRoot).toBe('/tmp/workspace');
+    expect(fallbackToProjectDir.display.projectName).toBe('workspace');
+
+    const explicitPrecedence = parseStatusInput(
+      JSON.stringify({
+        id: 'sess-explicit-root',
+        repo_root: '/tmp/explicit-root',
+        workspace: {
+          project_dir: '/tmp/workspace',
+        },
+        git: {
+          root: '/tmp/git-root',
+        },
+      }),
+    );
+    expect(explicitPrecedence.ingestPayload?.repoRoot).toBe(
+      '/tmp/explicit-root',
+    );
+
+    const camelCasePrecedence = parseStatusInput(
+      JSON.stringify({
+        id: 'sess-camel-root',
+        repoRoot: '/tmp/camel-root',
+        repo_root: '/tmp/snake-root',
+        workspace: {
+          project_dir: '/tmp/workspace',
+        },
+        git: {
+          root: '/tmp/git-root',
+        },
+      }),
+    );
+    expect(camelCasePrecedence.ingestPayload?.repoRoot).toBe('/tmp/camel-root');
   });
 
   it('computes contextUsagePct from token ratio when percentage is absent', () => {
