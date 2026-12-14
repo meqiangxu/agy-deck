@@ -385,6 +385,12 @@ describe('daemon integration', () => {
     const dir = createTempDir();
     const dbPath = path.join(dir, 'daemon.db');
     const projectsCachePath = path.join(dir, 'projects.json');
+    const repoDir = path.join(dir, 'acme-api');
+    const workerDir = path.join(repoDir, 'packages', 'worker');
+    fs.mkdirSync(workerDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
+    const canonicalRepo = fs.realpathSync(repoDir);
+    const canonicalWorker = fs.realpathSync(workerDir);
 
     const server1 = createDaemonServer({
       host: '127.0.0.1',
@@ -400,7 +406,7 @@ describe('daemon integration', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         id: 'parent-session',
-        cwd: '/workspace/acme-api',
+        cwd: canonicalRepo,
         title: '',
         status: 'running',
       }),
@@ -411,7 +417,7 @@ describe('daemon integration', () => {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         id: 'child-session',
-        cwd: '/workspace/acme-api/packages/worker',
+        cwd: canonicalWorker,
         title: 'Worker Handoff',
         parentSessionId: 'parent-session',
         status: 'idle',
@@ -424,9 +430,9 @@ describe('daemon integration', () => {
       projectsCachePath,
       JSON.stringify([
         {
-          path: '/workspace/acme-api',
+          path: canonicalRepo,
           title: 'Acme Monorepo',
-          repoRoot: '/workspace/acme-api',
+          repoRoot: canonicalRepo,
           branch: 'main',
         },
       ]),
@@ -440,6 +446,11 @@ describe('daemon integration', () => {
       projectsCachePath,
     });
     ctx.servers.push(server2);
+    expect(server2.store.getSession('parent-session')?.repoRoot).toBe(
+      canonicalRepo,
+    );
+    expect(server2.store.getSession('parent-session')?.branch).toBe('main');
+
     const info2 = await server2.start();
 
     const { nextEvent } = connectWs(info2.wsUrl);
@@ -454,10 +465,10 @@ describe('daemon integration', () => {
     const child = initEvent.payload.sessions.find(
       (s) => s.id === 'child-session',
     );
-    expect(parent?.repoRoot).toBe(path.resolve('/workspace/acme-api'));
+    expect(parent?.repoRoot).toBe(canonicalRepo);
     expect(parent?.branch).toBe('main');
     expect(child?.parentSessionId).toBe('parent-session');
-    expect(child?.repoRoot).toBe(path.resolve('/workspace/acme-api'));
+    expect(child?.repoRoot).toBe(canonicalRepo);
   });
 
   it('seeds deterministic mock data idempotently and broadcasts WS events', async () => {
@@ -1493,6 +1504,81 @@ describe('daemon integration', () => {
     expect(persisted?.status).toBe('timeout');
     expect(persisted?.reason).toBe('Daemon restarted');
     reopenedDb.close();
+  });
+
+  it('probes hydrated sessions on start() and prunes worktrees on archive', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const missingCache = path.join(dir, 'missing.json');
+    const repoDir = path.join(dir, 'live-repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir });
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'init\n', 'utf8');
+    execFileSync('git', ['add', '.'], { cwd: repoDir });
+    execFileSync(
+      'git',
+      [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.com',
+        'commit',
+        '-m',
+        'init',
+      ],
+      { cwd: repoDir },
+    );
+    fs.writeFileSync(path.join(repoDir, 'dirty.ts'), 'export const x = 1;\n');
+    const canonicalRepo = fs.realpathSync(repoDir);
+
+    const seedDb = new DaemonDatabase(dbPath);
+    const seedStore = new DaemonStore({ db: seedDb, now: () => 5_000 });
+    seedStore.ingestStatus({
+      id: 'sess-hydrated',
+      cwd: canonicalRepo,
+      status: 'running',
+    });
+    seedDb.close();
+
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: missingCache,
+      gitProbeIntervalMs: 60_000,
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    expect(server.gitProbeScheduler).toBeDefined();
+
+    // Poll briefly for the startup fire-and-forget probeAll() to finish.
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const s = server.store.getSession('sess-hydrated');
+      if (s?.dirtyFiles.includes('dirty.ts')) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const probed = server.store.getSession('sess-hydrated');
+    expect(probed?.dirtyFiles).toEqual(['dirty.ts']);
+    expect(probed?.branch).toBe('main');
+    expect(probed?.repoRoot).toBe(canonicalRepo);
+    expect(server.gitProbeScheduler.getWorktrees(canonicalRepo)).toHaveLength(
+      1,
+    );
+
+    const archiveRes = await fetch(
+      `${info.baseUrl}${getSessionArchivePath('sess-hydrated')}`,
+      { method: 'POST' },
+    );
+    expect(archiveRes.status).toBe(200);
+    sessionArchiveResponseSchema.parse(await archiveRes.json());
+
+    expect(server.gitProbeScheduler.getWorktrees(canonicalRepo)).toEqual([]);
+    expect(server.gitProbeScheduler.getAllWorktrees().size).toBe(0);
   });
 
   it('preserves probed repoRoot on worktree heartbeats during real Git probing', async () => {

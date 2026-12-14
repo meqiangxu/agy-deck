@@ -881,6 +881,43 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
     expect(moved.dirtyFiles).toEqual([]);
   });
 
+  it('invokes onSessionArchive when an active session transitions to archived', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-store-archive-'));
+    ctx.tempDirs.push(dir);
+    const db = new DaemonDatabase(path.join(dir, 'daemon.db'));
+    ctx.dbs.push(db);
+
+    const archivedIds: string[] = [];
+    const store = new DaemonStore({
+      db,
+      now: () => 2_000,
+      onSessionArchive: (session) => {
+        archivedIds.push(session.id);
+      },
+    });
+    store.hydrate(path.join(dir, 'missing.json'));
+
+    store.ingestStatus({ id: 's1', cwd: '/workspace/a', status: 'running' });
+    store.ingestStatus({ id: 's2', cwd: '/workspace/b', status: 'idle' });
+
+    expect(store.archiveSession('missing')).toBeUndefined();
+    expect(archivedIds).toEqual([]);
+
+    store.archiveSession('s1');
+    expect(archivedIds).toEqual(['s1']);
+
+    // Archiving an already-archived session does not re-fire.
+    store.archiveSession('s1');
+    expect(archivedIds).toEqual(['s1']);
+
+    // Ingesting status='archived' on an active session fires once.
+    store.ingestStatus({ id: 's2', cwd: '/workspace/b', status: 'archived' });
+    expect(archivedIds).toEqual(['s1', 's2']);
+
+    store.ingestStatus({ id: 's2', cwd: '/workspace/b', status: 'archived' });
+    expect(archivedIds).toEqual(['s1', 's2']);
+  });
+
   it('preserves probed repoRoot across status-reporter heartbeats and resets on non-git/cwd change/hydrate', () => {
     const { store, db, events, projectsCachePath, advanceTime } =
       createStore(1_000);

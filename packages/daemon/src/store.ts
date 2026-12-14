@@ -96,6 +96,7 @@ export interface DaemonStoreOptions {
   now?: () => number;
   onEvent?: (event: WsEvent) => void;
   onSessionCwdChange?: (session: SessionState) => void;
+  onSessionArchive?: (session: SessionState) => void;
 }
 
 /**
@@ -107,6 +108,7 @@ export class DaemonStore {
   private readonly now: () => number;
   private readonly onEvent?: (event: WsEvent) => void;
   private readonly onSessionCwdChange?: (session: SessionState) => void;
+  private readonly onSessionArchive?: (session: SessionState) => void;
   private readonly sessions = new Map<string, SessionState>();
   private readonly approvals = new Map<string, ApprovalRequest>();
   private readonly lastHeartbeatAt = new Map<string, number>();
@@ -119,6 +121,7 @@ export class DaemonStore {
     this.now = options.now ?? (() => Date.now());
     this.onEvent = options.onEvent;
     this.onSessionCwdChange = options.onSessionCwdChange;
+    this.onSessionArchive = options.onSessionArchive;
   }
 
   /**
@@ -417,6 +420,11 @@ export class DaemonStore {
         path.resolve(existing.cwd) !== path.resolve(session.cwd))
     ) {
       this.onSessionCwdChange?.(session);
+    } else if (
+      session.status === 'archived' &&
+      existing?.status !== 'archived'
+    ) {
+      this.onSessionArchive?.(session);
     }
 
     return session;
@@ -607,6 +615,10 @@ export class DaemonStore {
     for (const peer of updatedPeers) {
       this.sessions.set(peer.id, peer);
       this.emit({ type: 'SESSION_UPSERT', payload: peer });
+    }
+
+    if (existing.status !== 'archived') {
+      this.onSessionArchive?.(archived);
     }
 
     return archived;
