@@ -1,0 +1,445 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { type WsEvent } from '@agy-deck/shared';
+import {
+  ApprovalAbortedError,
+  ApprovalQueue,
+  ApprovalQueueClosedError,
+} from './approval-queue.js';
+import { DaemonDatabase } from './db.js';
+import { DaemonStore } from './store.js';
+
+const UUID_1 = '11111111-1111-4111-8111-111111111111';
+const UUID_2 = '22222222-2222-4222-8222-222222222222';
+const UUID_3 = '33333333-3333-4333-8333-333333333333';
+const UUID_MISSING = '99999999-9999-4999-8999-999999999999';
+
+const openDbs: DaemonDatabase[] = [];
+const tempDirs: string[] = [];
+
+function createTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-approval-unit-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function createStoreContext(initialNow = 1_000): {
+  db: DaemonDatabase;
+  store: DaemonStore;
+  events: WsEvent[];
+  setNow: (value: number) => void;
+} {
+  let currentNow = initialNow;
+  const db = new DaemonDatabase(':memory:');
+  openDbs.push(db);
+  const events: WsEvent[] = [];
+  const store = new DaemonStore({
+    db,
+    now: () => currentNow,
+    onEvent: (event) => {
+      events.push(event);
+    },
+  });
+  return {
+    db,
+    store,
+    events,
+    setNow: (value: number) => {
+      currentNow = value;
+    },
+  };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  for (const db of openDbs.splice(0)) {
+    db.close();
+  }
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('DaemonStore approval lifecycle', () => {
+  it('creates pending approval for unknown session with projects.json enrichment', () => {
+    const dir = createTempDir();
+    const cachePath = path.join(dir, 'projects.json');
+    fs.writeFileSync(
+      cachePath,
+      JSON.stringify([
+        {
+          cwd: '/workspace/my-app',
+          title: 'my-app (enriched)',
+          repoRoot: '/workspace/my-app',
+          branch: 'feat/approvals',
+        },
+      ]),
+    );
+
+    const { db, store, events } = createStoreContext(5_000);
+    store.hydrate(cachePath);
+
+    const toolInput = { command: 'rm -rf tmp', nested: { force: true } };
+    const { approval, session } = store.createPendingApproval({
+      id: UUID_1,
+      sessionId: 'sess-unknown',
+      cwd: '/workspace/my-app',
+      toolName: 'run_command',
+      toolInput,
+    });
+
+    toolInput.nested.force = false;
+    expect(approval.toolInput).toEqual({
+      command: 'rm -rf tmp',
+      nested: { force: true },
+    });
+    expect(approval.status).toBe('pending');
+    expect('reason' in approval).toBe(false);
+
+    expect(session.status).toBe('blocked');
+    expect(session.title).toBe('my-app (enriched)');
+    expect(session.repoRoot).toBe('/workspace/my-app');
+    expect(session.branch).toBe('feat/approvals');
+    expect(session.currentAction).toBe('Waiting for approval: run_command');
+
+    expect(events.map((event) => event.type)).toEqual([
+      'SESSION_UPSERT',
+      'APPROVAL_CREATED',
+    ]);
+
+    const activity = db.listActivity('sess-unknown');
+    expect(activity[0]?.eventType).toBe('APPROVAL_CREATED');
+  });
+
+  it('keeps blocked session until all concurrent pending approvals resolve', () => {
+    const { db, store, setNow } = createStoreContext(1_000);
+    store.ingestStatus({
+      id: 'sess-multi',
+      cwd: '/workspace/app',
+      status: 'running',
+      currentAction: 'Editing',
+    });
+
+    setNow(2_000);
+    store.createPendingApproval({
+      id: UUID_1,
+      sessionId: 'sess-multi',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'echo 1' },
+    });
+
+    setNow(3_000);
+    store.createPendingApproval({
+      id: UUID_2,
+      sessionId: 'sess-multi',
+      cwd: '/workspace/app',
+      toolName: 'write_file',
+      toolInput: { path: 'a.ts' },
+    });
+
+    expect(store.getSession('sess-multi')?.status).toBe('blocked');
+
+    setNow(4_000);
+    const first = store.resolveApproval(UUID_1, { status: 'approved' });
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(first.session?.status).toBe('blocked');
+      expect(first.session?.currentAction).toBe(
+        'Waiting for approval: write_file',
+      );
+      expect('reason' in first.approval).toBe(false);
+    }
+
+    // Watchdog should not downgrade while still blocked.
+    expect(store.downgradeStaleRunningSessions(100)).toEqual([]);
+
+    setNow(5_000);
+    const second = store.resolveApproval(UUID_2, {
+      status: 'rejected',
+      reason: 'Blocked by policy',
+    });
+    expect(second.ok).toBe(true);
+    if (second.ok) {
+      expect(second.approval.reason).toBe('Blocked by policy');
+      expect(second.session?.status).toBe('running');
+      expect(second.session?.currentAction).toBe(
+        'Approval rejected: write_file',
+      );
+    }
+
+    // Watchdog heartbeat was refreshed at t=5_000.
+    setNow(5_500);
+    expect(store.downgradeStaleRunningSessions(1_000)).toEqual([]);
+    setNow(6_000);
+    expect(store.downgradeStaleRunningSessions(1_000)).toHaveLength(1);
+
+    const persisted = db.listApprovals().find((item) => item.id === UUID_2);
+    expect(persisted?.status).toBe('rejected');
+    expect(persisted?.reason).toBe('Blocked by policy');
+  });
+
+  it('does not revert an archived session to running when approval resolves', () => {
+    const { store, setNow } = createStoreContext(1_000);
+    store.createPendingApproval({
+      id: UUID_1,
+      sessionId: 'sess-archived',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'ls' },
+    });
+
+    setNow(2_000);
+    store.archiveSession('sess-archived');
+    expect(store.getSession('sess-archived')?.status).toBe('archived');
+
+    setNow(3_000);
+    const resolved = store.resolveApproval(UUID_1, {
+      status: 'timeout',
+      reason: 'Timed out',
+    });
+    expect(resolved.ok).toBe(true);
+    if (resolved.ok) {
+      expect(resolved.session).toBeUndefined();
+    }
+    expect(store.getSession('sess-archived')?.status).toBe('archived');
+  });
+});
+
+describe('ApprovalQueue', () => {
+  it('validates defaultTimeoutMs in constructor', () => {
+    const { store } = createStoreContext();
+    expect(() => new ApprovalQueue({ store, defaultTimeoutMs: 0 })).toThrow(
+      RangeError,
+    );
+    expect(() => new ApprovalQueue({ store, defaultTimeoutMs: 1.5 })).toThrow(
+      RangeError,
+    );
+  });
+
+  it('resolves waitForApproval on allow and deny with reason', async () => {
+    const { store } = createStoreContext();
+    const ids = [UUID_1, UUID_2];
+    const queue = new ApprovalQueue({
+      store,
+      generateId: () => ids.shift() ?? UUID_3,
+    });
+
+    const allowPromise = queue.waitForApproval({
+      sessionId: 'sess-1',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'pnpm test' },
+    });
+    expect(queue.getPendingCount()).toBe(1);
+    expect(queue.hasPending(UUID_1)).toBe(true);
+
+    const allowRes = queue.decide(UUID_1, { decision: 'allow' });
+    expect(allowRes.ok).toBe(true);
+    await expect(allowPromise).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'approved',
+      decision: 'allow',
+    });
+    expect(queue.getPendingCount()).toBe(0);
+
+    const denyPromise = queue.waitForApproval({
+      sessionId: 'sess-1',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'rm -rf /' },
+    });
+    const denyRes = queue.decide(UUID_2, {
+      decision: 'deny',
+      reason: 'Unsafe command',
+    });
+    expect(denyRes.ok).toBe(true);
+    await expect(denyPromise).resolves.toEqual({
+      approvalId: UUID_2,
+      status: 'rejected',
+      decision: 'deny',
+      reason: 'Unsafe command',
+    });
+
+    expect(queue.decide(UUID_2, { decision: 'allow' })).toEqual({
+      ok: false,
+      reason: 'already_resolved',
+    });
+    expect(queue.decide(UUID_MISSING, { decision: 'allow' })).toEqual({
+      ok: false,
+      reason: 'not_found',
+    });
+  });
+
+  it('expires timed-out waits and cleans up pendingResolvers', async () => {
+    vi.useFakeTimers();
+    const { store } = createStoreContext();
+    const queue = new ApprovalQueue({
+      store,
+      defaultTimeoutMs: 5_000,
+      generateId: () => UUID_1,
+    });
+
+    const waitPromise = queue.waitForApproval({
+      sessionId: 'sess-timeout',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'sleep 10' },
+      timeoutMs: 100,
+    });
+
+    expect(queue.getPendingCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(100);
+
+    await expect(waitPromise).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'timeout',
+      decision: 'deny',
+      reason: 'Approval timed out',
+    });
+    expect(queue.getPendingCount()).toBe(0);
+    expect(store.getApproval(UUID_1)?.status).toBe('timeout');
+    expect(store.getSession('sess-timeout')?.status).toBe('running');
+  });
+
+  it('handles AbortSignal before registration and mid-wait', async () => {
+    const { store } = createStoreContext();
+    const queue = new ApprovalQueue({
+      store,
+      generateId: () => UUID_1,
+    });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      queue.waitForApproval(
+        {
+          sessionId: 'sess-abort',
+          cwd: '/workspace/app',
+          toolName: 'run_command',
+          toolInput: {},
+        },
+        preAborted.signal,
+      ),
+    ).rejects.toBeInstanceOf(ApprovalAbortedError);
+    expect(queue.getPendingCount()).toBe(0);
+    expect(store.getSnapshot().approvals).toEqual([]);
+
+    const controller = new AbortController();
+    const waitPromise = queue.waitForApproval(
+      {
+        sessionId: 'sess-abort',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+      },
+      controller.signal,
+    );
+    expect(queue.getPendingCount()).toBe(1);
+    controller.abort();
+
+    await expect(waitPromise).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'timeout',
+      decision: 'deny',
+      reason: 'Client disconnected',
+    });
+    expect(queue.getPendingCount()).toBe(0);
+    expect(store.getApproval(UUID_1)?.status).toBe('timeout');
+  });
+
+  it('resolves all waiters on shutdown and rejects subsequent waits', async () => {
+    const { store } = createStoreContext();
+    const ids = [UUID_1, UUID_2];
+    const queue = new ApprovalQueue({
+      store,
+      generateId: () => ids.shift() ?? UUID_3,
+    });
+
+    const p1 = queue.waitForApproval({
+      sessionId: 'sess-1',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: {},
+    });
+    const p2 = queue.waitForApproval({
+      sessionId: 'sess-2',
+      cwd: '/workspace/app',
+      toolName: 'write_file',
+      toolInput: {},
+    });
+
+    expect(queue.shutdown()).toBe(2);
+    expect(queue.shutdown()).toBe(0);
+    expect(queue.getPendingCount()).toBe(0);
+
+    await expect(p1).resolves.toEqual({
+      approvalId: UUID_1,
+      status: 'timeout',
+      decision: 'deny',
+      reason: 'Daemon shutting down',
+    });
+    await expect(p2).resolves.toEqual({
+      approvalId: UUID_2,
+      status: 'timeout',
+      decision: 'deny',
+      reason: 'Daemon shutting down',
+    });
+
+    await expect(
+      queue.waitForApproval({
+        sessionId: 'sess-3',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+      }),
+    ).rejects.toBeInstanceOf(ApprovalQueueClosedError);
+  });
+
+  it('can decide mock approvals seeded directly in DaemonStore', () => {
+    const { store } = createStoreContext(100_000);
+    const queue = new ApprovalQueue({ store });
+    const mock = store.seedMockData();
+    const mockId = mock.approvals[0]?.id ?? '';
+
+    const result = queue.decide(mockId, { decision: 'allow' });
+    expect(result.ok).toBe(true);
+    expect(store.getApproval(mockId)?.status).toBe('approved');
+    expect(store.getSession('mock-session-billing')?.status).toBe('running');
+  });
+
+  it('expires orphaned pending approvals without touching active waiters', async () => {
+    const { store } = createStoreContext(10_000);
+    store.createPendingApproval({
+      id: UUID_1,
+      sessionId: 'sess-orphan',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'ls' },
+    });
+
+    const queue = new ApprovalQueue({
+      store,
+      generateId: () => UUID_2,
+    });
+    const activeWait = queue.waitForApproval({
+      sessionId: 'sess-active',
+      cwd: '/workspace/app',
+      toolName: 'write_file',
+      toolInput: { path: 'a.ts' },
+    });
+
+    expect(queue.expireOrphanedApprovals('Daemon restarted')).toBe(1);
+    expect(store.getApproval(UUID_1)?.status).toBe('timeout');
+    expect(store.getApproval(UUID_1)?.reason).toBe('Daemon restarted');
+    expect(store.getSession('sess-orphan')?.status).toBe('running');
+    expect(store.getApproval(UUID_2)?.status).toBe('pending');
+    expect(store.getSession('sess-active')?.status).toBe('blocked');
+
+    queue.decide(UUID_2, { decision: 'allow' });
+    await activeWait;
+  });
+});

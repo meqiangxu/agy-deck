@@ -1,5 +1,12 @@
 export { createApp } from './app.js';
 export {
+  ApprovalAbortedError,
+  ApprovalQueue,
+  ApprovalQueueClosedError,
+  type ApprovalQueueOptions,
+  type DecideApprovalResult,
+} from './approval-queue.js';
+export {
   DEFAULT_WATCHDOG_INTERVAL_MS,
   type DaemonConfig,
   type DaemonRuntimeConfig,
@@ -22,7 +29,14 @@ export {
   loadProjectsCache,
 } from './projects-cache.js';
 export { type DaemonServer, createDaemonServer } from './server.js';
-export { type DaemonStoreOptions, DaemonStore } from './store.js';
+export {
+  type CreatePendingApprovalInput,
+  type CreatePendingApprovalResult,
+  type DaemonStoreOptions,
+  DaemonStore,
+  type ResolveApprovalInput,
+  type ResolveApprovalResult,
+} from './store.js';
 export {
   type HeartbeatWatchdogOptions,
   HeartbeatWatchdog,

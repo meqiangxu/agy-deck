@@ -8,7 +8,12 @@ import {
   API_ROUTES,
   type WsEvent,
   apiErrorResponseSchema,
+  approvalCreatedEventSchema,
+  approvalDecideResponseSchema,
+  approvalResolvedEventSchema,
+  approvalWaitResponseSchema,
   debugMockResponseSchema,
+  getApprovalDecidePath,
   getSessionArchivePath,
   getSessionsResponseSchema,
   ingestStatusResponseSchema,
@@ -838,6 +843,503 @@ describe('daemon integration', () => {
     expect(hydratedStore.getSession('sess-1')?.title).toBe(
       'Canonical Newer Title',
     );
+    reopenedDb.close();
+  });
+
+  it('suspends POST /api/approvals/wait and resolves on allow under 100ms', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: path.join(dir, 'missing.json'),
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const waitFetch = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-allow',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: { command: 'pnpm test' },
+      }),
+    });
+
+    const sessionBlocked = sessionUpsertEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'SESSION_UPSERT' &&
+          event.payload.id === 'sess-allow' &&
+          event.payload.status === 'blocked',
+      ),
+    );
+    expect(sessionBlocked.payload.currentAction).toBe(
+      'Waiting for approval: run_command',
+    );
+
+    const created = approvalCreatedEventSchema.parse(
+      await nextEvent((event) => event.type === 'APPROVAL_CREATED'),
+    );
+    const approvalId = created.payload.id;
+    expect(server.approvalQueue.getPendingCount()).toBe(1);
+
+    const startedAt = Date.now();
+    const decideRes = await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(approvalId)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    expect(decideRes.status).toBe(200);
+    const decideBody = approvalDecideResponseSchema.parse(
+      await decideRes.json(),
+    );
+    expect(decideBody.approval.status).toBe('approved');
+
+    const waitRes = await waitFetch;
+    const elapsedMs = Date.now() - startedAt;
+    expect(waitRes.status).toBe(200);
+    expect(elapsedMs).toBeLessThan(100);
+    const waitBody = approvalWaitResponseSchema.parse(await waitRes.json());
+    expect(waitBody).toEqual({
+      approvalId,
+      status: 'approved',
+      decision: 'allow',
+    });
+
+    const resolvedEvent = approvalResolvedEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'APPROVAL_RESOLVED' && event.payload.id === approvalId,
+      ),
+    );
+    expect(resolvedEvent.payload.status).toBe('approved');
+
+    const sessionRunning = sessionUpsertEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'SESSION_UPSERT' &&
+          event.payload.id === 'sess-allow' &&
+          event.payload.status === 'running',
+      ),
+    );
+    expect(sessionRunning.payload.status).toBe('running');
+    expect(server.approvalQueue.getPendingCount()).toBe(0);
+
+    await server.stop();
+    ctx.servers.pop();
+
+    const reopenedDb = new DaemonDatabase(dbPath);
+    const persisted = reopenedDb
+      .listApprovals()
+      .find((item) => item.id === approvalId);
+    expect(persisted?.status).toBe('approved');
+    reopenedDb.close();
+  });
+
+  it('handles deny with reason, duplicate decide 409, and missing UUID 404', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: path.join(dir, 'missing.json'),
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const waitFetch = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-deny',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: { command: 'rm -rf /' },
+      }),
+    });
+
+    const created = approvalCreatedEventSchema.parse(
+      await nextEvent((event) => event.type === 'APPROVAL_CREATED'),
+    );
+    const approvalId = created.payload.id;
+
+    const decideRes = await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(approvalId)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          decision: 'deny',
+          reason: 'Dangerous command',
+        }),
+      },
+    );
+    expect(decideRes.status).toBe(200);
+
+    const waitBody = approvalWaitResponseSchema.parse(
+      await (await waitFetch).json(),
+    );
+    expect(waitBody).toEqual({
+      approvalId,
+      status: 'rejected',
+      decision: 'deny',
+      reason: 'Dangerous command',
+    });
+
+    const duplicateRes = await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(approvalId)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    expect(duplicateRes.status).toBe(409);
+    expect(apiErrorResponseSchema.parse(await duplicateRes.json()).code).toBe(
+      'CONFLICT',
+    );
+
+    const missingId = '99999999-9999-4999-8999-999999999999';
+    const missingRes = await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(missingId)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    expect(missingRes.status).toBe(404);
+    expect(apiErrorResponseSchema.parse(await missingRes.json()).code).toBe(
+      'NOT_FOUND',
+    );
+
+    await server.stop();
+    ctx.servers.pop();
+
+    const reopenedDb = new DaemonDatabase(dbPath);
+    const persisted = reopenedDb
+      .listApprovals()
+      .find((item) => item.id === approvalId);
+    expect(persisted?.status).toBe('rejected');
+    expect(persisted?.reason).toBe('Dangerous command');
+    reopenedDb.close();
+  });
+
+  it('expires timed-out approval waits and rejects late decide with 409', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: path.join(dir, 'missing.json'),
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const waitRes = await fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-timeout',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: { command: 'sleep 1' },
+        timeoutMs: 50,
+      }),
+    });
+
+    expect(waitRes.status).toBe(200);
+    const waitBody = approvalWaitResponseSchema.parse(await waitRes.json());
+    expect(waitBody.status).toBe('timeout');
+    expect(waitBody.decision).toBe('deny');
+    expect(waitBody.reason).toBe('Approval timed out');
+
+    const resolvedEvent = approvalResolvedEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'APPROVAL_RESOLVED' &&
+          event.payload.id === waitBody.approvalId,
+      ),
+    );
+    expect(resolvedEvent.payload.status).toBe('timeout');
+    expect(server.store.getSession('sess-timeout')?.status).toBe('running');
+    expect(server.approvalQueue.getPendingCount()).toBe(0);
+
+    const lateDecide = await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(waitBody.approvalId)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    expect(lateDecide.status).toBe(409);
+
+    await server.stop();
+    ctx.servers.pop();
+
+    const reopenedDb = new DaemonDatabase(dbPath);
+    const persisted = reopenedDb
+      .listApprovals()
+      .find((item) => item.id === waitBody.approvalId);
+    expect(persisted?.status).toBe('timeout');
+    reopenedDb.close();
+  });
+
+  it('cleans up pending approval when HTTP client disconnects', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: path.join(dir, 'missing.json'),
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const controller = new AbortController();
+    const waitFetch = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-disconnect',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: { command: 'sleep 10' },
+      }),
+      signal: controller.signal,
+    }).catch(() => undefined);
+
+    const created = approvalCreatedEventSchema.parse(
+      await nextEvent((event) => event.type === 'APPROVAL_CREATED'),
+    );
+    expect(server.approvalQueue.getPendingCount()).toBe(1);
+
+    controller.abort();
+    await waitFetch;
+
+    const resolved = approvalResolvedEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'APPROVAL_RESOLVED' &&
+          event.payload.id === created.payload.id,
+      ),
+    );
+    expect(resolved.payload.status).toBe('timeout');
+    expect(server.store.getSession('sess-disconnect')?.status).toBe('running');
+    expect(server.approvalQueue.getPendingCount()).toBe(0);
+
+    await server.stop();
+    ctx.servers.pop();
+
+    const reopenedDb = new DaemonDatabase(dbPath);
+    const persisted = reopenedDb
+      .listApprovals()
+      .find((item) => item.id === created.payload.id);
+    expect(persisted?.status).toBe('timeout');
+    reopenedDb.close();
+  });
+
+  it('resolves in-flight waits cleanly on server.stop()', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: path.join(dir, 'missing.json'),
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const waitFetch = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-shutdown',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: { command: 'pnpm build' },
+      }),
+    });
+
+    const created = approvalCreatedEventSchema.parse(
+      await nextEvent((event) => event.type === 'APPROVAL_CREATED'),
+    );
+
+    const stopStartedAt = Date.now();
+    await server.stop();
+    const stopElapsedMs = Date.now() - stopStartedAt;
+    ctx.servers.pop();
+
+    expect(stopElapsedMs).toBeLessThan(1_500);
+    expect(server.approvalQueue.getPendingCount()).toBe(0);
+
+    const waitRes = await waitFetch;
+    expect(waitRes.status).toBe(200);
+    const waitBody = approvalWaitResponseSchema.parse(await waitRes.json());
+    expect(waitBody).toEqual({
+      approvalId: created.payload.id,
+      status: 'timeout',
+      decision: 'deny',
+      reason: 'Daemon shutting down',
+    });
+
+    const reopenedDb = new DaemonDatabase(dbPath);
+    const persisted = reopenedDb
+      .listApprovals()
+      .find((item) => item.id === created.payload.id);
+    expect(persisted?.status).toBe('timeout');
+    reopenedDb.close();
+  });
+
+  it('keeps session blocked across concurrent approvals until all resolve', async () => {
+    const dir = createTempDir();
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing.json'),
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const wait1 = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-concurrent',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: { command: 'echo 1' },
+      }),
+    });
+    const created1 = approvalCreatedEventSchema.parse(
+      await nextEvent((event) => event.type === 'APPROVAL_CREATED'),
+    );
+
+    const wait2 = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-concurrent',
+        cwd: '/workspace/app',
+        toolName: 'write_file',
+        toolInput: { path: 'x.ts' },
+      }),
+    });
+    const created2 = approvalCreatedEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'APPROVAL_CREATED' &&
+          event.payload.id !== created1.payload.id,
+      ),
+    );
+
+    expect(server.approvalQueue.getPendingCount()).toBe(2);
+
+    await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(created1.payload.id)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    await wait1;
+    expect(server.store.getSession('sess-concurrent')?.status).toBe('blocked');
+
+    await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(created2.payload.id)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    await wait2;
+    expect(server.store.getSession('sess-concurrent')?.status).toBe('running');
+  });
+
+  it('expires orphaned pending approvals in SQLite on server restart', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.db');
+    const missingCache = path.join(dir, 'missing.json');
+    const orphanId = '44444444-4444-4444-8444-444444444444';
+
+    const seedDb = new DaemonDatabase(dbPath);
+    const seedStore = new DaemonStore({ db: seedDb, now: () => 5_000 });
+    seedStore.createPendingApproval({
+      id: orphanId,
+      sessionId: 'sess-crash',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: { command: 'pnpm test' },
+    });
+    expect(seedStore.getSession('sess-crash')?.status).toBe('blocked');
+    seedDb.close();
+
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath,
+      projectsCachePath: missingCache,
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const sessionsRes = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`);
+    expect(sessionsRes.status).toBe(200);
+    const snapshot = getSessionsResponseSchema.parse(await sessionsRes.json());
+
+    const expiredApproval = snapshot.approvals.find(
+      (item) => item.id === orphanId,
+    );
+    expect(expiredApproval?.status).toBe('timeout');
+    expect(expiredApproval?.reason).toBe('Daemon restarted');
+
+    const unblockedSession = snapshot.sessions.find(
+      (item) => item.id === 'sess-crash',
+    );
+    expect(unblockedSession?.status).toBe('running');
+
+    await server.stop();
+    ctx.servers.pop();
+
+    const reopenedDb = new DaemonDatabase(dbPath);
+    const persisted = reopenedDb
+      .listApprovals()
+      .find((item) => item.id === orphanId);
+    expect(persisted?.status).toBe('timeout');
+    expect(persisted?.reason).toBe('Daemon restarted');
     reopenedDb.close();
   });
 });
