@@ -111,6 +111,7 @@ export class DaemonStore {
   private readonly onSessionArchive?: (session: SessionState) => void;
   private readonly sessions = new Map<string, SessionState>();
   private readonly approvals = new Map<string, ApprovalRequest>();
+  private readonly pendingApprovalsBySession = new Map<string, Set<string>>();
   private readonly lastHeartbeatAt = new Map<string, number>();
   private readonly lastClientUpdatedAt = new Map<string, number>();
   private readonly probedRepoRootCwds = new Map<string, string>();
@@ -132,6 +133,7 @@ export class DaemonStore {
     this.projects = loadProjectsCache(projectsCachePath);
     this.sessions.clear();
     this.approvals.clear();
+    this.pendingApprovalsBySession.clear();
     this.lastHeartbeatAt.clear();
     this.lastClientUpdatedAt.clear();
     this.probedRepoRootCwds.clear();
@@ -201,9 +203,10 @@ export class DaemonStore {
       });
     }
 
+    this.db.pruneResolvedApprovals();
     for (const approval of this.db.listApprovals()) {
       if (!this.approvals.has(approval.id)) {
-        this.approvals.set(approval.id, approval);
+        this.setApproval(approval);
       }
     }
   }
@@ -235,6 +238,46 @@ export class DaemonStore {
       return undefined;
     }
     return this.approvals.get(parsedId.data);
+  }
+
+  /** Returns true if the session currently has any pending approvals. */
+  hasPendingApproval(sessionId: string): boolean {
+    const parsedId = sessionIdSchema.safeParse(sessionId);
+    if (!parsedId.success) {
+      return false;
+    }
+    return (this.pendingApprovalsBySession.get(parsedId.data)?.size ?? 0) > 0;
+  }
+
+  /**
+   * Returns pending approvals sorted newest first, optionally filtered to a
+   * single session ID.
+   */
+  getPendingApprovals(sessionId?: string): ApprovalRequest[] {
+    let idSets: Iterable<Set<string>>;
+    if (sessionId !== undefined) {
+      const parsedId = sessionIdSchema.safeParse(sessionId);
+      if (!parsedId.success) {
+        return [];
+      }
+      const ids = this.pendingApprovalsBySession.get(parsedId.data);
+      idSets = ids ? [ids] : [];
+    } else {
+      idSets = this.pendingApprovalsBySession.values();
+    }
+
+    const pending: ApprovalRequest[] = [];
+    for (const ids of idSets) {
+      for (const approvalId of ids) {
+        const approval = this.approvals.get(approvalId);
+        if (approval?.status === 'pending') {
+          pending.push(approval);
+        }
+      }
+    }
+    return pending.sort(
+      (a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id),
+    );
   }
 
   /** Returns all project entries loaded from projects.json. */
@@ -710,7 +753,7 @@ export class DaemonStore {
       this.sessions.set(peer.id, peer);
     }
     this.lastHeartbeatAt.delete(session.id);
-    this.approvals.set(approval.id, approval);
+    this.setApproval(approval);
 
     this.emit({ type: 'SESSION_UPSERT', payload: session });
     for (const peer of updatedPeers) {
@@ -766,12 +809,18 @@ export class DaemonStore {
     }
 
     let nextPending: ApprovalRequest | undefined;
-    for (const candidate of this.approvals.values()) {
-      if (
-        candidate.id !== existing.id &&
-        candidate.sessionId === existing.sessionId &&
-        candidate.status === 'pending'
-      ) {
+    const sessionPendingIds = this.pendingApprovalsBySession.get(
+      existing.sessionId,
+    );
+    if (sessionPendingIds) {
+      for (const candidateId of sessionPendingIds) {
+        if (candidateId === existing.id) {
+          continue;
+        }
+        const candidate = this.approvals.get(candidateId);
+        if (candidate?.status !== 'pending') {
+          continue;
+        }
         if (
           nextPending === undefined ||
           candidate.createdAt < nextPending.createdAt
@@ -814,8 +863,9 @@ export class DaemonStore {
       activityPayload.reason = resolvedApproval.reason;
     }
 
+    let prunedApprovalIds: string[] = [];
     this.db.runInTransaction(() => {
-      this.db.upsertApproval(resolvedApproval);
+      prunedApprovalIds = this.db.upsertApproval(resolvedApproval);
       if (updatedSession) {
         this.db.upsertSession(updatedSession);
       }
@@ -827,7 +877,13 @@ export class DaemonStore {
       );
     });
 
-    this.approvals.set(resolvedApproval.id, resolvedApproval);
+    this.setApproval(resolvedApproval);
+    for (const prunedId of prunedApprovalIds) {
+      const candidate = this.approvals.get(prunedId);
+      if (candidate && candidate.status !== 'pending') {
+        this.approvals.delete(prunedId);
+      }
+    }
     if (updatedSession) {
       this.sessions.set(updatedSession.id, updatedSession);
       if (updatedSession.status === 'running') {
@@ -989,7 +1045,7 @@ export class DaemonStore {
       this.emit({ type: 'SESSION_UPSERT', payload: session });
     }
 
-    this.approvals.set(mockApproval.id, mockApproval);
+    this.setApproval(mockApproval);
     this.emit({ type: 'APPROVAL_CREATED', payload: mockApproval });
 
     return {
@@ -999,13 +1055,38 @@ export class DaemonStore {
     };
   }
 
-  private hasPendingApproval(sessionId: string): boolean {
-    for (const approval of this.approvals.values()) {
-      if (approval.sessionId === sessionId && approval.status === 'pending') {
-        return true;
-      }
+  private setApproval(approval: ApprovalRequest): void {
+    const previous = this.approvals.get(approval.id);
+    if (previous?.status === 'pending') {
+      this.removePendingApprovalIndex(previous.sessionId, previous.id);
     }
-    return false;
+    this.approvals.set(approval.id, approval);
+    if (approval.status === 'pending') {
+      this.addPendingApprovalIndex(approval.sessionId, approval.id);
+    }
+  }
+
+  private addPendingApprovalIndex(sessionId: string, approvalId: string): void {
+    let sessionIds = this.pendingApprovalsBySession.get(sessionId);
+    if (!sessionIds) {
+      sessionIds = new Set<string>();
+      this.pendingApprovalsBySession.set(sessionId, sessionIds);
+    }
+    sessionIds.add(approvalId);
+  }
+
+  private removePendingApprovalIndex(
+    sessionId: string,
+    approvalId: string,
+  ): void {
+    const sessionIds = this.pendingApprovalsBySession.get(sessionId);
+    if (!sessionIds) {
+      return;
+    }
+    sessionIds.delete(approvalId);
+    if (sessionIds.size === 0) {
+      this.pendingApprovalsBySession.delete(sessionId);
+    }
   }
 
   private recomputeConflictsForSession(

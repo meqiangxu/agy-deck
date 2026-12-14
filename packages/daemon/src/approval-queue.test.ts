@@ -432,7 +432,11 @@ describe('ApprovalQueue', () => {
       toolInput: { path: 'a.ts' },
     });
 
+    const snapshotSpy = vi.spyOn(store, 'getSnapshot');
+    const pendingSpy = vi.spyOn(store, 'getPendingApprovals');
     expect(queue.expireOrphanedApprovals('Daemon restarted')).toBe(1);
+    expect(pendingSpy).toHaveBeenCalledTimes(1);
+    expect(snapshotSpy).not.toHaveBeenCalled();
     expect(store.getApproval(UUID_1)?.status).toBe('timeout');
     expect(store.getApproval(UUID_1)?.reason).toBe('Daemon restarted');
     expect(store.getSession('sess-orphan')?.status).toBe('running');
@@ -441,6 +445,41 @@ describe('ApprovalQueue', () => {
 
     queue.decide(UUID_2, { decision: 'allow' });
     await activeWait;
+  });
+
+  it('respects resolved retention cap when expiring multiple orphaned approvals', () => {
+    const dir = createTempDir();
+    const db = new DaemonDatabase(path.join(dir, 'daemon.db'), {
+      maxResolvedApprovals: 1,
+    });
+    openDbs.push(db);
+    let currentNow = 1_000;
+    const store = new DaemonStore({
+      db,
+      now: () => currentNow,
+    });
+
+    store.createPendingApproval({
+      id: UUID_1,
+      sessionId: 'sess-orphan-1',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: {},
+    });
+    currentNow += 1_000;
+    store.createPendingApproval({
+      id: UUID_2,
+      sessionId: 'sess-orphan-2',
+      cwd: '/workspace/app',
+      toolName: 'write_file',
+      toolInput: {},
+    });
+
+    const queue = new ApprovalQueue({ store });
+    expect(queue.expireOrphanedApprovals('Daemon restarted')).toBe(2);
+    expect(store.getPendingApprovals()).toEqual([]);
+    expect(store.getSnapshot().approvals.map((a) => a.id)).toEqual([UUID_2]);
+    expect(db.listApprovals().map((a) => a.id)).toEqual([UUID_2]);
   });
 
   it('resolves fail-closed if store.resolveApproval throws on timeout', async () => {
