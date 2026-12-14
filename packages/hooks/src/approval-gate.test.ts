@@ -18,7 +18,7 @@ import {
   approvalWaitRequestSchema,
   hookDecisionOutputSchema,
 } from '@agy-deck/shared';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   buildFallbackDecision,
   computeTransportTimeoutMs,
@@ -1083,6 +1083,125 @@ describe('bundled approval-gate CLI E2E', () => {
       expect(exit.stdout).toBe('{"decision":"allow"}\n');
     } finally {
       await stopHttpServer(hangingServer.server);
+    }
+  });
+});
+
+describe('runApprovalGate edge cases', () => {
+  it('returns aborted immediately when signal is pre-aborted', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const chunks: string[] = [];
+    stdout.on('data', (chunk: Buffer) => chunks.push(chunk.toString('utf8')));
+    const transport = vi.fn();
+
+    const result = await runApprovalGate({
+      stdin,
+      stdout,
+      signal: controller.signal,
+      transport,
+    });
+
+    expect(result).toEqual({
+      outcome: 'aborted',
+      output: null,
+      stdoutText: '',
+      request: null,
+      fallbackMode: 'allow',
+    });
+    expect(chunks).toEqual([]);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('falls back on empty or invalid stdin across fallback modes', async () => {
+    const cases: Array<{
+      mode: 'allow' | 'deny' | 'passthrough';
+      expectedStdout: string;
+    }> = [
+      { mode: 'allow', expectedStdout: '{"decision":"allow"}\n' },
+      {
+        mode: 'deny',
+        expectedStdout:
+          '{"decision":"deny","reason":"Invalid or empty PreToolUse hook payload"}\n',
+      },
+      { mode: 'passthrough', expectedStdout: '' },
+    ];
+
+    for (const rawInput of ['', '{bad']) {
+      for (const testCase of cases) {
+        const stdin = new PassThrough();
+        stdin.end(rawInput);
+        const stdout = new PassThrough();
+        const chunks: string[] = [];
+        stdout.on('data', (chunk: Buffer) => {
+          chunks.push(chunk.toString('utf8'));
+        });
+        const transport = vi.fn();
+
+        const result = await runApprovalGate({
+          stdin,
+          stdout,
+          env: { AGY_DECK_APPROVAL_FALLBACK: testCase.mode },
+          transport,
+        });
+
+        expect(result.outcome).toBe('fallback');
+        expect(result.request).toBeNull();
+        expect(result.reason).toBe('Invalid or empty PreToolUse hook payload');
+        expect(result.stdoutText).toBe(testCase.expectedStdout);
+        expect(chunks.join('')).toBe(testCase.expectedStdout);
+        expect(transport).not.toHaveBeenCalled();
+      }
+    }
+  });
+
+  it('falls back when transport throws synchronously or rejects', async () => {
+    const payload = JSON.stringify({
+      sessionId: 'sess-transport-err',
+      cwd: '/tmp/app',
+      toolName: 'run_command',
+      toolInput: { command: 'ls' },
+    });
+
+    const transports = [
+      vi.fn(() => {
+        throw new Error('sync boom');
+      }),
+      vi.fn(() => Promise.reject(new Error('async boom'))),
+    ];
+
+    for (const transport of transports) {
+      const stdin = new PassThrough();
+      stdin.end(payload);
+      const stdout = new PassThrough();
+      const chunks: string[] = [];
+      stdout.on('data', (chunk: Buffer) => chunks.push(chunk.toString('utf8')));
+
+      const result = await runApprovalGate({
+        stdin,
+        stdout,
+        env: { AGY_DECK_APPROVAL_FALLBACK: 'deny' },
+        transport,
+      });
+
+      expect(result.outcome).toBe('fallback');
+      expect(result.reason).toBe(
+        'Approval transport threw an unexpected error',
+      );
+      expect(result.request).toMatchObject({
+        sessionId: 'sess-transport-err',
+        cwd: '/tmp/app',
+        toolName: 'run_command',
+      });
+      expect(result.output).toEqual({
+        decision: 'deny',
+        reason: 'Approval transport threw an unexpected error',
+      });
+      expect(chunks.join('')).toBe(
+        '{"decision":"deny","reason":"Approval transport threw an unexpected error"}\n',
+      );
     }
   });
 });

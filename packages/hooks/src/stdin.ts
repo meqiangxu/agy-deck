@@ -51,6 +51,7 @@ export async function readStdin(
       totalBytes += buf.length;
       if (totalBytes > maxBytes) {
         stdin.pause();
+        (stdin as { unref?: () => void }).unref?.();
         finish('');
         return;
       }

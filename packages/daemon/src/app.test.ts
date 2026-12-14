@@ -5,7 +5,7 @@ import {
   getApprovalDecidePath,
 } from '@agy-deck/shared';
 import { createApp } from './app.js';
-import { ApprovalQueue } from './approval-queue.js';
+import { ApprovalAbortedError, ApprovalQueue } from './approval-queue.js';
 import { DaemonDatabase } from './db.js';
 import { DaemonStore } from './store.js';
 
@@ -244,6 +244,51 @@ describe('createApp', () => {
     expect(duplicate.status).toBe(409);
     expect(apiErrorResponseSchema.parse(await duplicate.json()).code).toBe(
       'CONFLICT',
+    );
+  });
+
+  it('returns 408 and 500 on POST /api/approvals/wait error paths', async () => {
+    const { app, approvalQueue } = createTestApp();
+    const errorSpy = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => undefined);
+
+    const requestBody = JSON.stringify({
+      sessionId: 'sess-1',
+      cwd: '/workspace/app',
+      toolName: 'run_command',
+      toolInput: {},
+    });
+
+    vi.spyOn(approvalQueue, 'waitForApproval').mockRejectedValueOnce(
+      new ApprovalAbortedError('Client aborted'),
+    );
+    const abortedRes = await app.request(API_ROUTES.approvalsWait, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: requestBody,
+    });
+    expect(abortedRes.status).toBe(408);
+    const abortedBody = apiErrorResponseSchema.parse(await abortedRes.json());
+    expect(abortedBody).toEqual({
+      code: 'REQUEST_ABORTED',
+      error: 'Client aborted',
+    });
+
+    vi.spyOn(approvalQueue, 'waitForApproval').mockRejectedValueOnce(
+      new Error('unexpected failure'),
+    );
+    const errorRes = await app.request(API_ROUTES.approvalsWait, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: requestBody,
+    });
+    expect(errorRes.status).toBe(500);
+    const errorBody = apiErrorResponseSchema.parse(await errorRes.json());
+    expect(errorBody.code).toBe('INTERNAL_ERROR');
+    expect(errorSpy).toHaveBeenCalledWith(
+      '[daemon] Unhandled HTTP error:',
+      expect.any(Error),
     );
   });
 });

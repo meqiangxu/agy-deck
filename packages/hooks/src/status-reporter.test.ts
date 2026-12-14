@@ -8,7 +8,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { ingestStatusRequestSchema } from '@agy-deck/shared';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   formatStatusLine,
   parseStatusInput,
@@ -477,6 +477,47 @@ describe('readStdin', () => {
     const errPromise = readStdin(errorStream);
     errorStream.emit('error', new Error('boom'));
     await expect(errPromise).resolves.toBe('');
+  });
+
+  it('pauses and unrefs oversized streams without waiting for end', async () => {
+    const stream = new PassThrough() as PassThrough & {
+      unref?: () => void;
+    };
+    const unrefSpy = vi.fn();
+    stream.unref = unrefSpy;
+
+    const resultPromise = readStdin(stream, 10);
+    stream.write('01234567890');
+
+    await expect(resultPromise).resolves.toBe('');
+    expect(stream.isPaused()).toBe(true);
+    expect(unrefSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('unrefs and returns empty on mid-read abort signal', async () => {
+    const controller = new AbortController();
+    const stream = new PassThrough() as PassThrough & {
+      unref?: () => void;
+    };
+    const unrefSpy = vi.fn();
+    stream.unref = unrefSpy;
+
+    const resultPromise = readStdin(stream, 100, controller.signal);
+    stream.write('partial');
+    controller.abort();
+
+    await expect(resultPromise).resolves.toBe('');
+    expect(unrefSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns empty immediately for maxBytes <= 0 and pre-aborted signal', async () => {
+    const stream = new PassThrough();
+    await expect(readStdin(stream, 0)).resolves.toBe('');
+    await expect(readStdin(stream, -1)).resolves.toBe('');
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(readStdin(stream, 100, controller.signal)).resolves.toBe('');
   });
 });
 

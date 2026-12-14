@@ -2,7 +2,8 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const DEFAULT_GIT_PROBE_TIMEOUT_MS = 3_000;
+import { DEFAULT_GIT_PROBE_TIMEOUT_MS } from './config.js';
+
 export const DEFAULT_GIT_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
 
 /** Metadata for a single Git worktree from `git worktree list --porcelain`. */

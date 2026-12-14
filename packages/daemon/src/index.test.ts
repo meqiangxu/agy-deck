@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_GIT_PROBE_TIMEOUT_MS,
   getDefaultDaemonConfig,
   isLoopbackOrigin,
   resolveDaemonConfig,
@@ -12,6 +13,13 @@ describe('getDefaultDaemonConfig', () => {
       port: 4099,
       baseUrl: 'http://127.0.0.1:4099',
     });
+  });
+
+  it('exports DEFAULT_GIT_PROBE_TIMEOUT_MS matching resolved config', () => {
+    expect(DEFAULT_GIT_PROBE_TIMEOUT_MS).toBe(3_000);
+    expect(resolveDaemonConfig({}, {}).gitProbeTimeoutMs).toBe(
+      DEFAULT_GIT_PROBE_TIMEOUT_MS,
+    );
   });
 });
 
