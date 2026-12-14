@@ -519,6 +519,52 @@ describe('readStdin', () => {
     controller.abort();
     await expect(readStdin(stream, 100, controller.signal)).resolves.toBe('');
   });
+
+  it('resolves immediately for already destroyed or ended streams', async () => {
+    const preDestroyed = new PassThrough();
+    preDestroyed.destroy();
+    await expect(readStdin(preDestroyed)).resolves.toBe('');
+
+    const alreadyEnded = new PassThrough({ autoDestroy: false });
+    alreadyEnded.end('{"first":true}');
+    await expect(readStdin(alreadyEnded)).resolves.toBe('{"first":true}');
+    expect(alreadyEnded.readableEnded).toBe(true);
+    await expect(readStdin(alreadyEnded)).resolves.toBe('');
+  });
+
+  it('resolves empty and removes listeners when destroyed mid-read', async () => {
+    const emptyStream = new PassThrough();
+    const emptyPromise = readStdin(emptyStream);
+    emptyStream.destroy();
+    await expect(emptyPromise).resolves.toBe('');
+    expect(emptyStream.listenerCount('data')).toBe(0);
+    expect(emptyStream.listenerCount('end')).toBe(0);
+    expect(emptyStream.listenerCount('error')).toBe(0);
+    expect(emptyStream.listenerCount('close')).toBe(0);
+
+    const partialStream = new PassThrough();
+    const partialPromise = readStdin(partialStream);
+    partialStream.write('partial');
+    partialStream.destroy();
+    await expect(partialPromise).resolves.toBe('');
+    expect(partialStream.listenerCount('data')).toBe(0);
+    expect(partialStream.listenerCount('end')).toBe(0);
+    expect(partialStream.listenerCount('error')).toBe(0);
+    expect(partialStream.listenerCount('close')).toBe(0);
+
+    const erroredStream = new PassThrough();
+    const erroredPromise = readStdin(erroredStream);
+    erroredStream.destroy(new Error('boom'));
+    await expect(erroredPromise).resolves.toBe('');
+    expect(erroredStream.listenerCount('close')).toBe(0);
+  });
+
+  it('reads complete data when end is followed by close', async () => {
+    const stream = new PassThrough();
+    const resultPromise = readStdin(stream);
+    stream.end('{"ok":true}');
+    await expect(resultPromise).resolves.toBe('{"ok":true}');
+  });
 });
 
 describe('runStatusReporter integration', () => {

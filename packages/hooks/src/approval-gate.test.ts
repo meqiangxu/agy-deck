@@ -1298,4 +1298,105 @@ describe('runApprovalGate edge cases', () => {
       );
     }
   });
+
+  it('returns aborted without stdout when signal aborts around transport', async () => {
+    const payload = JSON.stringify({
+      sessionId: 'sess-abort-race',
+      cwd: '/tmp/app',
+      toolName: 'run_command',
+      toolInput: { command: 'ls' },
+    });
+
+    for (const mode of ['allow', 'deny'] as const) {
+      const rejectCtrl = new AbortController();
+      const rejectOut = createCaptureWritable();
+      const rejectRes = await runApprovalGate({
+        stdin: createStdinStream(payload),
+        stdout: rejectOut.stream,
+        env: { AGY_DECK_APPROVAL_FALLBACK: mode },
+        signal: rejectCtrl.signal,
+        transport: () => {
+          rejectCtrl.abort();
+          return Promise.reject(new Error('AbortError'));
+        },
+      });
+      expect(rejectRes).toMatchObject({
+        outcome: 'aborted',
+        output: null,
+        stdoutText: '',
+        fallbackMode: mode,
+      });
+      expect(rejectRes.request?.sessionId).toBe('sess-abort-race');
+      expect(rejectOut.readText()).toBe('');
+    }
+
+    const syncCtrl = new AbortController();
+    const syncOut = createCaptureWritable();
+    const syncRes = await runApprovalGate({
+      stdin: createStdinStream(payload),
+      stdout: syncOut.stream,
+      env: { AGY_DECK_APPROVAL_FALLBACK: 'deny' },
+      signal: syncCtrl.signal,
+      transport: () => {
+        syncCtrl.abort();
+        throw new Error('aborted synchronously');
+      },
+    });
+    expect(syncRes).toMatchObject({
+      outcome: 'aborted',
+      output: null,
+      stdoutText: '',
+      fallbackMode: 'deny',
+    });
+    expect(syncOut.readText()).toBe('');
+
+    const resolveCtrl = new AbortController();
+    const resolveOut = createCaptureWritable();
+    const resolveRes = await runApprovalGate({
+      stdin: createStdinStream(payload),
+      stdout: resolveOut.stream,
+      signal: resolveCtrl.signal,
+      transport: () => {
+        resolveCtrl.abort();
+        return Promise.resolve({
+          ok: true,
+          response: {
+            approvalId: randomUUID(),
+            status: 'approved',
+            decision: 'allow',
+          },
+        });
+      },
+    });
+    expect(resolveRes).toMatchObject({
+      outcome: 'aborted',
+      output: null,
+      stdoutText: '',
+      fallbackMode: 'allow',
+    });
+    expect(resolveOut.readText()).toBe('');
+  });
+
+  it('falls back when stdin is destroyed mid-read without end', async () => {
+    const stdin = new PassThrough();
+    const stdout = createCaptureWritable();
+    const transport = vi.fn();
+
+    const gatePromise = runApprovalGate({
+      stdin,
+      stdout: stdout.stream,
+      env: { AGY_DECK_APPROVAL_FALLBACK: 'deny' },
+      transport,
+    });
+    stdin.write('{"sessionId":"partial"');
+    stdin.destroy();
+
+    const result = await gatePromise;
+    expect(result.outcome).toBe('fallback');
+    expect(result.reason).toBe('Invalid or empty PreToolUse hook payload');
+    expect(transport).not.toHaveBeenCalled();
+    expect(
+      hookDecisionOutputSchema.parse(JSON.parse(stdout.readText())),
+    ).toMatchObject({ decision: 'deny' });
+  });
 });

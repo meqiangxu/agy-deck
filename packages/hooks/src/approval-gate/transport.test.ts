@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import http from 'node:http';
+import https from 'node:https';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -330,5 +331,96 @@ describe('requestApprovalFromDaemon', () => {
       code: 'network',
       reason: 'Failed to send approval request',
     });
+  });
+
+  it('aborts cleanly if signal fires during lazy node:https import', async () => {
+    const controller = new AbortController();
+    const httpsSpy = vi.spyOn(https, 'request').mockImplementation(() => {
+      throw new Error('https.request should not be called');
+    });
+
+    const promise = requestApprovalFromDaemon(BASE_PAYLOAD, {
+      endpoint: 'https://127.0.0.1:4099/api/approvals/wait',
+      signal: controller.signal,
+    });
+    controller.abort();
+
+    const result = await promise;
+    expect(result).toEqual({ ok: false, aborted: true });
+    expect(httpsSpy).not.toHaveBeenCalled();
+  });
+
+  it('preserves abort, timeout, and oversize outcomes when destroy emits error', async () => {
+    const abortReq = new FakeClientRequest();
+    abortReq.destroy.mockImplementation(() => {
+      abortReq.destroyed = true;
+      abortReq.emit('error', new Error('socket closed'));
+      return abortReq;
+    });
+    vi.spyOn(http, 'request').mockImplementationOnce(
+      () => abortReq as unknown as http.ClientRequest,
+    );
+
+    const controller = new AbortController();
+    const abortPromise = requestApprovalFromDaemon(BASE_PAYLOAD, {
+      endpoint: 'http://127.0.0.1:4099/api/approvals/wait',
+      timeoutMs: 1_000,
+      signal: controller.signal,
+    });
+    queueMicrotask(() => {
+      controller.abort();
+    });
+    await expect(abortPromise).resolves.toEqual({ ok: false, aborted: true });
+    expect(abortReq.destroy).toHaveBeenCalledTimes(1);
+
+    const timeoutReq = new FakeClientRequest();
+    timeoutReq.destroy.mockImplementation(() => {
+      timeoutReq.destroyed = true;
+      timeoutReq.emit('error', new Error('socket closed'));
+      return timeoutReq;
+    });
+    vi.spyOn(http, 'request').mockImplementationOnce(
+      () => timeoutReq as unknown as http.ClientRequest,
+    );
+
+    const timeoutResult = await requestApprovalFromDaemon(BASE_PAYLOAD, {
+      endpoint: 'http://127.0.0.1:4099/api/approvals/wait',
+      timeoutMs: 10,
+    });
+    expect(timeoutResult).toMatchObject({
+      ok: false,
+      aborted: false,
+      code: 'timeout',
+    });
+    expect(timeoutReq.destroy).toHaveBeenCalledTimes(1);
+
+    const oversizeReq = new FakeClientRequest();
+    const oversizeRes = createFakeResponse(200, true);
+    oversizeReq.destroy.mockImplementation(() => {
+      oversizeReq.destroyed = true;
+      oversizeReq.emit('error', new Error('socket closed'));
+      return oversizeReq;
+    });
+    vi.spyOn(http, 'request').mockImplementationOnce((...args: unknown[]) => {
+      const cb = args.find((arg) => typeof arg === 'function') as
+        ((res: http.IncomingMessage) => void) | undefined;
+      queueMicrotask(() => {
+        cb?.(oversizeRes as unknown as http.IncomingMessage);
+        oversizeRes.emit('data', Buffer.from('123456'));
+      });
+      return oversizeReq as unknown as http.ClientRequest;
+    });
+
+    const oversizeResult = await requestApprovalFromDaemon(BASE_PAYLOAD, {
+      endpoint: 'http://127.0.0.1:4099/api/approvals/wait',
+      maxResponseBytes: 5,
+    });
+    expect(oversizeResult).toEqual({
+      ok: false,
+      aborted: false,
+      code: 'invalid_response',
+      reason: 'Daemon approval response exceeded maximum size',
+    });
+    expect(oversizeReq.destroy).toHaveBeenCalledTimes(1);
   });
 });

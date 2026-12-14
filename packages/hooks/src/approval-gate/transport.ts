@@ -171,7 +171,10 @@ export async function requestApprovalFromDaemon(
     maxResponseBytes?: number;
   },
 ): Promise<ApprovalTransportResult> {
-  if (options?.signal?.aborted === true) {
+  const signal = options?.signal;
+  const isAborted = (): boolean => signal?.aborted === true;
+
+  if (isAborted()) {
     return { ok: false, aborted: true };
   }
 
@@ -195,6 +198,9 @@ export async function requestApprovalFromDaemon(
   let requester: typeof http.request;
   if (targetUrl.protocol === 'https:') {
     const httpsModule = await import('node:https');
+    if (isAborted()) {
+      return { ok: false, aborted: true };
+    }
     requester = httpsModule.default.request;
   } else if (targetUrl.protocol === 'http:') {
     requester = http.request;
@@ -245,18 +251,18 @@ export async function requestApprovalFromDaemon(
     };
 
     const onAbort = (): void => {
-      req?.destroy();
       finish({ ok: false, aborted: true });
+      req?.destroy();
     };
 
     const timer = setTimeout(() => {
-      req?.destroy();
       finish({
         ok: false,
         aborted: false,
         code: 'timeout',
         reason: `Approval request timed out after ${String(transportTimeoutMs)}ms`,
       });
+      req?.destroy();
     }, transportTimeoutMs);
 
     options?.signal?.addEventListener('abort', onAbort, { once: true });
@@ -293,13 +299,13 @@ export async function requestApprovalFromDaemon(
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             totalBytes += buf.length;
             if (totalBytes > maxResponseBytes) {
-              req?.destroy();
               finish({
                 ok: false,
                 aborted: false,
                 code: 'invalid_response',
                 reason: 'Daemon approval response exceeded maximum size',
               });
+              req?.destroy();
               return;
             }
             chunks.push(buf);
