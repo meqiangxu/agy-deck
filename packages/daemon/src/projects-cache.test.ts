@@ -125,4 +125,41 @@ describe('findMatchingProject', () => {
     ).toBe('Acme');
     expect(findMatchingProject('/other/repo', projects)).toBeUndefined();
   });
+
+  it('handles root path, sibling prefixes, trailing slashes, and empty map', () => {
+    const rootPath = path.resolve('/');
+    const projectsWithRoot = new Map([
+      [rootPath, { cwd: rootPath, title: 'FS Root' }],
+      [
+        path.resolve('/workspace/acme'),
+        { cwd: path.resolve('/workspace/acme'), title: 'Acme' },
+      ],
+    ]);
+
+    expect(findMatchingProject(rootPath, projectsWithRoot)?.title).toBe(
+      'FS Root',
+    );
+    expect(
+      findMatchingProject('/unrelated/deep/dir', projectsWithRoot)?.title,
+    ).toBe('FS Root');
+    expect(
+      findMatchingProject('/workspace/acme-2/src', projectsWithRoot)?.title,
+    ).toBe('FS Root');
+    expect(
+      findMatchingProject('/workspace/acme/sub/../sub/', projectsWithRoot)
+        ?.title,
+    ).toBe('Acme');
+
+    const projectsWithoutRoot = new Map([
+      [
+        path.resolve('/workspace/acme'),
+        { cwd: path.resolve('/workspace/acme'), title: 'Acme' },
+      ],
+    ]);
+    expect(
+      findMatchingProject('/workspace/acme-2', projectsWithoutRoot),
+    ).toBeUndefined();
+    expect(findMatchingProject(rootPath, projectsWithoutRoot)).toBeUndefined();
+    expect(findMatchingProject('/workspace/acme', new Map())).toBeUndefined();
+  });
 });

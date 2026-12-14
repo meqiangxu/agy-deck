@@ -9,7 +9,13 @@ export {
   isLoopbackOrigin,
   resolveDaemonConfig,
 } from './config.js';
-export { type ActivityLogEntry, DaemonDatabase } from './db.js';
+export {
+  DEFAULT_MAX_ACTIVITY_PER_SESSION,
+  DEFAULT_MAX_ACTIVITY_TOTAL,
+  type ActivityLogEntry,
+  type DaemonDatabaseOptions,
+  DaemonDatabase,
+} from './db.js';
 export {
   type CachedProjectInfo,
   findMatchingProject,
