@@ -109,25 +109,23 @@ export async function runApprovalGate(
 
   const isAborted = (): boolean => signal?.aborted === true;
 
+  const buildAbortedResult = (
+    request: ApprovalGateResult['request'],
+  ): ApprovalGateResult => ({
+    outcome: 'aborted',
+    output: null,
+    stdoutText: '',
+    request,
+    fallbackMode,
+  });
+
   if (isAborted()) {
-    return {
-      outcome: 'aborted',
-      output: null,
-      stdoutText: '',
-      request: null,
-      fallbackMode,
-    };
+    return buildAbortedResult(null);
   }
 
   const rawInput = await readStdin(stdin, maxStdinBytes, signal);
   if (isAborted()) {
-    return {
-      outcome: 'aborted',
-      output: null,
-      stdoutText: '',
-      request: null,
-      fallbackMode,
-    };
+    return buildAbortedResult(null);
   }
 
   const request = parseApprovalInput(rawInput, cwd);
@@ -157,21 +155,22 @@ export async function runApprovalGate(
       ...(signal !== undefined ? { signal } : {}),
     });
   } catch {
+    if (isAborted()) {
+      return buildAbortedResult(request);
+    }
     return emitFallback(
       request,
       'Approval transport threw an unexpected error',
     );
   }
 
+  if (isAborted()) {
+    return buildAbortedResult(request);
+  }
+
   if (!transportResult.ok) {
-    if (transportResult.aborted || isAborted()) {
-      return {
-        outcome: 'aborted',
-        output: null,
-        stdoutText: '',
-        request,
-        fallbackMode,
-      };
+    if (transportResult.aborted) {
+      return buildAbortedResult(request);
     }
     return emitFallback(request, transportResult.reason);
   }
