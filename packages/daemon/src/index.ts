@@ -9,7 +9,13 @@ export {
   isLoopbackOrigin,
   resolveDaemonConfig,
 } from './config.js';
-export { type ActivityLogEntry, DaemonDatabase } from './db.js';
+export {
+  DEFAULT_MAX_ACTIVITY_PER_SESSION,
+  DEFAULT_MAX_ACTIVITY_TOTAL,
+  type ActivityLogEntry,
+  type DaemonDatabaseOptions,
+  DaemonDatabase,
+} from './db.js';
 export {
   type CachedProjectInfo,
   findMatchingProject,
@@ -21,4 +27,8 @@ export {
   type HeartbeatWatchdogOptions,
   HeartbeatWatchdog,
 } from './watchdog.js';
-export { WsHub } from './ws-hub.js';
+export {
+  DEFAULT_WS_MAX_PAYLOAD_BYTES,
+  WsHub,
+  type WsHubOptions,
+} from './ws-hub.js';

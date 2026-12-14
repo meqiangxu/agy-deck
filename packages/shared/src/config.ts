@@ -7,6 +7,21 @@ export const DEFAULT_APPROVAL_TIMEOUT_MS = 300_000;
 export const DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS = 15_000;
 export const DEFAULT_GIT_PROBE_INTERVAL_MS = 5_000;
 
+const UNIX_SECONDS_MIN = 1_000_000_000;
+const UNIX_SECONDS_MAX_EXCLUSIVE = 100_000_000_000;
+
+/**
+ * Normalizes a non-negative Unix timestamp to milliseconds.
+ * Converts Unix-seconds values in [1e9, 1e11) to milliseconds while leaving
+ * millisecond timestamps and small synthetic test timestamps untouched.
+ */
+export function normalizeTimestampMs(timestamp: number): number {
+  if (timestamp >= UNIX_SECONDS_MIN && timestamp < UNIX_SECONDS_MAX_EXCLUSIVE) {
+    return timestamp * 1_000;
+  }
+  return timestamp;
+}
+
 /** Static HTTP and WebSocket route patterns exposed by the local daemon. */
 export const API_ROUTES = {
   ingestStatus: '/api/ingest/status',
@@ -86,6 +101,10 @@ export function getDaemonWsUrl(
   }
 }
 
+/**
+ * Trims outer whitespace to match `sessionIdSchema` / `approvalIdSchema`
+ * normalization before URL-encoding a route parameter.
+ */
 function encodeRouteParam(value: string, paramName: string): string {
   const trimmed = value.trim();
   if (trimmed.length === 0) {

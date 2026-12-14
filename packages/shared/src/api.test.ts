@@ -100,6 +100,23 @@ describe('ingest status schemas', () => {
     ).toEqual({ ok: true, session: sampleSession });
   });
 
+  it('trims id and parentSessionId and rejects whitespace-only values', () => {
+    const parsed = ingestStatusRequestSchema.parse({
+      id: '  conv-1\t',
+      cwd: '/workspace/demo-repo',
+      parentSessionId: '\nconv-0 ',
+    });
+    expect(parsed.id).toBe('conv-1');
+    expect(parsed.parentSessionId).toBe('conv-0');
+    expect(
+      ingestStatusRequestSchema.safeParse({
+        id: 'conv-1',
+        cwd: '/workspace/repo',
+        parentSessionId: '  \t ',
+      }).success,
+    ).toBe(false);
+  });
+
   it('rejects invalid ingest payloads', () => {
     expect(
       ingestStatusRequestSchema.safeParse({ id: ' ', cwd: '/workspace/repo' })
@@ -213,6 +230,23 @@ describe('approval wait, hook output, and decide schemas', () => {
     ).toBe(false);
   });
 
+  it('trims sessionId and approvalId in approval wait schemas', () => {
+    const req = approvalWaitRequestSchema.parse({
+      sessionId: '  conv-1  ',
+      cwd: '/workspace/demo-repo',
+      toolName: 'run_command',
+      toolInput: {},
+    });
+    expect(req.sessionId).toBe('conv-1');
+
+    const resp = approvalWaitResponseSchema.parse({
+      approvalId: `\t${validUuid}\n`,
+      status: 'approved',
+      decision: 'allow',
+    });
+    expect(resp.approvalId).toBe(validUuid);
+  });
+
   it('validates approval decide request and response', () => {
     const req: ApprovalDecideRequest = {
       decision: 'deny',
@@ -323,6 +357,35 @@ describe('sessions, diff, reply, handoff, archive, create, mock, error', () => {
   });
 
   it('validates apiErrorResponseSchema', () => {
+    expect(
+      sessionDiffResponseSchema.parse({
+        sessionId: '  conv-1  ',
+        diff: '',
+        dirtyFiles: [],
+        untrackedFiles: [],
+      }).sessionId,
+    ).toBe('conv-1');
+
+    expect(
+      sessionReplyResponseSchema.parse({
+        ok: true,
+        sessionId: '\tconv-1\n',
+        repliedAt: 1,
+      }).sessionId,
+    ).toBe('conv-1');
+
+    expect(
+      sessionHandoffResponseSchema.parse({
+        ok: true,
+        parentSessionId: '  conv-1  ',
+        childSession: { ...sampleSession, id: '  conv-2  ' },
+        summary: 'done',
+      }),
+    ).toMatchObject({
+      parentSessionId: 'conv-1',
+      childSession: { id: 'conv-2' },
+    });
+
     const errPayload: ApiErrorResponse = {
       error: 'Session not found',
       code: 'NOT_FOUND',

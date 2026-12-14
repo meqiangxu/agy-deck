@@ -15,6 +15,7 @@ export {
   getSessionDiffPath,
   getSessionHandoffPath,
   getSessionReplyPath,
+  normalizeTimestampMs,
 } from './config.js';
 export {
   APPROVAL_DECISIONS,
@@ -28,10 +29,12 @@ export {
   type SessionState,
   type SessionStatus,
   approvalDecisionSchema,
+  approvalIdSchema,
   approvalRequestSchema,
   approvalStatusSchema,
   nonEmptyStringSchema,
   resolvedApprovalStatusSchema,
+  sessionIdSchema,
   sessionStateSchema,
   sessionStatusSchema,
 } from './models.js';

@@ -4,7 +4,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { type RawData, WebSocket } from 'ws';
 import { type InitStatePayload, type WsEvent } from '@agy-deck/shared';
-import { WsHub } from './ws-hub.js';
+import { DEFAULT_WS_MAX_PAYLOAD_BYTES, WsHub } from './ws-hub.js';
 
 const servers: http.Server[] = [];
 const hubs: WsHub[] = [];
@@ -31,16 +31,25 @@ function rawDataToString(data: RawData): string {
 async function startHttpServer(): Promise<{
   server: http.Server;
   port: number;
+  wsUrl: string;
 }> {
-  const server = http.createServer();
+  const server = http.createServer((_req, res) => {
+    res.statusCode = 404;
+    res.end();
+  });
   servers.push(server);
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
     server.listen(0, '127.0.0.1', () => {
       resolve();
     });
   });
   const address = server.address() as AddressInfo;
-  return { server, port: address.port };
+  return {
+    server,
+    port: address.port,
+    wsUrl: `ws://127.0.0.1:${String(address.port)}/ws`,
+  };
 }
 
 async function connectClient(
@@ -55,6 +64,28 @@ async function connectClient(
         ws,
         firstMessage: JSON.parse(rawDataToString(data)) as WsEvent,
       });
+    });
+    ws.once('error', reject);
+  });
+}
+
+function connectClientWithBuffer(wsUrl: string): Promise<{
+  ws: WebSocket;
+  messages: string[];
+}> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    clients.push(ws);
+    const messages: string[] = [];
+
+    ws.on('message', (data) => {
+      messages.push(rawDataToString(data));
+    });
+
+    ws.once('open', () => {
+      setTimeout(() => {
+        resolve({ ws, messages });
+      }, 30);
     });
     ws.once('error', reject);
   });
@@ -84,7 +115,7 @@ afterEach(async () => {
 
 describe('WsHub', () => {
   it('tracks client count, broadcasts to clients, and detaches on close', async () => {
-    const { server, port } = await startHttpServer();
+    const { server, wsUrl } = await startHttpServer();
     const hub = new WsHub();
     hubs.push(hub);
     hub.attach(server, '/ws', emptyInitState);
@@ -95,11 +126,11 @@ describe('WsHub', () => {
       hub.broadcast({ type: 'INIT_STATE', payload: emptyInitState() });
     }).not.toThrow();
 
-    const first = await connectClient(`ws://127.0.0.1:${String(port)}/ws`);
+    const first = await connectClient(wsUrl);
     expect(first.firstMessage.type).toBe('INIT_STATE');
     expect(hub.getClientCount()).toBe(1);
 
-    const second = await connectClient(`ws://127.0.0.1:${String(port)}/ws`);
+    const second = await connectClient(wsUrl);
     expect(hub.getClientCount()).toBe(2);
 
     const event: WsEvent = {
@@ -149,13 +180,13 @@ describe('WsHub', () => {
   });
 
   it('logs and continues broadcasting when a client send throws', async () => {
-    const { server, port } = await startHttpServer();
+    const { server, wsUrl } = await startHttpServer();
     const hub = new WsHub();
     hubs.push(hub);
     hub.attach(server, '/ws', emptyInitState);
 
-    const first = await connectClient(`ws://127.0.0.1:${String(port)}/ws`);
-    const second = await connectClient(`ws://127.0.0.1:${String(port)}/ws`);
+    const first = await connectClient(wsUrl);
+    const second = await connectClient(wsUrl);
     const warnSpy = vi
       .spyOn(console, 'warn')
       .mockImplementation(() => undefined);
@@ -182,7 +213,7 @@ describe('WsHub', () => {
   });
 
   it('logs warning if sending INIT_STATE throws on handshake', async () => {
-    const { server, port } = await startHttpServer();
+    const { server, wsUrl } = await startHttpServer();
     const hub = new WsHub();
     hubs.push(hub);
     hub.attach(server, '/ws', emptyInitState);
@@ -196,7 +227,7 @@ describe('WsHub', () => {
     });
 
     await new Promise<void>((resolve, reject) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws`);
+      const ws = new WebSocket(wsUrl);
       clients.push(ws);
       ws.once('open', () => {
         resolve();
@@ -211,7 +242,7 @@ describe('WsHub', () => {
   });
 
   it('rejects malformed URLs, wrong paths, and non-loopback origins', async () => {
-    const { server, port } = await startHttpServer();
+    const { server, port, wsUrl } = await startHttpServer();
     const hub = new WsHub();
     hubs.push(hub);
     hub.attach(server, '/ws', emptyInitState);
@@ -239,7 +270,7 @@ describe('WsHub', () => {
 
     // Non-loopback Origin -> 403
     const forbiddenStatus = await new Promise<number | undefined>((resolve) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws`, {
+      const ws = new WebSocket(wsUrl, {
         headers: { origin: 'https://evil.com' },
       });
       clients.push(ws);
@@ -249,5 +280,75 @@ describe('WsHub', () => {
       ws.once('error', () => undefined);
     });
     expect(forbiddenStatus).toBe(403);
+  });
+
+  it('replaces duplicate attach() listeners on the same server', async () => {
+    const { server, wsUrl } = await startHttpServer();
+    const hub = new WsHub();
+    hubs.push(hub);
+
+    hub.attach(server, '/ws', emptyInitState);
+    hub.attach(server, '/ws', emptyInitState);
+
+    expect(server.listenerCount('upgrade')).toBe(1);
+
+    const { messages } = await connectClientWithBuffer(wsUrl);
+    expect(messages).toHaveLength(1);
+    expect(JSON.parse(messages[0] ?? '{}')).toEqual({
+      type: 'INIT_STATE',
+      payload: emptyInitState(),
+    });
+  });
+
+  it('detaches from the previous server when re-attached elsewhere', async () => {
+    const first = await startHttpServer();
+    const second = await startHttpServer();
+    const hub = new WsHub();
+    hubs.push(hub);
+
+    hub.attach(first.server, '/ws', emptyInitState);
+    expect(first.server.listenerCount('upgrade')).toBe(1);
+
+    hub.attach(second.server, '/ws', emptyInitState);
+    expect(first.server.listenerCount('upgrade')).toBe(0);
+    expect(second.server.listenerCount('upgrade')).toBe(1);
+
+    const { messages } = await connectClientWithBuffer(second.wsUrl);
+    expect(messages).toHaveLength(1);
+  });
+
+  it('rejects attach() after close()', async () => {
+    const { server } = await startHttpServer();
+    const hub = new WsHub();
+    hubs.push(hub);
+
+    await hub.close();
+
+    expect(() => {
+      hub.attach(server, '/ws', emptyInitState);
+    }).toThrow('Cannot attach a closed WsHub');
+  });
+
+  it('validates maxPayload and closes oversized messages with 1009', async () => {
+    expect(DEFAULT_WS_MAX_PAYLOAD_BYTES).toBe(64 * 1024);
+    expect(() => new WsHub({ maxPayload: 0 })).toThrow(RangeError);
+    expect(() => new WsHub({ maxPayload: -1 })).toThrow(RangeError);
+    expect(() => new WsHub({ maxPayload: 1.5 })).toThrow(RangeError);
+
+    const { server, wsUrl } = await startHttpServer();
+    const hub = new WsHub({ maxPayload: 128 });
+    hubs.push(hub);
+    hub.attach(server, '/ws', emptyInitState);
+
+    const { ws } = await connectClientWithBuffer(wsUrl);
+    const closePromise = new Promise<number>((resolve) => {
+      ws.once('close', (code) => {
+        resolve(code);
+      });
+    });
+
+    ws.send('x'.repeat(256));
+    const closeCode = await closePromise;
+    expect(closeCode).toBe(1009);
   });
 });

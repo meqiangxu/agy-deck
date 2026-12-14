@@ -6,8 +6,9 @@ import {
   type IngestStatusRequest,
   type SessionState,
   type WsEvent,
-  approvalRequestSchema,
-  sessionStateSchema,
+  ingestStatusRequestSchema,
+  normalizeTimestampMs,
+  sessionIdSchema,
 } from '@agy-deck/shared';
 import { type DaemonDatabase } from './db.js';
 import {
@@ -17,6 +18,18 @@ import {
 } from './projects-cache.js';
 
 const MOCK_APPROVAL_ID = '11111111-1111-4111-8111-111111111111';
+
+function hasMeaningfulIngestChange(
+  previous: SessionState | undefined,
+  next: SessionState,
+): boolean {
+  return (
+    previous?.status !== next.status ||
+    previous.currentAction !== next.currentAction ||
+    previous.cwd !== next.cwd ||
+    previous.branch !== next.branch
+  );
+}
 
 /** Options for constructing a DaemonStore instance. */
 export interface DaemonStoreOptions {
@@ -35,6 +48,8 @@ export class DaemonStore {
   private readonly onEvent?: (event: WsEvent) => void;
   private readonly sessions = new Map<string, SessionState>();
   private readonly approvals = new Map<string, ApprovalRequest>();
+  private readonly lastHeartbeatAt = new Map<string, number>();
+  private readonly lastClientUpdatedAt = new Map<string, number>();
   private projects = new Map<string, CachedProjectInfo>();
 
   constructor(options: DaemonStoreOptions) {
@@ -51,11 +66,20 @@ export class DaemonStore {
     this.projects = loadProjectsCache(projectsCachePath);
     this.sessions.clear();
     this.approvals.clear();
+    this.lastHeartbeatAt.clear();
+    this.lastClientUpdatedAt.clear();
 
+    const hydratedAt = this.now();
     const persistedSessions = this.db.listSessions();
     const enrichedToPersist: SessionState[] = [];
 
     for (const session of persistedSessions) {
+      // listSessions() is ordered newest-first; keep the newest row if
+      // legacy untrimmed IDs collapse to the same canonical session ID.
+      if (this.sessions.has(session.id)) {
+        continue;
+      }
+
       const match = findMatchingProject(session.cwd, this.projects);
       let enriched = session;
       let changed = false;
@@ -76,6 +100,8 @@ export class DaemonStore {
           const candidate: SessionState = {
             ...session,
             title: nextTitle,
+            dirtyFiles: [...session.dirtyFiles],
+            conflictWithSessionIds: [...session.conflictWithSessionIds],
           };
           if (nextRepoRoot !== undefined) {
             candidate.repoRoot = nextRepoRoot;
@@ -83,12 +109,18 @@ export class DaemonStore {
           if (nextBranch !== undefined) {
             candidate.branch = nextBranch;
           }
-          enriched = sessionStateSchema.parse(candidate);
+          enriched = candidate;
           changed = true;
         }
       }
 
       this.sessions.set(enriched.id, enriched);
+      if (enriched.status === 'running') {
+        this.lastHeartbeatAt.set(
+          enriched.id,
+          Math.min(normalizeTimestampMs(enriched.updatedAt), hydratedAt),
+        );
+      }
       if (changed) {
         enrichedToPersist.push(enriched);
       }
@@ -103,7 +135,9 @@ export class DaemonStore {
     }
 
     for (const approval of this.db.listApprovals()) {
-      this.approvals.set(approval.id, approval);
+      if (!this.approvals.has(approval.id)) {
+        this.approvals.set(approval.id, approval);
+      }
     }
   }
 
@@ -120,7 +154,11 @@ export class DaemonStore {
 
   /** Returns a single session by ID if tracked. */
   getSession(id: string): SessionState | undefined {
-    return this.sessions.get(id);
+    const parsedId = sessionIdSchema.safeParse(id);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    return this.sessions.get(parsedId.data);
   }
 
   /** Returns all project entries loaded from projects.json. */
@@ -133,71 +171,125 @@ export class DaemonStore {
    * to SQLite, and broadcasts a SESSION_UPSERT event.
    */
   ingestStatus(input: IngestStatusRequest): SessionState {
-    const existing = this.sessions.get(input.id);
-    const cachedProject = findMatchingProject(input.cwd, this.projects);
+    const receivedAt = this.now();
+    const normalized = ingestStatusRequestSchema.parse(input);
+    const existing = this.sessions.get(normalized.id);
+    const clientUpdatedAt =
+      normalized.updatedAt !== undefined
+        ? normalizeTimestampMs(normalized.updatedAt)
+        : undefined;
+
+    if (existing !== undefined && clientUpdatedAt !== undefined) {
+      const prevClientUpdatedAt = this.lastClientUpdatedAt.get(normalized.id);
+      if (
+        prevClientUpdatedAt !== undefined &&
+        clientUpdatedAt < prevClientUpdatedAt
+      ) {
+        return existing;
+      }
+    }
+
+    const cachedProject = findMatchingProject(normalized.cwd, this.projects);
 
     const resolvedTitle =
-      input.title !== undefined && input.title.trim().length > 0
-        ? input.title
+      normalized.title !== undefined && normalized.title.trim().length > 0
+        ? normalized.title
         : existing && existing.title.trim().length > 0
           ? existing.title
-          : (cachedProject?.title ?? (path.basename(input.cwd) || input.cwd));
+          : (cachedProject?.title ??
+            (path.basename(normalized.cwd) || normalized.cwd));
 
     const resolvedStatus =
-      input.status ?? (existing?.status === 'blocked' ? 'blocked' : 'running');
+      normalized.status ??
+      (existing?.status === 'blocked' ? 'blocked' : 'running');
 
-    const updatedAt = input.updatedAt ?? this.now();
+    const updatedAt = receivedAt;
 
-    const candidate: Record<string, unknown> = {
-      id: input.id,
+    const dirtyFiles = normalized.dirtyFiles
+      ? [...normalized.dirtyFiles]
+      : existing
+        ? [...existing.dirtyFiles]
+        : [];
+    const conflictWithSessionIds = existing
+      ? [...existing.conflictWithSessionIds]
+      : [];
+
+    const session: SessionState = {
+      id: normalized.id,
       title: resolvedTitle,
-      cwd: input.cwd,
-      isWorktree: input.isWorktree ?? existing?.isWorktree ?? false,
+      cwd: normalized.cwd,
+      isWorktree: normalized.isWorktree ?? existing?.isWorktree ?? false,
       status: resolvedStatus,
-      currentAction: input.currentAction ?? existing?.currentAction ?? '',
-      contextUsagePct: input.contextUsagePct ?? existing?.contextUsagePct ?? 0,
-      dirtyFiles: input.dirtyFiles ?? existing?.dirtyFiles ?? [],
-      conflictWithSessionIds: existing?.conflictWithSessionIds ?? [],
+      currentAction: normalized.currentAction ?? existing?.currentAction ?? '',
+      contextUsagePct:
+        normalized.contextUsagePct ?? existing?.contextUsagePct ?? 0,
+      dirtyFiles,
+      conflictWithSessionIds,
       updatedAt,
     };
 
     const repoRoot =
-      input.repoRoot ?? existing?.repoRoot ?? cachedProject?.repoRoot;
+      normalized.repoRoot ?? existing?.repoRoot ?? cachedProject?.repoRoot;
     if (repoRoot !== undefined) {
-      candidate.repoRoot = repoRoot;
+      session.repoRoot = repoRoot;
     }
 
-    const branch = input.branch ?? existing?.branch ?? cachedProject?.branch;
+    const branch =
+      normalized.branch ?? existing?.branch ?? cachedProject?.branch;
     if (branch !== undefined) {
-      candidate.branch = branch;
+      session.branch = branch;
     }
 
-    const tokenCount = input.tokenCount ?? existing?.tokenCount;
+    const tokenCount = normalized.tokenCount ?? existing?.tokenCount;
     if (tokenCount !== undefined) {
-      candidate.tokenCount = tokenCount;
+      session.tokenCount = tokenCount;
     }
 
-    const parentSessionId = input.parentSessionId ?? existing?.parentSessionId;
+    const parentSessionId =
+      normalized.parentSessionId ?? existing?.parentSessionId;
     if (parentSessionId !== undefined) {
-      candidate.parentSessionId = parentSessionId;
+      session.parentSessionId = parentSessionId;
     }
 
-    const session = sessionStateSchema.parse(candidate);
+    if (hasMeaningfulIngestChange(existing, session)) {
+      const activityPayload: Record<string, unknown> = {
+        status: session.status,
+        currentAction: session.currentAction,
+      };
+      if (existing?.cwd !== session.cwd) {
+        activityPayload.cwd = session.cwd;
+      }
+      if (session.branch !== undefined && existing?.branch !== session.branch) {
+        activityPayload.branch = session.branch;
+      }
 
-    this.db.runInTransaction(() => {
+      this.db.runInTransaction(() => {
+        this.db.upsertSession(session);
+        this.db.appendActivity(
+          session.id,
+          'SESSION_INGEST',
+          activityPayload,
+          session.updatedAt,
+        );
+      });
+    } else {
       this.db.upsertSession(session);
-      this.db.appendActivity(
-        session.id,
-        'SESSION_INGEST',
-        {
-          status: session.status,
-          currentAction: session.currentAction,
-        },
-        session.updatedAt,
-      );
-    });
+    }
 
     this.sessions.set(session.id, session);
+    if (clientUpdatedAt !== undefined) {
+      // Bound ordering key by daemon receipt time so future-skewed timestamps
+      // cannot poison the out-of-order guard for subsequent real heartbeats.
+      this.lastClientUpdatedAt.set(
+        session.id,
+        Math.min(clientUpdatedAt, receivedAt),
+      );
+    }
+    if (session.status === 'running') {
+      this.lastHeartbeatAt.set(session.id, receivedAt);
+    } else {
+      this.lastHeartbeatAt.delete(session.id);
+    }
     this.emit({ type: 'SESSION_UPSERT', payload: session });
     return session;
   }
@@ -207,29 +299,39 @@ export class DaemonStore {
    * persists the changes, and emits SESSION_UPSERT events.
    */
   archiveSession(id: string): SessionState | undefined {
-    const existing = this.sessions.get(id);
+    const parsedId = sessionIdSchema.safeParse(id);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    const normalizedId = parsedId.data;
+    const existing = this.sessions.get(normalizedId);
     if (!existing) {
       return undefined;
     }
 
     const timestamp = this.now();
-    const archived = sessionStateSchema.parse({
+    const archived: SessionState = {
       ...existing,
       status: 'archived',
+      dirtyFiles: [...existing.dirtyFiles],
       conflictWithSessionIds: [],
       updatedAt: timestamp,
-    });
+    };
 
     const updatedPeers: SessionState[] = [];
     for (const peer of this.sessions.values()) {
-      if (peer.id !== id && peer.conflictWithSessionIds.includes(id)) {
-        const updatedPeer = sessionStateSchema.parse({
+      if (
+        peer.id !== normalizedId &&
+        peer.conflictWithSessionIds.includes(normalizedId)
+      ) {
+        const updatedPeer: SessionState = {
           ...peer,
+          dirtyFiles: [...peer.dirtyFiles],
           conflictWithSessionIds: peer.conflictWithSessionIds.filter(
-            (conflictId) => conflictId !== id,
+            (conflictId) => conflictId !== normalizedId,
           ),
           updatedAt: timestamp,
-        });
+        };
         updatedPeers.push(updatedPeer);
       }
     }
@@ -248,6 +350,8 @@ export class DaemonStore {
     });
 
     this.sessions.set(archived.id, archived);
+    this.lastHeartbeatAt.delete(archived.id);
+    this.lastClientUpdatedAt.delete(archived.id);
     this.emit({ type: 'SESSION_UPSERT', payload: archived });
     for (const peer of updatedPeers) {
       this.sessions.set(peer.id, peer);
@@ -266,17 +370,19 @@ export class DaemonStore {
     const downgraded: SessionState[] = [];
 
     for (const session of this.sessions.values()) {
-      if (
-        session.status === 'running' &&
-        timestamp - session.updatedAt >= idleTimeoutMs
-      ) {
-        downgraded.push(
-          sessionStateSchema.parse({
+      if (session.status === 'running') {
+        const lastSeenAt =
+          this.lastHeartbeatAt.get(session.id) ??
+          Math.min(normalizeTimestampMs(session.updatedAt), timestamp);
+        if (timestamp - lastSeenAt >= idleTimeoutMs) {
+          downgraded.push({
             ...session,
+            dirtyFiles: [...session.dirtyFiles],
+            conflictWithSessionIds: [...session.conflictWithSessionIds],
             status: 'idle',
             updatedAt: timestamp,
-          }),
-        );
+          });
+        }
       }
     }
 
@@ -298,6 +404,8 @@ export class DaemonStore {
 
     for (const session of downgraded) {
       this.sessions.set(session.id, session);
+      this.lastHeartbeatAt.delete(session.id);
+      this.lastClientUpdatedAt.delete(session.id);
       this.emit({ type: 'SESSION_UPSERT', payload: session });
     }
 
@@ -312,7 +420,7 @@ export class DaemonStore {
     const timestamp = this.now();
 
     const mockSessions: SessionState[] = [
-      sessionStateSchema.parse({
+      {
         id: 'mock-session-auth',
         title: 'acme-api (OAuth Refresh)',
         cwd: '/workspace/acme-api',
@@ -326,8 +434,8 @@ export class DaemonStore {
         dirtyFiles: ['src/auth/session.ts', 'src/auth/tokens.ts'],
         conflictWithSessionIds: ['mock-session-billing'],
         updatedAt: timestamp,
-      }),
-      sessionStateSchema.parse({
+      },
+      {
         id: 'mock-session-billing',
         title: 'acme-api (Webhook Idempotency)',
         cwd: '/workspace/acme-api-wt-billing',
@@ -341,8 +449,8 @@ export class DaemonStore {
         dirtyFiles: ['src/auth/session.ts', 'src/billing/webhook.ts'],
         conflictWithSessionIds: ['mock-session-auth'],
         updatedAt: timestamp - 1_000,
-      }),
-      sessionStateSchema.parse({
+      },
+      {
         id: 'mock-session-docs',
         title: 'acme-web (Docs Migration)',
         cwd: '/workspace/acme-web',
@@ -357,10 +465,10 @@ export class DaemonStore {
         conflictWithSessionIds: [],
         parentSessionId: 'mock-session-auth',
         updatedAt: timestamp - 20_000,
-      }),
+      },
     ];
 
-    const mockApproval = approvalRequestSchema.parse({
+    const mockApproval: ApprovalRequest = {
       id: MOCK_APPROVAL_ID,
       sessionId: 'mock-session-billing',
       cwd: '/workspace/acme-api-wt-billing',
@@ -368,7 +476,7 @@ export class DaemonStore {
       toolInput: { command: 'pnpm db:migrate --force' },
       status: 'pending',
       createdAt: timestamp,
-    });
+    };
 
     this.db.runInTransaction(() => {
       for (const session of mockSessions) {
@@ -385,6 +493,12 @@ export class DaemonStore {
 
     for (const session of mockSessions) {
       this.sessions.set(session.id, session);
+      this.lastClientUpdatedAt.delete(session.id);
+      if (session.status === 'running') {
+        this.lastHeartbeatAt.set(session.id, timestamp);
+      } else {
+        this.lastHeartbeatAt.delete(session.id);
+      }
       this.emit({ type: 'SESSION_UPSERT', payload: session });
     }
 

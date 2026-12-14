@@ -5,8 +5,21 @@ import {
   type ApprovalRequest,
   type SessionState,
   approvalRequestSchema,
+  sessionIdSchema,
   sessionStateSchema,
 } from '@agy-deck/shared';
+
+/** Default maximum activity_log rows retained per session. */
+export const DEFAULT_MAX_ACTIVITY_PER_SESSION = 200;
+
+/** Default maximum activity_log rows retained globally across all sessions. */
+export const DEFAULT_MAX_ACTIVITY_TOTAL = 5_000;
+
+/** Options for configuring DaemonDatabase retention limits. */
+export interface DaemonDatabaseOptions {
+  maxActivityPerSession?: number;
+  maxActivityTotal?: number;
+}
 
 /** Persisted activity audit entry stored in SQLite. */
 export interface ActivityLogEntry {
@@ -100,8 +113,20 @@ CREATE TABLE IF NOT EXISTS activity_log (
 );
 
 CREATE INDEX IF NOT EXISTS idx_activity_log_session_created
-  ON activity_log (session_id, created_at DESC);
+  ON activity_log (session_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_activity_log_created_id
+  ON activity_log (created_at DESC, id DESC);
 `;
+
+function validatePositiveInt(value: number, name: string): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new RangeError(
+      `${name} must be a positive integer, got ${String(value)}`,
+    );
+  }
+  return value;
+}
 
 function parseJsonSafe(raw: string, context: string): unknown {
   try {
@@ -193,27 +218,41 @@ function mapApprovalRow(row: ApprovalRow): ApprovalRequest | undefined {
 /** SQLite persistence layer for sessions, approvals, and activity logs. */
 export class DaemonDatabase {
   private readonly db: Database.Database;
+  private readonly maxActivityPerSession: number;
+  private readonly maxActivityTotal: number;
   private readonly upsertSessionStmt: Database.Statement;
   private readonly getSessionStmt: Database.Statement;
   private readonly listSessionsStmt: Database.Statement;
   private readonly upsertApprovalStmt: Database.Statement;
   private readonly listApprovalsStmt: Database.Statement;
   private readonly insertActivityStmt: Database.Statement;
+  private readonly pruneSessionActivityStmt: Database.Statement;
+  private readonly pruneGlobalActivityStmt: Database.Statement;
   private readonly listActivityStmt: Database.Statement;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: DaemonDatabaseOptions = {}) {
+    this.maxActivityPerSession = validatePositiveInt(
+      options.maxActivityPerSession ?? DEFAULT_MAX_ACTIVITY_PER_SESSION,
+      'maxActivityPerSession',
+    );
+    this.maxActivityTotal = validatePositiveInt(
+      options.maxActivityTotal ?? DEFAULT_MAX_ACTIVITY_TOTAL,
+      'maxActivityTotal',
+    );
+
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
 
     this.db = new Database(dbPath);
-    if (dbPath !== ':memory:') {
-      this.db.pragma('journal_mode = WAL');
-    }
-    this.db.pragma('foreign_keys = ON');
-    this.db.exec(SCHEMA_SQL);
+    try {
+      if (dbPath !== ':memory:') {
+        this.db.pragma('journal_mode = WAL');
+      }
+      this.db.pragma('foreign_keys = ON');
+      this.db.exec(SCHEMA_SQL);
 
-    this.upsertSessionStmt = this.db.prepare(`
+      this.upsertSessionStmt = this.db.prepare(`
       INSERT INTO sessions (
         id,
         title,
@@ -261,14 +300,14 @@ export class DaemonDatabase {
         updated_at = excluded.updated_at
     `);
 
-    this.getSessionStmt = this.db.prepare(
-      'SELECT * FROM sessions WHERE id = ?',
-    );
-    this.listSessionsStmt = this.db.prepare(
-      'SELECT * FROM sessions ORDER BY updated_at DESC, id ASC',
-    );
+      this.getSessionStmt = this.db.prepare(
+        'SELECT * FROM sessions WHERE id = ?',
+      );
+      this.listSessionsStmt = this.db.prepare(
+        'SELECT * FROM sessions ORDER BY updated_at DESC, id ASC',
+      );
 
-    this.upsertApprovalStmt = this.db.prepare(`
+      this.upsertApprovalStmt = this.db.prepare(`
       INSERT INTO approvals (
         id,
         session_id,
@@ -298,47 +337,80 @@ export class DaemonDatabase {
         created_at = excluded.created_at
     `);
 
-    this.listApprovalsStmt = this.db.prepare(
-      'SELECT * FROM approvals ORDER BY created_at DESC, id ASC',
-    );
+      this.listApprovalsStmt = this.db.prepare(
+        'SELECT * FROM approvals ORDER BY created_at DESC, id ASC',
+      );
 
-    this.insertActivityStmt = this.db.prepare(`
+      this.insertActivityStmt = this.db.prepare(`
       INSERT INTO activity_log (session_id, event_type, payload, created_at)
       VALUES (@session_id, @event_type, @payload, @created_at)
     `);
 
-    this.listActivityStmt = this.db.prepare(`
+      this.pruneSessionActivityStmt = this.db.prepare(`
+      DELETE FROM activity_log
+      WHERE id IN (
+        SELECT id
+        FROM activity_log
+        WHERE session_id = @session_id
+        ORDER BY created_at DESC, id DESC
+        LIMIT -1 OFFSET @limit
+      )
+    `);
+
+      this.pruneGlobalActivityStmt = this.db.prepare(`
+      DELETE FROM activity_log
+      WHERE id IN (
+        SELECT id
+        FROM activity_log
+        ORDER BY created_at DESC, id DESC
+        LIMIT -1 OFFSET @limit
+      )
+    `);
+
+      this.listActivityStmt = this.db.prepare(`
       SELECT id, session_id, event_type, payload, created_at
       FROM activity_log
       WHERE session_id = ?
       ORDER BY created_at DESC, id DESC
       LIMIT ?
     `);
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   /** Inserts or updates a session record in SQLite. */
   upsertSession(session: SessionState): void {
+    const normalized = sessionStateSchema.parse(session);
     this.upsertSessionStmt.run({
-      id: session.id,
-      title: session.title,
-      cwd: session.cwd,
-      repo_root: session.repoRoot ?? null,
-      branch: session.branch ?? null,
-      is_worktree: session.isWorktree ? 1 : 0,
-      status: session.status,
-      current_action: session.currentAction,
-      context_usage_pct: session.contextUsagePct,
-      token_count: session.tokenCount ?? null,
-      dirty_files: JSON.stringify(session.dirtyFiles),
-      conflict_with_session_ids: JSON.stringify(session.conflictWithSessionIds),
-      parent_session_id: session.parentSessionId ?? null,
-      updated_at: session.updatedAt,
+      id: normalized.id,
+      title: normalized.title,
+      cwd: normalized.cwd,
+      repo_root: normalized.repoRoot ?? null,
+      branch: normalized.branch ?? null,
+      is_worktree: normalized.isWorktree ? 1 : 0,
+      status: normalized.status,
+      current_action: normalized.currentAction,
+      context_usage_pct: normalized.contextUsagePct,
+      token_count: normalized.tokenCount ?? null,
+      dirty_files: JSON.stringify(normalized.dirtyFiles),
+      conflict_with_session_ids: JSON.stringify(
+        normalized.conflictWithSessionIds,
+      ),
+      parent_session_id: normalized.parentSessionId ?? null,
+      updated_at: normalized.updatedAt,
     });
   }
 
   /** Retrieves a single validated session by ID, if present and valid. */
   getSession(id: string): SessionState | undefined {
-    const row = this.getSessionStmt.get(id) as SessionRow | undefined;
+    const parsedId = sessionIdSchema.safeParse(id);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    const row = this.getSessionStmt.get(parsedId.data) as
+      SessionRow | undefined;
     return row ? mapSessionRow(row) : undefined;
   }
 
@@ -357,15 +429,16 @@ export class DaemonDatabase {
 
   /** Inserts or updates an approval record in SQLite. */
   upsertApproval(approval: ApprovalRequest): void {
+    const normalized = approvalRequestSchema.parse(approval);
     this.upsertApprovalStmt.run({
-      id: approval.id,
-      session_id: approval.sessionId,
-      cwd: approval.cwd,
-      tool_name: approval.toolName,
-      tool_input: JSON.stringify(approval.toolInput),
-      status: approval.status,
-      reason: approval.reason ?? null,
-      created_at: approval.createdAt,
+      id: normalized.id,
+      session_id: normalized.sessionId,
+      cwd: normalized.cwd,
+      tool_name: normalized.toolName,
+      tool_input: JSON.stringify(normalized.toolInput),
+      status: normalized.status,
+      reason: normalized.reason ?? null,
+      created_at: normalized.createdAt,
     });
   }
 
@@ -389,17 +462,32 @@ export class DaemonDatabase {
     payload: Record<string, unknown>,
     createdAt: number,
   ): void {
+    const normalizedSessionId = sessionIdSchema.parse(sessionId);
     this.insertActivityStmt.run({
-      session_id: sessionId,
+      session_id: normalizedSessionId,
       event_type: eventType,
       payload: JSON.stringify(payload),
       created_at: createdAt,
+    });
+    this.pruneSessionActivityStmt.run({
+      session_id: normalizedSessionId,
+      limit: this.maxActivityPerSession,
+    });
+    this.pruneGlobalActivityStmt.run({
+      limit: this.maxActivityTotal,
     });
   }
 
   /** Lists recent activity log entries for a session. */
   listActivity(sessionId: string, limit = 50): ActivityLogEntry[] {
-    const rows = this.listActivityStmt.all(sessionId, limit) as ActivityRow[];
+    const parsedId = sessionIdSchema.safeParse(sessionId);
+    if (!parsedId.success) {
+      return [];
+    }
+    const rows = this.listActivityStmt.all(
+      parsedId.data,
+      limit,
+    ) as ActivityRow[];
     const entries: ActivityLogEntry[] = [];
     for (const row of rows) {
       const parsed = parseJsonSafe(
@@ -429,6 +517,8 @@ export class DaemonDatabase {
 
   /** Closes the underlying SQLite database connection. */
   close(): void {
-    this.db.close();
+    if (this.db.open) {
+      this.db.close();
+    }
   }
 }
