@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { type execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,9 +6,29 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildGitEnv,
   parseGitStatusPorcelain,
+  parseGitStatusPorcelainV2,
   parseGitWorktreeList,
   probeGitDirectory,
 } from './git-prober.js';
+
+const { execFileSpy } = vi.hoisted(() => ({
+  execFileSpy: vi.fn(),
+}));
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<{
+    execFile: typeof execFile;
+    execFileSync: typeof execFileSync;
+  }>();
+  const wrappedExecFile = ((...args: unknown[]) => {
+    execFileSpy(...args);
+    return (actual.execFile as (...inner: unknown[]) => unknown)(...args);
+  }) as typeof actual.execFile;
+  return {
+    ...actual,
+    execFile: wrappedExecFile,
+  };
+});
 
 const tempDirs: string[] = [];
 
@@ -42,6 +62,7 @@ function initRepoWithCommit(dir: string): void {
 }
 
 afterEach(() => {
+  execFileSpy.mockClear();
   vi.unstubAllEnvs();
   for (const dir of tempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -95,6 +116,64 @@ describe('parseGitStatusPorcelain', () => {
 
   it('returns empty array for empty stdout', () => {
     expect(parseGitStatusPorcelain('')).toEqual([]);
+  });
+});
+
+describe('parseGitStatusPorcelainV2', () => {
+  it('parses branch, detached HEAD, unborn branch, and all entry types', () => {
+    const raw = [
+      '# branch.oid 0123456789abcdef',
+      '# branch.head feat/porcelain-v2',
+      '# branch.upstream origin/feat/porcelain-v2',
+      '# branch.ab +1 -2',
+      '# stash 3',
+      '1 .M N... 100644 100644 100644 a b src/unstaged.ts',
+      '1 MM N... 100644 100644 100644 a b dir with spaces/ leading.ts',
+      '2 R. N... 100644 100644 100644 a b R100 src/new-name.ts',
+      'src/old-name.ts',
+      '2 C. N... 100644 100644 100644 a b C100 src/copy.ts',
+      'src/original.ts',
+      'u UU N... 100644 100644 100644 100644 a b c src/conflict.ts',
+      '? dir with spaces/new file.ts',
+      '! ignored.log',
+      '',
+    ].join('\0');
+
+    expect(parseGitStatusPorcelainV2(raw)).toEqual({
+      branch: 'feat/porcelain-v2',
+      dirtyFiles: [
+        'dir with spaces/ leading.ts',
+        'dir with spaces/new file.ts',
+        'src/conflict.ts',
+        'src/copy.ts',
+        'src/new-name.ts',
+        'src/old-name.ts',
+        'src/original.ts',
+        'src/unstaged.ts',
+      ],
+    });
+  });
+
+  it('maps detached HEAD to HEAD and parses unborn branch header', () => {
+    const detached = ['# branch.oid abc', '# branch.head (detached)', ''].join(
+      '\0',
+    );
+    expect(parseGitStatusPorcelainV2(detached)).toEqual({
+      branch: 'HEAD',
+      dirtyFiles: [],
+    });
+
+    const unborn = ['# branch.oid (initial)', '# branch.head trunk', ''].join(
+      '\0',
+    );
+    expect(parseGitStatusPorcelainV2(unborn)).toEqual({
+      branch: 'trunk',
+      dirtyFiles: [],
+    });
+  });
+
+  it('returns empty dirtyFiles and undefined branch for empty stdout', () => {
+    expect(parseGitStatusPorcelainV2('')).toEqual({ dirtyFiles: [] });
   });
 });
 
@@ -270,5 +349,86 @@ describe('probeGitDirectory', () => {
     const result = await probeGitDirectory(repoDir);
     expect(result.kind).toBe('git');
     expect(result.repoRoot).toBe(fs.realpathSync(repoDir));
+  });
+
+  it('spawns 3 git processes with shared env for normal and unborn repos', async () => {
+    const normalDir = createTempDir('agy-spawn-normal-');
+    initRepoWithCommit(normalDir);
+    execFileSpy.mockClear();
+
+    const normalRes = await probeGitDirectory(normalDir);
+    expect(normalRes.kind).toBe('git');
+    expect(normalRes.branch).toBe('main');
+    expect(execFileSpy).toHaveBeenCalledTimes(3);
+
+    const normalCalls = execFileSpy.mock.calls;
+    const normalArgs = normalCalls.map((call) => call[1] as string[]);
+    expect(normalArgs).toEqual([
+      ['-c', 'core.fsmonitor=false', 'rev-parse', '--show-toplevel'],
+      [
+        '-c',
+        'core.fsmonitor=false',
+        'status',
+        '--porcelain=v2',
+        '--branch',
+        '-z',
+        '-uall',
+      ],
+      ['-c', 'core.fsmonitor=false', 'worktree', 'list', '--porcelain'],
+    ]);
+    const normalEnvs = normalCalls.map(
+      (call) => (call[2] as { env?: NodeJS.ProcessEnv }).env,
+    );
+    expect(normalEnvs[0]).toBeDefined();
+    expect(normalEnvs[1]).toBe(normalEnvs[0]);
+    expect(normalEnvs[2]).toBe(normalEnvs[0]);
+
+    const unbornDir = createTempDir('agy-spawn-unborn-');
+    runGit(unbornDir, ['init', '-b', 'trunk']);
+    execFileSpy.mockClear();
+
+    const unbornRes = await probeGitDirectory(unbornDir);
+    expect(unbornRes.kind).toBe('git');
+    expect(unbornRes.branch).toBe('trunk');
+    expect(execFileSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('spawns only 1 git process for a non-git directory', async () => {
+    const nonGitDir = createTempDir('agy-spawn-nongit-');
+    execFileSpy.mockClear();
+
+    const result = await probeGitDirectory(nonGitDir);
+    expect(result.kind).toBe('not_git');
+    expect(execFileSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('detects real git renames and merge conflicts in dirtyFiles', async () => {
+    const repoDir = createTempDir('agy-git-conflict-');
+    initRepoWithCommit(repoDir);
+
+    runGit(repoDir, ['checkout', '-b', 'branch-a']);
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'from-a\n', 'utf8');
+    runGit(repoDir, ['commit', '-am', 'commit-a']);
+
+    runGit(repoDir, ['checkout', 'main']);
+    fs.writeFileSync(path.join(repoDir, 'README.md'), 'from-main\n', 'utf8');
+    runGit(repoDir, ['commit', '-am', 'commit-main']);
+
+    try {
+      runGit(repoDir, ['merge', 'branch-a']);
+    } catch {
+      // Expected merge conflict on README.md.
+    }
+
+    fs.mkdirSync(path.join(repoDir, 'moved'), { recursive: true });
+    runGit(repoDir, ['mv', 'src/app.ts', 'moved/app.ts']);
+
+    const result = await probeGitDirectory(repoDir);
+    expect(result.kind).toBe('git');
+    expect(result.dirtyFiles).toEqual([
+      'README.md',
+      'moved/app.ts',
+      'src/app.ts',
+    ]);
   });
 });

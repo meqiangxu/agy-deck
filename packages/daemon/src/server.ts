@@ -20,6 +20,7 @@ export interface DaemonServer {
   readonly config: DaemonConfig;
   readonly store: DaemonStore;
   readonly approvalQueue: ApprovalQueue;
+  readonly gitProbeScheduler: GitProbeScheduler;
   start(): Promise<DaemonRuntimeInfo>;
   stop(): Promise<void>;
 }
@@ -65,6 +66,9 @@ export function createDaemonServer(
       },
       onSessionCwdChange: (session) => {
         schedulerRef.current?.scheduleCwd(session.cwd);
+      },
+      onSessionArchive: () => {
+        schedulerRef.current?.pruneWorktrees();
       },
     });
 
@@ -246,6 +250,7 @@ export function createDaemonServer(
       config,
       store,
       approvalQueue: activeApprovalQueue,
+      gitProbeScheduler,
       start,
       stop,
     };
