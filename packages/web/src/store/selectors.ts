@@ -1,0 +1,67 @@
+import { type ApprovalRequest, type SessionState } from '@agy-deck/shared';
+import { type DashboardCounts } from './dashboard-store.js';
+
+/** Returns sessions sorted by `updatedAt` descending, tie-broken by `id`. */
+export function selectOrderedSessions(
+  sessions: Record<string, SessionState>,
+): SessionState[] {
+  return Object.values(sessions).sort((left, right) => {
+    if (right.updatedAt !== left.updatedAt) {
+      return right.updatedAt - left.updatedAt;
+    }
+    return left.id.localeCompare(right.id);
+  });
+}
+
+/** Returns approvals sorted by `createdAt` descending, tie-broken by `id`. */
+export function selectOrderedApprovals(
+  approvals: Record<string, ApprovalRequest>,
+): ApprovalRequest[] {
+  return Object.values(approvals).sort((left, right) => {
+    if (right.createdAt !== left.createdAt) {
+      return right.createdAt - left.createdAt;
+    }
+    return left.id.localeCompare(right.id);
+  });
+}
+
+/** Returns pending approvals sorted newest-first. */
+export function selectPendingApprovals(
+  approvals: Record<string, ApprovalRequest>,
+): ApprovalRequest[] {
+  return selectOrderedApprovals(approvals).filter(
+    (approval) => approval.status === 'pending',
+  );
+}
+
+/** Returns non-archived sessions with one or more dirty files. */
+export function selectReviewSessions(
+  sessions: Record<string, SessionState>,
+): SessionState[] {
+  return selectOrderedSessions(sessions).filter(
+    (session) => session.status !== 'archived' && session.dirtyFiles.length > 0,
+  );
+}
+
+/** Computes TopBar running, blocked, and review badge counts. */
+export function selectDashboardCounts(
+  sessions: Record<string, SessionState>,
+): DashboardCounts {
+  let running = 0;
+  let blocked = 0;
+  let review = 0;
+
+  for (const session of Object.values(sessions)) {
+    if (session.status === 'running') {
+      running += 1;
+    } else if (session.status === 'blocked') {
+      blocked += 1;
+    }
+
+    if (session.status !== 'archived' && session.dirtyFiles.length > 0) {
+      review += 1;
+    }
+  }
+
+  return { running, blocked, review };
+}

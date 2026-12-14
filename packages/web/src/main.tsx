@@ -4,10 +4,12 @@ import { App } from './App.js';
 import './index.css';
 
 const rootElement = document.getElementById('root');
-if (rootElement) {
-  createRoot(rootElement).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
+if (rootElement === null) {
+  throw new Error('Root element "#root" not found');
 }
+
+createRoot(rootElement).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);

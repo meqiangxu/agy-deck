@@ -3,7 +3,7 @@ import { cleanup, render, screen, within } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { App } from '../../App.js';
-import { useDashboardStore } from '../../store/dashboard-store.js';
+import { dashboardStore } from '../../store/dashboard-store.js';
 import { ReposWorktreesView } from './ReposWorktreesView.js';
 
 function makeSession(
@@ -25,7 +25,7 @@ function makeSession(
 
 describe('ReposWorktreesView', () => {
   beforeEach(() => {
-    useDashboardStore.getState().reset();
+    dashboardStore.getState().reset();
   });
 
   afterEach(() => {
@@ -66,7 +66,7 @@ describe('ReposWorktreesView', () => {
       dirtyFiles: [],
     });
 
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: { sessions: [auth, billing, scratch], approvals: [] },
     });
@@ -94,29 +94,29 @@ describe('ReposWorktreesView', () => {
     await user.click(
       within(mainRow).getByRole('button', { name: 'Auth refactor' }),
     );
-    expect(useDashboardStore.getState().selectedSessionId).toBe(
+    expect(dashboardStore.getState().selectedSessionId).toBe(
       'mock-session-auth',
     );
-    expect(useDashboardStore.getState().inspectorTab).toBe('activity');
+    expect(dashboardStore.getState().inspectorTab).toBe('activity');
 
     // Clicking Diff button on session opens Inspector to Code Diff.
     await user.click(
       screen.getByRole('button', { name: 'View diff for Billing checkout' }),
     );
-    expect(useDashboardStore.getState().selectedSessionId).toBe(
+    expect(dashboardStore.getState().selectedSessionId).toBe(
       'mock-session-billing',
     );
-    expect(useDashboardStore.getState().inspectorTab).toBe('diff');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
 
     // Clicking session pill in Overlapping Dirty Files banner opens Code Diff.
     const banner = screen.getByTestId('overlapping-files-banner');
     await user.click(
       within(banner).getByRole('button', { name: 'Auth refactor' }),
     );
-    expect(useDashboardStore.getState().selectedSessionId).toBe(
+    expect(dashboardStore.getState().selectedSessionId).toBe(
       'mock-session-auth',
     );
-    expect(useDashboardStore.getState().inspectorTab).toBe('diff');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
   });
 
   it('navigates via App shell, toggles Show archived, and picks dirty owner', async () => {
@@ -143,7 +143,7 @@ describe('ReposWorktreesView', () => {
       status: 'archived',
     });
 
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: {
         sessions: [cleanFirst, dirtySecond, archived],
@@ -151,7 +151,7 @@ describe('ReposWorktreesView', () => {
       },
     });
 
-    render(<App />);
+    render(<App connectWs={false} showDevTools={false} />);
 
     await user.click(screen.getByRole('button', { name: 'Repos & Worktrees' }));
     expect(screen.getByTestId('repos-worktrees-view')).toBeInTheDocument();
@@ -163,7 +163,7 @@ describe('ReposWorktreesView', () => {
 
     // Clicking dirty file chip opens the owning dirty session (b-dirty).
     await user.click(screen.getByRole('button', { name: 'src/main.ts' }));
-    expect(useDashboardStore.getState().selectedSessionId).toBe('b-dirty');
-    expect(useDashboardStore.getState().inspectorTab).toBe('diff');
+    expect(dashboardStore.getState().selectedSessionId).toBe('b-dirty');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
   });
 });

@@ -4,8 +4,7 @@ import { userEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../../App.js';
 import { SessionEndpointError } from '../../lib/session-actions-api.js';
-import { useDashboardStore } from '../../store/dashboard-store.js';
-import { SessionCard } from '../mission-control/SessionCard.js';
+import { dashboardStore } from '../../store/dashboard-store.js';
 import { InspectorDrawer } from './InspectorDrawer.js';
 
 function makeSession(
@@ -29,7 +28,7 @@ function makeSession(
 
 describe('InspectorDrawer', () => {
   beforeEach(() => {
-    useDashboardStore.getState().reset();
+    dashboardStore.getState().reset();
   });
 
   afterEach(() => {
@@ -59,11 +58,11 @@ describe('InspectorDrawer', () => {
       parentSessionId: 'missing-parent',
     });
 
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: { sessions: [parent, child, orphan], approvals: [] },
     });
-    useDashboardStore.getState().openInspector('child-1');
+    dashboardStore.getState().openInspector('child-1');
 
     render(<InspectorDrawer />);
 
@@ -82,11 +81,11 @@ describe('InspectorDrawer', () => {
     await user.click(
       screen.getByRole('button', { name: /Parent: Parent Session/i }),
     );
-    expect(useDashboardStore.getState().selectedSessionId).toBe('parent-1');
+    expect(dashboardStore.getState().selectedSessionId).toBe('parent-1');
 
     // Missing parent renders non-interactive badge.
     act(() => {
-      useDashboardStore.getState().openInspector('orphan-1');
+      dashboardStore.getState().openInspector('orphan-1');
     });
     expect(
       screen.queryByRole('button', { name: /missing-parent/i }),
@@ -95,24 +94,24 @@ describe('InspectorDrawer', () => {
 
     // Escape closes the drawer.
     await user.keyboard('{Escape}');
-    expect(useDashboardStore.getState().selectedSessionId).toBeNull();
+    expect(dashboardStore.getState().selectedSessionId).toBeNull();
 
     // Re-open and close via button.
     act(() => {
-      useDashboardStore.getState().openInspector('child-1');
+      dashboardStore.getState().openInspector('child-1');
     });
     await user.click(screen.getByRole('button', { name: 'Close inspector' }));
-    expect(useDashboardStore.getState().selectedSessionId).toBeNull();
+    expect(dashboardStore.getState().selectedSessionId).toBeNull();
   });
 
   it('switches tabs via click and ArrowRight/ArrowLeft keyboard navigation', async () => {
     const user = userEvent.setup();
     const session = makeSession({ id: 's-1', title: 'Tab Nav Session' });
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: { sessions: [session], approvals: [] },
     });
-    useDashboardStore.getState().openInspector('s-1');
+    dashboardStore.getState().openInspector('s-1');
 
     render(<InspectorDrawer />);
 
@@ -165,11 +164,11 @@ describe('InspectorDrawer', () => {
       },
     ];
 
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: { sessions: [session], approvals },
     });
-    useDashboardStore.getState().openInspector('s-1', 'activity');
+    dashboardStore.getState().openInspector('s-1', 'activity');
 
     render(<InspectorDrawer />);
 
@@ -203,11 +202,11 @@ describe('InspectorDrawer', () => {
       dirtyFiles: ['src/auth/session.ts'],
     });
 
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: { sessions: [clean, dirty, peer], approvals: [] },
     });
-    useDashboardStore.getState().openInspector('clean-1', 'diff');
+    dashboardStore.getState().openInspector('clean-1', 'diff');
 
     const diffFetcher = vi
       .fn()
@@ -226,7 +225,7 @@ describe('InspectorDrawer', () => {
 
     // Switch to dirty session -> hits 404 fallback while keeping dirtyFiles.
     act(() => {
-      useDashboardStore.getState().openInspector('dirty-1', 'diff');
+      dashboardStore.getState().openInspector('dirty-1', 'diff');
     });
     await waitFor(() => {
       expect(screen.getByText('Diff preview unavailable')).toBeInTheDocument();
@@ -247,11 +246,11 @@ describe('InspectorDrawer', () => {
     const user = userEvent.setup();
     const active = makeSession({ id: 's-1', status: 'idle' });
     const archived = makeSession({ id: 's-arch', status: 'archived' });
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: { sessions: [active, archived], approvals: [] },
     });
-    useDashboardStore.getState().openInspector('s-1', 'reply');
+    dashboardStore.getState().openInspector('s-1', 'reply');
 
     const onSendReply = vi
       .fn()
@@ -294,7 +293,7 @@ describe('InspectorDrawer', () => {
 
     // Archived session disables input and submit.
     act(() => {
-      useDashboardStore.getState().openInspector('s-arch', 'reply');
+      dashboardStore.getState().openInspector('s-arch', 'reply');
     });
     expect(
       screen.getByText(/archived and cannot receive new replies/i),
@@ -305,17 +304,12 @@ describe('InspectorDrawer', () => {
   it('opens Live Activity on SessionCard click and Code Diff on Diff click', async () => {
     const user = userEvent.setup();
     const session = makeSession({ id: 'card-1', title: 'Card Session' });
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: { sessions: [session], approvals: [] },
     });
 
-    render(
-      <div>
-        <SessionCard session={session} />
-        <App />
-      </div>,
-    );
+    render(<App connectWs={false} showDevTools={false} />);
 
     const card = screen.getAllByTestId('session-card-card-1')[0];
     expect(card).toBeDefined();
@@ -324,10 +318,10 @@ describe('InspectorDrawer', () => {
     }
 
     await user.click(card);
-    expect(useDashboardStore.getState().selectedSessionId).toBe('card-1');
-    expect(useDashboardStore.getState().inspectorTab).toBe('activity');
+    expect(dashboardStore.getState().selectedSessionId).toBe('card-1');
+    expect(dashboardStore.getState().inspectorTab).toBe('activity');
 
-    useDashboardStore.getState().closeInspector();
+    dashboardStore.getState().closeInspector();
     const diffButtons = screen.getAllByRole('button', { name: 'Diff' });
     const firstDiffBtn = diffButtons[0];
     expect(firstDiffBtn).toBeDefined();
@@ -336,12 +330,12 @@ describe('InspectorDrawer', () => {
     }
 
     await user.click(firstDiffBtn);
-    expect(useDashboardStore.getState().selectedSessionId).toBe('card-1');
-    expect(useDashboardStore.getState().inspectorTab).toBe('diff');
+    expect(dashboardStore.getState().selectedSessionId).toBe('card-1');
+    expect(dashboardStore.getState().inspectorTab).toBe('diff');
   });
 
   it('renders missing-session fallback when selectedSessionId is absent', () => {
-    useDashboardStore.getState().openInspector('nonexistent-id');
+    dashboardStore.getState().openInspector('nonexistent-id');
     render(<InspectorDrawer />);
 
     expect(
@@ -351,11 +345,11 @@ describe('InspectorDrawer', () => {
 
   it('re-fetches CodeDiffTab on same-length dirtyFiles change and shows errors/binary', async () => {
     const s1 = makeSession({ id: 'diff-1', dirtyFiles: ['a.ts'] });
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: { sessions: [s1], approvals: [] },
     });
-    useDashboardStore.getState().openInspector('diff-1', 'diff');
+    dashboardStore.getState().openInspector('diff-1', 'diff');
 
     const diffFetcher = vi
       .fn()
@@ -375,7 +369,7 @@ describe('InspectorDrawer', () => {
 
     // Replace ['a.ts'] with ['b.ts'] (same length) triggers re-fetch.
     act(() => {
-      useDashboardStore.getState().applyWsEvent({
+      dashboardStore.getState().applyWsEvent({
         type: 'SESSION_UPSERT',
         payload: makeSession({
           id: 'diff-1',
@@ -396,11 +390,11 @@ describe('InspectorDrawer', () => {
     const user = userEvent.setup();
     const s1 = makeSession({ id: 's-1', title: 'Session A', status: 'idle' });
     const s2 = makeSession({ id: 's-2', title: 'Session B', status: 'idle' });
-    useDashboardStore.getState().applyWsEvent({
+    dashboardStore.getState().applyWsEvent({
       type: 'INIT_STATE',
       payload: { sessions: [s1, s2], approvals: [] },
     });
-    useDashboardStore.getState().openInspector('s-1', 'reply');
+    dashboardStore.getState().openInspector('s-1', 'reply');
 
     let resolveReply!: (value: {
       ok: true;
@@ -424,7 +418,7 @@ describe('InspectorDrawer', () => {
 
     // Switch to Session B while Session A's reply is still in-flight.
     act(() => {
-      useDashboardStore.getState().openInspector('s-2', 'reply');
+      dashboardStore.getState().openInspector('s-2', 'reply');
     });
     expect(screen.getByLabelText('Send Instruction to Session')).toBeEnabled();
 
@@ -438,7 +432,7 @@ describe('InspectorDrawer', () => {
 
     // Switch back to Session A and verify its success state and cleared draft.
     act(() => {
-      useDashboardStore.getState().openInspector('s-1', 'reply');
+      dashboardStore.getState().openInspector('s-1', 'reply');
     });
     expect(screen.getByRole('status')).toHaveTextContent(
       'Reply dispatched to session.',

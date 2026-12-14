@@ -37,6 +37,9 @@ export function InspectorDrawer({
   const sessions = useDashboardStore((s) => s.sessions);
   const approvals = useDashboardStore((s) => s.approvals);
   const activityBySessionId = useDashboardStore((s) => s.activityBySessionId);
+  const isNewSessionModalOpen = useDashboardStore(
+    (s) => s.isNewSessionModalOpen,
+  );
   const openInspector = useDashboardStore((s) => s.openInspector);
   const setInspectorTab = useDashboardStore((s) => s.setInspectorTab);
   const closeInspector = useDashboardStore((s) => s.closeInspector);
@@ -47,7 +50,7 @@ export function InspectorDrawer({
   >({});
 
   useEffect(() => {
-    if (selectedSessionId === null) {
+    if (selectedSessionId === null || isNewSessionModalOpen) {
       return;
     }
 
@@ -61,7 +64,7 @@ export function InspectorDrawer({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [selectedSessionId, closeInspector]);
+  }, [selectedSessionId, isNewSessionModalOpen, closeInspector]);
 
   if (selectedSessionId === null) {
     return null;
