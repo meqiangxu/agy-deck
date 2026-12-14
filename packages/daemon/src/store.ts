@@ -4,10 +4,14 @@ import {
   type DebugMockResponse,
   type GetSessionsResponse,
   type IngestStatusRequest,
+  type ResolvedApprovalStatus,
   type SessionState,
   type WsEvent,
+  approvalIdSchema,
+  approvalRequestSchema,
   ingestStatusRequestSchema,
   normalizeTimestampMs,
+  resolvedApprovalStatusSchema,
   sessionIdSchema,
 } from '@agy-deck/shared';
 import { type DaemonDatabase } from './db.js';
@@ -30,6 +34,45 @@ function hasMeaningfulIngestChange(
     previous.branch !== next.branch
   );
 }
+
+function formatApprovalResolutionAction(approval: ApprovalRequest): string {
+  switch (approval.status) {
+    case 'approved':
+      return `Approval approved: ${approval.toolName}`;
+    case 'rejected':
+      return `Approval rejected: ${approval.toolName}`;
+    case 'timeout':
+      return `Approval timed out: ${approval.toolName}`;
+    case 'pending':
+      return `Waiting for approval: ${approval.toolName}`;
+  }
+}
+
+/** Input payload for creating a new pending approval in DaemonStore. */
+export interface CreatePendingApprovalInput {
+  id: string;
+  sessionId: string;
+  cwd: string;
+  toolName: string;
+  toolInput: Record<string, unknown>;
+}
+
+/** Result returned when creating a pending approval. */
+export interface CreatePendingApprovalResult {
+  approval: ApprovalRequest;
+  session: SessionState;
+}
+
+/** Input payload for resolving a pending approval in DaemonStore. */
+export interface ResolveApprovalInput {
+  status: ResolvedApprovalStatus;
+  reason?: string;
+}
+
+/** Result returned when attempting to resolve an approval. */
+export type ResolveApprovalResult =
+  | { ok: true; approval: ApprovalRequest; session?: SessionState }
+  | { ok: false; reason: 'not_found' | 'already_resolved' };
 
 /** Options for constructing a DaemonStore instance. */
 export interface DaemonStoreOptions {
@@ -159,6 +202,15 @@ export class DaemonStore {
       return undefined;
     }
     return this.sessions.get(parsedId.data);
+  }
+
+  /** Returns a single approval by ID if tracked. */
+  getApproval(id: string): ApprovalRequest | undefined {
+    const parsedId = approvalIdSchema.safeParse(id);
+    if (!parsedId.success) {
+      return undefined;
+    }
+    return this.approvals.get(parsedId.data);
   }
 
   /** Returns all project entries loaded from projects.json. */
@@ -359,6 +411,211 @@ export class DaemonStore {
     }
 
     return archived;
+  }
+
+  /**
+   * Creates a pending approval request, transitions (or initializes) its
+   * session to blocked, persists both in SQLite, and emits WS events.
+   */
+  createPendingApproval(
+    input: CreatePendingApprovalInput,
+  ): CreatePendingApprovalResult {
+    const timestamp = this.now();
+    const approval = approvalRequestSchema.parse({
+      id: input.id,
+      sessionId: input.sessionId,
+      cwd: input.cwd,
+      toolName: input.toolName,
+      toolInput: structuredClone(input.toolInput),
+      status: 'pending',
+      createdAt: timestamp,
+    });
+
+    if (this.approvals.has(approval.id)) {
+      throw new Error(`Approval "${approval.id}" already exists`);
+    }
+
+    const existingSession = this.sessions.get(approval.sessionId);
+    const waitingAction = `Waiting for approval: ${approval.toolName}`;
+    let session: SessionState;
+
+    if (existingSession) {
+      session = {
+        ...existingSession,
+        dirtyFiles: [...existingSession.dirtyFiles],
+        conflictWithSessionIds: [...existingSession.conflictWithSessionIds],
+        status: 'blocked',
+        currentAction: waitingAction,
+        updatedAt: timestamp,
+      };
+    } else {
+      const cachedProject = findMatchingProject(approval.cwd, this.projects);
+      session = {
+        id: approval.sessionId,
+        title:
+          cachedProject?.title ?? (path.basename(approval.cwd) || approval.cwd),
+        cwd: approval.cwd,
+        isWorktree: false,
+        status: 'blocked',
+        currentAction: waitingAction,
+        contextUsagePct: 0,
+        dirtyFiles: [],
+        conflictWithSessionIds: [],
+        updatedAt: timestamp,
+      };
+      if (cachedProject?.repoRoot !== undefined) {
+        session.repoRoot = cachedProject.repoRoot;
+      }
+      if (cachedProject?.branch !== undefined) {
+        session.branch = cachedProject.branch;
+      }
+    }
+
+    this.db.runInTransaction(() => {
+      this.db.upsertSession(session);
+      this.db.upsertApproval(approval);
+      this.db.appendActivity(
+        session.id,
+        'APPROVAL_CREATED',
+        {
+          approvalId: approval.id,
+          toolName: approval.toolName,
+          cwd: approval.cwd,
+        },
+        timestamp,
+      );
+    });
+
+    this.sessions.set(session.id, session);
+    this.lastHeartbeatAt.delete(session.id);
+    this.approvals.set(approval.id, approval);
+
+    this.emit({ type: 'SESSION_UPSERT', payload: session });
+    this.emit({ type: 'APPROVAL_CREATED', payload: approval });
+
+    return { approval, session };
+  }
+
+  /**
+   * Transitions a pending approval to a resolved status, unblocks its session
+   * when no other pending approvals remain, persists in SQLite, and emits
+   * WS events.
+   */
+  resolveApproval(
+    id: string,
+    resolution: ResolveApprovalInput,
+  ): ResolveApprovalResult {
+    const parsedId = approvalIdSchema.safeParse(id);
+    if (!parsedId.success) {
+      return { ok: false, reason: 'not_found' };
+    }
+
+    const existing = this.approvals.get(parsedId.data);
+    if (!existing) {
+      return { ok: false, reason: 'not_found' };
+    }
+    if (existing.status !== 'pending') {
+      return { ok: false, reason: 'already_resolved' };
+    }
+
+    const resolvedStatus = resolvedApprovalStatusSchema.parse(
+      resolution.status,
+    );
+    const timestamp = this.now();
+
+    const resolvedApproval: ApprovalRequest = {
+      id: existing.id,
+      sessionId: existing.sessionId,
+      cwd: existing.cwd,
+      toolName: existing.toolName,
+      toolInput: structuredClone(existing.toolInput),
+      status: resolvedStatus,
+      createdAt: existing.createdAt,
+    };
+    if (resolution.reason !== undefined) {
+      resolvedApproval.reason = resolution.reason;
+    }
+
+    let nextPending: ApprovalRequest | undefined;
+    for (const candidate of this.approvals.values()) {
+      if (
+        candidate.id !== existing.id &&
+        candidate.sessionId === existing.sessionId &&
+        candidate.status === 'pending'
+      ) {
+        if (
+          nextPending === undefined ||
+          candidate.createdAt < nextPending.createdAt
+        ) {
+          nextPending = candidate;
+        }
+      }
+    }
+
+    const existingSession = this.sessions.get(existing.sessionId);
+    let updatedSession: SessionState | undefined;
+    if (existingSession?.status === 'blocked') {
+      if (nextPending !== undefined) {
+        updatedSession = {
+          ...existingSession,
+          dirtyFiles: [...existingSession.dirtyFiles],
+          conflictWithSessionIds: [...existingSession.conflictWithSessionIds],
+          status: 'blocked',
+          currentAction: `Waiting for approval: ${nextPending.toolName}`,
+          updatedAt: timestamp,
+        };
+      } else {
+        updatedSession = {
+          ...existingSession,
+          dirtyFiles: [...existingSession.dirtyFiles],
+          conflictWithSessionIds: [...existingSession.conflictWithSessionIds],
+          status: 'running',
+          currentAction: formatApprovalResolutionAction(resolvedApproval),
+          updatedAt: timestamp,
+        };
+      }
+    }
+
+    const activityPayload: Record<string, unknown> = {
+      approvalId: resolvedApproval.id,
+      status: resolvedApproval.status,
+      toolName: resolvedApproval.toolName,
+    };
+    if (resolvedApproval.reason !== undefined) {
+      activityPayload.reason = resolvedApproval.reason;
+    }
+
+    this.db.runInTransaction(() => {
+      this.db.upsertApproval(resolvedApproval);
+      if (updatedSession) {
+        this.db.upsertSession(updatedSession);
+      }
+      this.db.appendActivity(
+        resolvedApproval.sessionId,
+        'APPROVAL_RESOLVED',
+        activityPayload,
+        timestamp,
+      );
+    });
+
+    this.approvals.set(resolvedApproval.id, resolvedApproval);
+    if (updatedSession) {
+      this.sessions.set(updatedSession.id, updatedSession);
+      if (updatedSession.status === 'running') {
+        this.lastHeartbeatAt.set(updatedSession.id, timestamp);
+      } else {
+        this.lastHeartbeatAt.delete(updatedSession.id);
+      }
+    }
+
+    this.emit({ type: 'APPROVAL_RESOLVED', payload: resolvedApproval });
+    if (updatedSession) {
+      this.emit({ type: 'SESSION_UPSERT', payload: updatedSession });
+    }
+
+    return updatedSession
+      ? { ok: true, approval: resolvedApproval, session: updatedSession }
+      : { ok: true, approval: resolvedApproval };
   }
 
   /**

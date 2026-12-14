@@ -58,6 +58,7 @@ export interface DaemonServerOptions {
   projectsCachePath?: string;
   heartbeatIdleTimeoutMs?: number;
   watchdogIntervalMs?: number;
+  approvalTimeoutMs?: number;
   now?: () => number;
 }
 
