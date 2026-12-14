@@ -1,54 +1,8 @@
-import { type SessionState } from '@agy-deck/shared';
-import { GitBranch } from 'lucide-react';
-import { useMemo } from 'react';
 import { MissionControlView } from '../features/mission-control/MissionControlView.js';
+import { ReviewInboxView } from '../features/review-inbox/ReviewInboxView.js';
 import { useDashboardStore } from '../store/dashboard-store.js';
-import {
-  selectPendingApprovalCount,
-  selectReviewSessions,
-} from '../store/selectors.js';
+import { selectPendingApprovalCount } from '../store/selectors.js';
 import { ReposWorktreesView } from './repos/ReposWorktreesView.js';
-
-function SessionPreviewRow({
-  session,
-  onSelect,
-}: {
-  session: SessionState;
-  onSelect: (sessionId: string) => void;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={() => {
-        onSelect(session.id);
-      }}
-      className="flex w-full items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900/70 px-4 py-3 text-left transition hover:border-zinc-700 hover:bg-zinc-900"
-    >
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2">
-          <span className="truncate text-sm font-medium text-zinc-100">
-            {session.title || session.id}
-          </span>
-          <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
-            {session.status}
-          </span>
-        </div>
-        <div className="mt-1 truncate text-xs text-zinc-400">
-          {session.currentAction || session.cwd}
-        </div>
-      </div>
-      <div className="ml-4 flex shrink-0 items-center gap-3 text-xs text-zinc-400">
-        {session.branch !== undefined && (
-          <span className="inline-flex items-center gap-1 font-mono">
-            <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
-            {session.branch}
-          </span>
-        )}
-        <span className="font-mono">{session.dirtyFiles.length} dirty</span>
-      </div>
-    </button>
-  );
-}
 
 function MissionControlWorkspaceView() {
   const activeSessionCount = useDashboardStore(
@@ -79,46 +33,6 @@ function MissionControlWorkspaceView() {
   );
 }
 
-function ReviewInboxView() {
-  const sessions = useDashboardStore((state) => state.sessions);
-  const selectSession = useDashboardStore((state) => state.selectSession);
-
-  const reviewSessions = useMemo(
-    () => selectReviewSessions(sessions),
-    [sessions],
-  );
-
-  return (
-    <section aria-label="Review Inbox" className="space-y-4">
-      <div>
-        <h1 className="text-lg font-semibold text-zinc-100">Review Inbox</h1>
-        <p className="text-sm text-zinc-400">
-          {reviewSessions.length} session(s) with uncommitted changes ready for
-          review
-        </p>
-      </div>
-
-      {reviewSessions.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-center text-sm text-zinc-400">
-          No sessions currently have dirty files awaiting review.
-        </div>
-      ) : (
-        <div className="space-y-2">
-          {reviewSessions.map((session) => (
-            <SessionPreviewRow
-              key={session.id}
-              session={session}
-              onSelect={(id) => {
-                selectSession(id, 'diff');
-              }}
-            />
-          ))}
-        </div>
-      )}
-    </section>
-  );
-}
-
 /** Center workspace rendering the active dashboard view and error banner. */
 export function MainWorkspace() {
   const activeView = useDashboardStore((state) => state.activeView);
@@ -136,12 +50,17 @@ export function MainWorkspace() {
     }
   };
 
+  const mainClassName =
+    activeView === 'review-inbox'
+      ? 'flex min-w-0 flex-1 flex-col overflow-hidden bg-zinc-950/30 p-6'
+      : 'min-w-0 flex-1 overflow-y-auto bg-zinc-950/30 p-6';
+
   return (
-    <main className="min-w-0 flex-1 overflow-y-auto bg-zinc-950/30 p-6">
+    <main className={mainClassName}>
       {lastError !== null && (
         <div
           role="alert"
-          className="mb-4 flex items-center justify-between rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200"
+          className="mb-4 flex shrink-0 items-center justify-between rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-sm text-rose-200"
         >
           <span>{lastError}</span>
           <button

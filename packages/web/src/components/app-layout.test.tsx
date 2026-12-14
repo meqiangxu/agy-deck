@@ -157,7 +157,27 @@ describe('App 4-zone layout', () => {
     });
   });
 
-  it('renders empty and populated ReviewInboxView rows and opens diff inspector', () => {
+  it('renders empty and populated ReviewInboxView split-pane diff view', async () => {
+    const fetchMock = vi.fn<typeof globalThis.fetch>().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          sessionId: 's-review',
+          dirtyFiles: ['src/app.ts'],
+          diff: [
+            'diff --git a/src/app.ts b/src/app.ts',
+            '--- a/src/app.ts',
+            '+++ b/src/app.ts',
+            '@@ -1 +1 @@',
+            '-const a = 1;',
+            '+const a = 2;',
+          ].join('\n'),
+          untrackedFiles: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
     dashboardStore.getState().setActiveView('review-inbox');
     render(<App connectWs={false} showDevTools={false} />);
 
@@ -190,9 +210,9 @@ describe('App 4-zone layout', () => {
     expect(row.textContent).toContain('feat/review');
     expect(row.textContent).toContain('1 dirty');
 
-    fireEvent.click(row);
-    expect(dashboardStore.getState().selectedSessionId).toBe('s-review');
-    expect(dashboardStore.getState().inspectorTab).toBe('diff');
+    await waitFor(() => {
+      expect(screen.getByText('+const a = 2;')).toBeInTheDocument();
+    });
   });
 
   it('renders MainWorkspace lastError alert and dismisses it', () => {
