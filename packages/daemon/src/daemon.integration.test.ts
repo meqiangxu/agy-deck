@@ -1495,6 +1495,314 @@ describe('daemon integration', () => {
     reopenedDb.close();
   });
 
+  it('preserves probed repoRoot on worktree heartbeats during real Git probing', async () => {
+    const dir = createTempDir();
+    const mainRepo = path.join(dir, 'main-repo');
+    const worktreeRepo = path.join(dir, 'wt-feature');
+    fs.mkdirSync(mainRepo);
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test Author',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test Author',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    execFileSync('git', ['init', '-b', 'main'], { cwd: mainRepo, env: gitEnv });
+    fs.mkdirSync(path.join(mainRepo, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(mainRepo, 'src', 'shared.ts'),
+      'export const v = 1;\n',
+    );
+    execFileSync('git', ['add', '.'], { cwd: mainRepo, env: gitEnv });
+    execFileSync('git', ['commit', '-m', 'init'], {
+      cwd: mainRepo,
+      env: gitEnv,
+    });
+    execFileSync('git', ['worktree', 'add', '-b', 'feat/wt', worktreeRepo], {
+      cwd: mainRepo,
+      env: gitEnv,
+    });
+
+    fs.writeFileSync(
+      path.join(mainRepo, 'src', 'shared.ts'),
+      'export const v = 2;\n',
+    );
+    fs.writeFileSync(
+      path.join(worktreeRepo, 'src', 'shared.ts'),
+      'export const v = 3;\n',
+    );
+    const canonicalMain = fs.realpathSync(mainRepo);
+
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+      gitProbeIntervalMs: 50,
+      gitProbeDebounceMs: 10,
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    for (const payload of [
+      { id: 'sess-main', cwd: mainRepo },
+      { id: 'sess-wt', cwd: worktreeRepo },
+    ]) {
+      const res = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      expect(res.status).toBe(200);
+    }
+
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-wt' &&
+        event.payload.conflictWithSessionIds.includes('sess-main'),
+    );
+
+    const hbRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'sess-wt',
+        cwd: worktreeRepo,
+        repoRoot: worktreeRepo,
+        status: 'running',
+      }),
+    });
+    expect(hbRes.status).toBe(200);
+    const hbBody = ingestStatusResponseSchema.parse(await hbRes.json());
+    expect(hbBody.session.repoRoot).toBe(canonicalMain);
+    expect(hbBody.session.conflictWithSessionIds).toContain('sess-main');
+    expect(
+      server.store.getSession('sess-main')?.conflictWithSessionIds,
+    ).toContain('sess-wt');
+  });
+
+  it('keeps session blocked on running heartbeat while /api/approvals/wait is suspended', async () => {
+    const dir = createTempDir();
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const waitPromise = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-wait-hb',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: { command: 'pnpm test' },
+      }),
+    });
+
+    const created = approvalCreatedEventSchema.parse(
+      await nextEvent((event) => event.type === 'APPROVAL_CREATED'),
+    );
+
+    const hbRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'sess-wait-hb',
+        cwd: '/workspace/app',
+        status: 'running',
+        contextUsagePct: 55,
+      }),
+    });
+    expect(hbRes.status).toBe(200);
+    const hbBody = ingestStatusResponseSchema.parse(await hbRes.json());
+    expect(hbBody.session.status).toBe('blocked');
+    expect(hbBody.session.contextUsagePct).toBe(55);
+
+    const decideRes = await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(created.payload.id)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    expect(decideRes.status).toBe(200);
+    const waitRes = await waitPromise;
+    expect(waitRes.status).toBe(200);
+
+    const resolvedSession = server.store.getSession('sess-wait-hb');
+    expect(resolvedSession?.status).toBe('running');
+    expect(resolvedSession?.currentAction).toBe(
+      'Approval approved: run_command',
+    );
+  });
+
+  it('triggers Git probe and restores conflicts when /api/approvals/wait creates or unarchives a session', async () => {
+    const dir = createTempDir();
+    const repoDir = path.join(dir, 'repo');
+    fs.mkdirSync(repoDir);
+
+    const gitEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test Author',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test Author',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    };
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, env: gitEnv });
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'shared.ts'),
+      'export const v = 1;\n',
+    );
+    execFileSync('git', ['add', '.'], { cwd: repoDir, env: gitEnv });
+    execFileSync('git', ['commit', '-m', 'init'], {
+      cwd: repoDir,
+      env: gitEnv,
+    });
+    fs.writeFileSync(
+      path.join(repoDir, 'src', 'shared.ts'),
+      'export const v = 2;\n',
+    );
+    const canonicalRepo = fs.realpathSync(repoDir);
+
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+      gitProbeIntervalMs: 60_000,
+      gitProbeDebounceMs: 10,
+    });
+    ctx.servers.push(server);
+    const info = await server.start();
+
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    // Open approval on brand-new session without prior /api/ingest/status.
+    const wait1 = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-approval-git',
+        cwd: repoDir,
+        toolName: 'run_command',
+        toolInput: { command: 'git status' },
+      }),
+    });
+    const created1 = approvalCreatedEventSchema.parse(
+      await nextEvent((event) => event.type === 'APPROVAL_CREATED'),
+    );
+
+    const probedEvent = sessionUpsertEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'SESSION_UPSERT' &&
+          event.payload.id === 'sess-approval-git' &&
+          event.payload.dirtyFiles.includes('src/shared.ts'),
+      ),
+    );
+    expect(probedEvent.payload.repoRoot).toBe(canonicalRepo);
+    expect(probedEvent.payload.branch).toBe('main');
+
+    await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(created1.payload.id)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    await wait1;
+
+    // Pair with a conflicting peer, archive sess-approval-git, then re-open
+    // via approval.
+    const peerRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'sess-peer',
+        cwd: repoDir,
+        dirtyFiles: ['src/shared.ts'],
+      }),
+    });
+    expect(peerRes.status).toBe(200);
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-peer' &&
+        event.payload.conflictWithSessionIds.includes('sess-approval-git'),
+    );
+
+    const archiveRes = await fetch(
+      `${info.baseUrl}${getSessionArchivePath('sess-approval-git')}`,
+      { method: 'POST' },
+    );
+    expect(archiveRes.status).toBe(200);
+    await nextEvent(
+      (event) =>
+        event.type === 'SESSION_UPSERT' &&
+        event.payload.id === 'sess-peer' &&
+        event.payload.conflictWithSessionIds.length === 0,
+    );
+
+    const wait2 = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-approval-git',
+        cwd: repoDir,
+        toolName: 'write_file',
+        toolInput: { path: 'src/shared.ts' },
+      }),
+    });
+    const created2 = approvalCreatedEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'APPROVAL_CREATED' &&
+          event.payload.id !== created1.payload.id,
+      ),
+    );
+
+    const restoredPeer = sessionUpsertEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'SESSION_UPSERT' &&
+          event.payload.id === 'sess-peer' &&
+          event.payload.conflictWithSessionIds.includes('sess-approval-git'),
+      ),
+    );
+    expect(restoredPeer.payload.conflictWithSessionIds).toEqual([
+      'sess-approval-git',
+    ]);
+    expect(
+      server.store.getSession('sess-approval-git')?.conflictWithSessionIds,
+    ).toEqual(['sess-peer']);
+
+    await fetch(
+      `${info.baseUrl}${getApprovalDecidePath(created2.payload.id)}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    await wait2;
+  });
+
   it('configures ApprovalQueue timeout from AGY_DECK_APPROVAL_TIMEOUT_MS', async () => {
     const dir = createTempDir();
     const dbPath = path.join(dir, 'daemon.db');
