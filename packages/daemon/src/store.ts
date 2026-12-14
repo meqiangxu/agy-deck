@@ -201,8 +201,12 @@ export class DaemonStore {
       });
     }
 
-    for (const approval of this.db.listApprovals()) {
-      if (!this.approvals.has(approval.id)) {
+    for (const approval of this.db.normalizeLegacyApprovals()) {
+      const existing = this.approvals.get(approval.id);
+      if (
+        existing === undefined ||
+        (existing.status === 'pending' && approval.status !== 'pending')
+      ) {
         this.approvals.set(approval.id, approval);
       }
     }
