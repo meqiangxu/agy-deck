@@ -14,6 +14,12 @@ import {
   fetchSessions,
 } from '../api/client.js';
 import { type MissionControlGroupBy } from '../features/mission-control/mission-control-utils.js';
+import {
+  DEFAULT_MAX_ACTIVITY_ENTRIES,
+  type SessionActivityEntry,
+  appendSessionActivity,
+  createReplyActivityEntry,
+} from '../lib/activity-feed.js';
 
 /** WebSocket connection status for the daemon feed. */
 export type ConnectionStatus = 'connected' | 'connecting' | 'disconnected';
@@ -36,6 +42,7 @@ export interface DashboardCounts {
 export interface DashboardState {
   sessions: Record<string, SessionState>;
   approvals: Record<string, ApprovalRequest>;
+  activityBySessionId: Record<string, SessionActivityEntry[]>;
   connectionStatus: ConnectionStatus;
   hasHydrated: boolean;
   lastError: string | null;
@@ -60,8 +67,14 @@ export interface DashboardActions {
   setLastError: (error: string | null) => void;
   setActiveView: (view: DashboardView) => void;
   selectSession: (sessionId: string | null, tab?: InspectorTab) => void;
+  openInspector: (sessionId: string, tab?: InspectorTab) => void;
   setInspectorTab: (tab: InspectorTab) => void;
   closeInspector: () => void;
+  recordQuickReply: (
+    sessionId: string,
+    message: string,
+    timestamp: number,
+  ) => void;
   setNewSessionModalOpen: (open: boolean) => void;
   setMissionControlGroupBy: (mode: MissionControlGroupBy) => void;
   setShowArchivedSessions: (show: boolean) => void;
@@ -80,6 +93,7 @@ function createInitialState(): DashboardState {
   return {
     sessions: {},
     approvals: {},
+    activityBySessionId: {},
     connectionStatus: 'disconnected',
     hasHydrated: false,
     lastError: null,
@@ -144,6 +158,20 @@ function buildHydratedState(
 ): Partial<DashboardState> {
   const nextSessions = indexById(snapshot.sessions);
   const nextApprovals = indexById(snapshot.approvals);
+  const nextActivity: Record<string, SessionActivityEntry[]> = {
+    ...state.activityBySessionId,
+  };
+
+  for (const session of snapshot.sessions) {
+    const prevSession = state.sessions[session.id];
+    const existingLog = nextActivity[session.id] ?? [];
+    nextActivity[session.id] = appendSessionActivity(
+      existingLog,
+      prevSession,
+      session,
+    );
+  }
+
   const selectedExists =
     state.selectedSessionId !== null &&
     Object.hasOwn(nextSessions, state.selectedSessionId);
@@ -151,6 +179,7 @@ function buildHydratedState(
   return {
     sessions: nextSessions,
     approvals: nextApprovals,
+    activityBySessionId: nextActivity,
     hasHydrated: true,
     lastError: null,
     selectedSessionId: selectedExists ? state.selectedSessionId : null,
@@ -188,16 +217,29 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
         }
         case 'SESSION_UPSERT': {
           const session = event.payload;
-          set((state) => ({
-            sessions: {
-              ...state.sessions,
-              [session.id]: session,
-            },
-            archiveErrors:
-              session.status === 'archived'
-                ? omitKey(state.archiveErrors, session.id)
-                : state.archiveErrors,
-          }));
+          set((state) => {
+            const prevSession = state.sessions[session.id];
+            const existingLog = state.activityBySessionId[session.id] ?? [];
+            const updatedLog = appendSessionActivity(
+              existingLog,
+              prevSession,
+              session,
+            );
+            return {
+              sessions: {
+                ...state.sessions,
+                [session.id]: session,
+              },
+              activityBySessionId: {
+                ...state.activityBySessionId,
+                [session.id]: updatedLog,
+              },
+              archiveErrors:
+                session.status === 'archived'
+                  ? omitKey(state.archiveErrors, session.id)
+                  : state.archiveErrors,
+            };
+          });
           break;
         }
         case 'APPROVAL_CREATED': {
@@ -256,12 +298,38 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
       }));
     },
 
+    openInspector: (sessionId, tab = 'activity') => {
+      set({
+        selectedSessionId: sessionId,
+        inspectorTab: tab,
+      });
+    },
+
     setInspectorTab: (inspectorTab) => {
       set({ inspectorTab });
     },
 
     closeInspector: () => {
       set({ selectedSessionId: null });
+    },
+
+    recordQuickReply: (sessionId, message, timestamp) => {
+      set((state) => {
+        const existing = state.activityBySessionId[sessionId] ?? [];
+        const entry = createReplyActivityEntry(sessionId, message, timestamp);
+        const combined = [...existing, entry];
+        const bounded =
+          combined.length > DEFAULT_MAX_ACTIVITY_ENTRIES
+            ? combined.slice(combined.length - DEFAULT_MAX_ACTIVITY_ENTRIES)
+            : combined;
+
+        return {
+          activityBySessionId: {
+            ...state.activityBySessionId,
+            [sessionId]: bounded,
+          },
+        };
+      });
     },
 
     setNewSessionModalOpen: (isNewSessionModalOpen) => {

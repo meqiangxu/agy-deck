@@ -8,6 +8,7 @@ import {
   selectPendingApprovals,
   selectReviewSessions,
 } from '../store/selectors.js';
+import { ReposWorktreesView } from './repos/ReposWorktreesView.js';
 
 function SessionPreviewRow({
   session,
@@ -112,48 +113,6 @@ function ReviewInboxView() {
               session={session}
               onSelect={(id) => {
                 selectSession(id, 'diff');
-              }}
-            />
-          ))}
-        </div>
-      )}
-    </section>
-  );
-}
-
-function ReposWorktreesView() {
-  const sessions = useDashboardStore((state) => state.sessions);
-  const selectSession = useDashboardStore((state) => state.selectSession);
-
-  const orderedSessions = useMemo(
-    () => selectOrderedSessions(sessions),
-    [sessions],
-  );
-
-  return (
-    <section aria-label="Repos & Worktrees" className="space-y-4">
-      <div>
-        <h1 className="text-lg font-semibold text-zinc-100">
-          Repos &amp; Worktrees
-        </h1>
-        <p className="text-sm text-zinc-400">
-          Repository and worktree topology across {orderedSessions.length}{' '}
-          session(s)
-        </p>
-      </div>
-
-      {orderedSessions.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-900/40 p-8 text-center text-sm text-zinc-400">
-          No repositories or worktrees detected yet.
-        </div>
-      ) : (
-        <div className="space-y-2">
-          {orderedSessions.map((session) => (
-            <SessionPreviewRow
-              key={session.id}
-              session={session}
-              onSelect={(id) => {
-                selectSession(id);
               }}
             />
           ))}

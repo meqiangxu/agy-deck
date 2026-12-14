@@ -1,8 +1,8 @@
-import { InspectorDrawer } from './components/InspectorDrawer.js';
 import { MainWorkspace } from './components/MainWorkspace.js';
 import { NewSessionModal } from './components/NewSessionModal.js';
 import { SidebarNav } from './components/SidebarNav.js';
 import { TopBar } from './components/TopBar.js';
+import { InspectorDrawer } from './components/inspector/InspectorDrawer.js';
 import { useDaemonConnection } from './ws/use-daemon-connection.js';
 
 /** Props for {@link App}. */

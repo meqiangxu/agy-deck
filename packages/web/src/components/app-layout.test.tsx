@@ -109,11 +109,11 @@ describe('App 4-zone layout', () => {
 
     // Open New Session modal on top of drawer
     fireEvent.click(screen.getByRole('button', { name: /\+ New Session/i }));
-    expect(screen.getByRole('dialog')).toBeDefined();
+    expect(screen.getByRole('dialog', { name: 'New Session' })).toBeDefined();
 
     // First Escape closes modal only, keeping drawer open
     fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'New Session' })).toBeNull();
     expect(screen.getByLabelText('Session Inspector')).toBeDefined();
 
     // Second Escape closes inspector drawer

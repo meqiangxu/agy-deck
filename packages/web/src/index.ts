@@ -10,6 +10,37 @@ export {
   type DaemonApiClientOptions,
 } from './api/client.js';
 export {
+  StatusBadge,
+  type StatusBadgeProps,
+} from './components/common/StatusBadge.js';
+export {
+  CodeDiffTab,
+  type CodeDiffTabProps,
+  type SessionDiffFetcher,
+} from './components/inspector/CodeDiffTab.js';
+export {
+  InspectorDrawer,
+  type InspectorDrawerProps,
+} from './components/inspector/InspectorDrawer.js';
+export {
+  InspectorHeader,
+  type InspectorHeaderProps,
+} from './components/inspector/InspectorHeader.js';
+export {
+  LiveActivityTab,
+  type LiveActivityTabProps,
+} from './components/inspector/LiveActivityTab.js';
+export {
+  QuickReplyTab,
+  type QuickReplyTabProps,
+  type SessionReplySender,
+} from './components/inspector/QuickReplyTab.js';
+export {
+  RepoGroupCard,
+  type RepoGroupCardProps,
+} from './components/repos/RepoGroupCard.js';
+export { ReposWorktreesView } from './components/repos/ReposWorktreesView.js';
+export {
   getDefaultApiBaseUrl,
   getDefaultWsUrl,
   resolveApiBaseUrl,
@@ -57,6 +88,35 @@ export {
   isEditableKeyboardTarget,
   resolveConflictPeerTitles,
 } from './features/mission-control/mission-control-utils.js';
+export {
+  DEFAULT_MAX_ACTIVITY_ENTRIES,
+  type SessionActivityEntry,
+  type TimelineFilter,
+  type TimelineItem,
+  appendSessionActivity,
+  buildSessionTimeline,
+  createReplyActivityEntry,
+  formatToolInputSummary,
+} from './lib/activity-feed.js';
+export {
+  type BuildRepoWorktreeOptions,
+  type NonGitDirectoryGroup,
+  type OverlappingFileInfo,
+  type RepoGroup,
+  type RepoWorktreeViewModel,
+  type WorktreeGroup,
+  buildRepoWorktreeModel,
+  findSessionForDirtyFile,
+  getSessionConflictingFiles,
+  normalizePosixPath,
+  normalizeSessionDirtyFileKey,
+} from './lib/repo-grouping.js';
+export {
+  type SessionActionRequestOptions,
+  SessionEndpointError,
+  fetchSessionDiff,
+  postSessionReply,
+} from './lib/session-actions-api.js';
 export {
   createDashboardStore,
   dashboardStore,
