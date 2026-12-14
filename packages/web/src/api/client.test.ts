@@ -7,6 +7,7 @@ import {
   decideApproval,
   fetchSessionDiff,
   fetchSessions,
+  isRouteUnavailableError,
   postSessionHandoff,
   postSessionReply,
   seedMockData,
@@ -646,5 +647,55 @@ describe('standalone session action helpers', () => {
       code: 'LAUNCH_FAILED',
       message: 'agy binary not found',
     });
+  });
+
+  it('classifies route-unavailable vs missing-session errors accurately', () => {
+    expect(
+      isRouteUnavailableError(new DaemonApiError('Not implemented', 501)),
+    ).toBe(true);
+    expect(
+      isRouteUnavailableError(
+        new DaemonApiError('Unimplemented', 501, 'NOT_IMPLEMENTED'),
+      ),
+    ).toBe(true);
+    expect(isRouteUnavailableError(new DaemonApiError('Not found', 404))).toBe(
+      true,
+    );
+    expect(isRouteUnavailableError(new DaemonApiError('Not Found', 404))).toBe(
+      true,
+    );
+    expect(isRouteUnavailableError(new DaemonApiError('HTTP 404', 404))).toBe(
+      true,
+    );
+    expect(
+      isRouteUnavailableError(
+        new DaemonApiError('Not found', 404, 'NOT_FOUND'),
+      ),
+    ).toBe(true);
+    expect(
+      isRouteUnavailableError(
+        new DaemonApiError('Custom message', 404, 'ROUTE_NOT_FOUND'),
+      ),
+    ).toBe(true);
+
+    expect(
+      isRouteUnavailableError(
+        new DaemonApiError('Not found', 404, 'SESSION_NOT_FOUND'),
+      ),
+    ).toBe(false);
+    expect(
+      isRouteUnavailableError(
+        new DaemonApiError('Session "s-1" not found', 404, 'NOT_FOUND'),
+      ),
+    ).toBe(false);
+    expect(
+      isRouteUnavailableError(
+        new DaemonApiError('Approval not found', 404, 'APPROVAL_NOT_FOUND'),
+      ),
+    ).toBe(false);
+    expect(
+      isRouteUnavailableError(new DaemonApiError('Bad Gateway', 502)),
+    ).toBe(false);
+    expect(isRouteUnavailableError(new Error('Not found'))).toBe(false);
   });
 });

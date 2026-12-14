@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   API_ROUTES,
   apiErrorResponseSchema,
+  approvalWaitResponseSchema,
   createSessionResponseSchema,
   getApprovalDecidePath,
   getSessionArchivePath,
@@ -644,5 +645,302 @@ describe('createApp', () => {
     } finally {
       fs.rmSync(cwd, { recursive: true, force: true });
     }
+  });
+
+  it('emits SESSION_NOT_FOUND for missing sessions and preserves NOT_FOUND elsewhere', async () => {
+    const { app } = createTestApp();
+
+    const diffRes = await app.request(getSessionDiffPath('missing-sess'));
+    expect(diffRes.status).toBe(404);
+    expect(apiErrorResponseSchema.parse(await diffRes.json()).code).toBe(
+      'SESSION_NOT_FOUND',
+    );
+
+    const replyRes = await app.request(getSessionReplyPath('missing-sess'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'hi' }),
+    });
+    expect(replyRes.status).toBe(404);
+    expect(apiErrorResponseSchema.parse(await replyRes.json()).code).toBe(
+      'SESSION_NOT_FOUND',
+    );
+
+    const handoffRes = await app.request(
+      getSessionHandoffPath('missing-sess'),
+      { method: 'POST' },
+    );
+    expect(handoffRes.status).toBe(404);
+    expect(apiErrorResponseSchema.parse(await handoffRes.json()).code).toBe(
+      'SESSION_NOT_FOUND',
+    );
+
+    const archiveRes = await app.request(
+      getSessionArchivePath('missing-sess'),
+      { method: 'POST' },
+    );
+    expect(archiveRes.status).toBe(404);
+    expect(apiErrorResponseSchema.parse(await archiveRes.json()).code).toBe(
+      'SESSION_NOT_FOUND',
+    );
+
+    const decideRes = await app.request(
+      getApprovalDecidePath('99999999-9999-4999-8999-999999999999'),
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    expect(decideRes.status).toBe(404);
+    expect(apiErrorResponseSchema.parse(await decideRes.json()).code).toBe(
+      'NOT_FOUND',
+    );
+  });
+
+  it('settles active and store-only approvals on archive and archived status ingest', async () => {
+    const db = new DaemonDatabase(':memory:');
+    openDbs.push(db);
+    const store = new DaemonStore({ db, now: () => 5_000 });
+    const ids = [
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222',
+    ];
+    const approvalQueue = new ApprovalQueue({
+      store,
+      generateId: () => ids.shift() ?? '33333333-3333-4333-8333-333333333333',
+    });
+    const app = createApp(store, approvalQueue);
+
+    const waitResPromise = app.request(API_ROUTES.approvalsWait, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-arch',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: { command: 'pnpm test' },
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(approvalQueue.getPendingCount()).toBe(1);
+    });
+    const storeOnlyId = '44444444-4444-4444-8444-444444444444';
+    store.createPendingApproval({
+      id: storeOnlyId,
+      sessionId: 'sess-arch',
+      cwd: '/workspace/app',
+      toolName: 'write_file',
+      toolInput: { path: 'a.ts' },
+    });
+
+    const archiveRes = await app.request(getSessionArchivePath('sess-arch'), {
+      method: 'POST',
+    });
+    expect(archiveRes.status).toBe(200);
+
+    const waitRes = await waitResPromise;
+    expect(waitRes.status).toBe(200);
+    expect(approvalWaitResponseSchema.parse(await waitRes.json())).toEqual({
+      approvalId: '11111111-1111-4111-8111-111111111111',
+      status: 'rejected',
+      decision: 'deny',
+      reason: 'Session archived',
+    });
+
+    expect(store.getSession('sess-arch')?.status).toBe('archived');
+    expect(store.hasPendingApproval('sess-arch')).toBe(false);
+    expect(store.getApproval(storeOnlyId)?.status).toBe('rejected');
+
+    const lateDecide = await app.request(
+      getApprovalDecidePath('11111111-1111-4111-8111-111111111111'),
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'allow' }),
+      },
+    );
+    expect(lateDecide.status).toBe(409);
+    expect(apiErrorResponseSchema.parse(await lateDecide.json()).code).toBe(
+      'CONFLICT',
+    );
+
+    // Settles approvals when POST /api/ingest/status transitions to archived
+    const ingestWaitPromise = app.request(API_ROUTES.approvalsWait, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-ingest-arch',
+        cwd: '/workspace/app',
+        toolName: 'run_command',
+        toolInput: {},
+      }),
+    });
+    await vi.waitFor(() => {
+      expect(approvalQueue.getPendingCount()).toBe(1);
+    });
+
+    const ingestArchRes = await app.request(API_ROUTES.ingestStatus, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id: 'sess-ingest-arch',
+        cwd: '/workspace/app',
+        status: 'archived',
+      }),
+    });
+    expect(ingestArchRes.status).toBe(200);
+
+    const ingestWaitRes = await ingestWaitPromise;
+    expect(ingestWaitRes.status).toBe(200);
+    expect(
+      approvalWaitResponseSchema.parse(await ingestWaitRes.json()),
+    ).toEqual({
+      approvalId: '22222222-2222-4222-8222-222222222222',
+      status: 'rejected',
+      decision: 'deny',
+      reason: 'Session archived',
+    });
+    expect(store.hasPendingApproval('sess-ingest-arch')).toBe(false);
+  });
+
+  it('rejects /reply and /handoff on archived sessions with 409 SESSION_ARCHIVED', async () => {
+    const agyExecutor = new AgyExecutor();
+    const replySpy = vi.spyOn(agyExecutor, 'reply');
+    const handoffSpy = vi.spyOn(agyExecutor, 'handoff');
+    const { app, store } = createTestApp({ agyExecutor });
+
+    store.ingestStatus({
+      id: 'sess-dead',
+      cwd: '/workspace/app',
+      status: 'archived',
+    });
+
+    const replyRes = await app.request(getSessionReplyPath('sess-dead'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'hello' }),
+    });
+    expect(replyRes.status).toBe(409);
+    expect(apiErrorResponseSchema.parse(await replyRes.json()).code).toBe(
+      'SESSION_ARCHIVED',
+    );
+
+    const handoffRes = await app.request(getSessionHandoffPath('sess-dead'), {
+      method: 'POST',
+    });
+    expect(handoffRes.status).toBe(409);
+    expect(apiErrorResponseSchema.parse(await handoffRes.json()).code).toBe(
+      'SESSION_ARCHIVED',
+    );
+
+    expect(replySpy).not.toHaveBeenCalled();
+    expect(handoffSpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces per-session SESSION_BUSY mutual exclusion across /reply and /handoff', async () => {
+    const agyExecutor = new AgyExecutor();
+    const { app, store } = createTestApp({ agyExecutor });
+
+    store.ingestStatus({
+      id: 'sess-1',
+      cwd: '/workspace/app',
+      status: 'idle',
+    });
+    store.ingestStatus({
+      id: 'sess-2',
+      cwd: '/workspace/app',
+      status: 'idle',
+    });
+
+    let resolveFirstReply!: (value: { output: string }) => void;
+    const firstReplyPromise = new Promise<{ output: string }>((resolve) => {
+      resolveFirstReply = resolve;
+    });
+
+    const replySpy = vi
+      .spyOn(agyExecutor, 'reply')
+      .mockReturnValueOnce(firstReplyPromise)
+      .mockResolvedValueOnce({ output: 'other-session-ok' });
+
+    const inFlightReply = app.request(getSessionReplyPath('sess-1'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'first' }),
+    });
+    await Promise.resolve();
+
+    // Concurrent reply on same session -> 409 SESSION_BUSY
+    const busyReply = await app.request(getSessionReplyPath('sess-1'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'second' }),
+    });
+    expect(busyReply.status).toBe(409);
+    expect(apiErrorResponseSchema.parse(await busyReply.json()).code).toBe(
+      'SESSION_BUSY',
+    );
+
+    // Concurrent handoff on same session -> 409 SESSION_BUSY
+    const busyHandoff = await app.request(getSessionHandoffPath('sess-1'), {
+      method: 'POST',
+    });
+    expect(busyHandoff.status).toBe(409);
+    expect(apiErrorResponseSchema.parse(await busyHandoff.json()).code).toBe(
+      'SESSION_BUSY',
+    );
+
+    // Concurrent reply on different session -> 200 OK
+    const otherSessionRes = await app.request(getSessionReplyPath('sess-2'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ message: 'parallel' }),
+    });
+    expect(otherSessionRes.status).toBe(200);
+
+    resolveFirstReply({ output: 'done' });
+    expect((await inFlightReply).status).toBe(200);
+    expect(replySpy).toHaveBeenCalledTimes(2);
+
+    // Concurrent handoff + handoff and lock release on rejection
+    let rejectFirstHandoff!: (err: Error) => void;
+    const firstHandoffPromise = new Promise<{
+      childSessionId: string;
+      targetCwd: string;
+      summary: string;
+    }>((_, reject) => {
+      rejectFirstHandoff = reject;
+    });
+
+    vi.spyOn(agyExecutor, 'handoff')
+      .mockReturnValueOnce(firstHandoffPromise)
+      .mockResolvedValueOnce({
+        childSessionId: 'child-2',
+        targetCwd: '/workspace/app',
+        summary: 'recovered',
+      });
+
+    const inFlightHandoff = app.request(getSessionHandoffPath('sess-1'), {
+      method: 'POST',
+    });
+    await Promise.resolve();
+
+    const busyHandoff2 = await app.request(getSessionHandoffPath('sess-1'), {
+      method: 'POST',
+    });
+    expect(busyHandoff2.status).toBe(409);
+    expect(apiErrorResponseSchema.parse(await busyHandoff2.json()).code).toBe(
+      'SESSION_BUSY',
+    );
+
+    rejectFirstHandoff(new AgyExecutorError('AGY_EXEC_ERROR', 'failed'));
+    expect((await inFlightHandoff).status).toBe(502);
+
+    // Lock was released after error, so subsequent handoff succeeds
+    const retryHandoff = await app.request(getSessionHandoffPath('sess-1'), {
+      method: 'POST',
+    });
+    expect(retryHandoff.status).toBe(200);
   });
 });

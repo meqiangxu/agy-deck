@@ -12,8 +12,8 @@ import {
 } from 'lucide-react';
 import { type SubmitEvent, useEffect, useRef, useState } from 'react';
 import {
-  DaemonApiError,
   type SessionActionRequestOptions,
+  isRouteUnavailableError,
   postSessionHandoff,
 } from '../api/client.js';
 import { ContextUsageBar } from '../features/mission-control/ContextUsageBar.js';
@@ -39,15 +39,8 @@ interface HandoffModalContentProps {
 }
 
 function formatHandoffError(error: unknown): string {
-  if (error instanceof DaemonApiError) {
-    const isRouteUnavailable =
-      error.status === 501 ||
-      (error.status === 404 &&
-        error.message.trim().toLowerCase() === 'not found');
-    if (isRouteUnavailable) {
-      return 'Handoff endpoint is not available yet on the daemon.';
-    }
-    return error.message;
+  if (isRouteUnavailableError(error)) {
+    return 'Handoff endpoint is not available yet on the daemon.';
   }
   if (error instanceof Error && error.message.trim().length > 0) {
     return error.message;

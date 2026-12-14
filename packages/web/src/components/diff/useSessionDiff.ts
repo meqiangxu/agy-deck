@@ -1,7 +1,8 @@
 import { type SessionDiffResponse, type SessionState } from '@agy-deck/shared';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DaemonApiError, fetchSessionDiff } from '../../api/client.js';
+import { fetchSessionDiff, isRouteUnavailableError } from '../../api/client.js';
 import { getSessionConflictingFiles } from '../../lib/repo-grouping.js';
+import { useDashboardStore } from '../../store/dashboard-store.js';
 
 /** Signature for fetching a session's diff (injectable for tests). */
 export type SessionDiffFetcher = (
@@ -34,6 +35,7 @@ export interface UseSessionDiffOptions {
   readonly session: SessionState;
   readonly allSessions: readonly SessionState[];
   readonly diffFetcher?: SessionDiffFetcher;
+  readonly refreshTrigger?: number | string;
 }
 
 /** Return value from {@link useSessionDiff}. */
@@ -53,11 +55,15 @@ export function useSessionDiff({
   session,
   allSessions,
   diffFetcher = fetchSessionDiff,
+  refreshTrigger,
 }: UseSessionDiffOptions): UseSessionDiffResult {
   const [rawDiffState, setRawDiffState] = useState<DiffLoadState>({
     status: 'idle',
   });
   const abortRef = useRef<AbortController | null>(null);
+  const replyRevision = useDashboardStore(
+    (state) => state.replyRevisionBySessionId[session.id] ?? 0,
+  );
 
   const diffState: DiffLoadState = useMemo(() => {
     if (
@@ -81,6 +87,11 @@ export function useSessionDiff({
   );
   const dirtyFilesKey = sessionDirtyFiles.join('\0');
 
+  const isGitBacked =
+    session.repoRoot !== undefined && session.repoRoot.trim().length > 0;
+  const isActiveSession = session.status !== 'archived';
+  const shouldAutoFetch =
+    sessionDirtyFiles.length > 0 || isGitBacked || isActiveSession;
   const displayedDirtyFiles = useMemo(() => {
     if (diffState.status === 'loaded') {
       return diffState.data.dirtyFiles.filter((file) => file.trim().length > 0);
@@ -116,11 +127,7 @@ export function useSessionDiff({
       if (controller.signal.aborted) {
         return;
       }
-      if (
-        error instanceof DaemonApiError &&
-        error.isUnavailable &&
-        !(error.status === 404 && error.code === 'SESSION_NOT_FOUND')
-      ) {
+      if (isRouteUnavailableError(error)) {
         setRawDiffState({
           status: 'unavailable',
           sessionId: session.id,
@@ -135,7 +142,7 @@ export function useSessionDiff({
   }, [diffFetcher, session.id]);
 
   useEffect(() => {
-    if (dirtyFilesKey.length === 0) {
+    if (!shouldAutoFetch) {
       abortRef.current?.abort();
       setRawDiffState({ status: 'idle' });
       return () => {
@@ -147,11 +154,18 @@ export function useSessionDiff({
     return () => {
       abortRef.current?.abort();
     };
-  }, [session.id, dirtyFilesKey, refresh]);
+  }, [
+    session.id,
+    dirtyFilesKey,
+    shouldAutoFetch,
+    replyRevision,
+    refreshTrigger,
+    refresh,
+  ]);
 
   const showCleanBanner =
     displayedDirtyFiles.length === 0 &&
-    (diffState.status === 'idle' ||
+    ((diffState.status === 'idle' && !shouldAutoFetch) ||
       (diffState.status === 'loaded' &&
         diffState.data.diff.trim().length === 0 &&
         diffState.data.untrackedFiles.length === 0));

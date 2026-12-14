@@ -237,7 +237,7 @@ describe('daemon integration', () => {
     expect(missingArchiveRes.status).toBe(404);
     expect(
       apiErrorResponseSchema.parse(await missingArchiveRes.json()).code,
-    ).toBe('NOT_FOUND');
+    ).toBe('SESSION_NOT_FOUND');
 
     const badWsUrl = info.wsUrl.replace(/\/ws$/, '/invalid-ws');
     await expect(
@@ -2483,5 +2483,108 @@ describe('daemon integration', () => {
     expect(snapshot.sessions).toHaveLength(1);
     expect(snapshot.sessions[0]?.id).toBe('launched-corr-1');
     expect(snapshot.sessions[0]?.currentAction).toBe('Running correlated step');
+  });
+
+  it('settles long-polling approval wait and rejects subsequent reply when session is archived', async () => {
+    const dir = createTempDir();
+    const dbPath = path.join(dir, 'daemon.sqlite');
+    const server = createDaemonServer({
+      port: 0,
+      dbPath,
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+      watchdogIntervalMs: 60_000,
+      gitProbeIntervalMs: 60_000,
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((event) => event.type === 'INIT_STATE');
+
+    const waitPromise = fetch(`${info.baseUrl}${API_ROUTES.approvalsWait}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'sess-archive-ws',
+        cwd: dir,
+        toolName: 'run_command',
+        toolInput: { command: 'pnpm test' },
+        timeoutMs: 30_000,
+      }),
+    });
+
+    const createdEvent = approvalCreatedEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'APPROVAL_CREATED' &&
+          event.payload.sessionId === 'sess-archive-ws',
+      ),
+    );
+    const approvalId = createdEvent.payload.id;
+
+    const archiveRes = await fetch(
+      `${info.baseUrl}${getSessionArchivePath('sess-archive-ws')}`,
+      { method: 'POST' },
+    );
+    expect(archiveRes.status).toBe(200);
+    const archiveBody = sessionArchiveResponseSchema.parse(
+      await archiveRes.json(),
+    );
+    expect(archiveBody.session.status).toBe('archived');
+
+    const waitRes = await waitPromise;
+    expect(waitRes.status).toBe(200);
+    expect(approvalWaitResponseSchema.parse(await waitRes.json())).toEqual({
+      approvalId,
+      status: 'rejected',
+      decision: 'deny',
+      reason: 'Session archived',
+    });
+
+    const archivedUpsert = sessionUpsertEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'SESSION_UPSERT' &&
+          event.payload.id === 'sess-archive-ws' &&
+          event.payload.status === 'archived',
+      ),
+    );
+    expect(archivedUpsert.payload.status).toBe('archived');
+
+    const resolvedEvent = approvalResolvedEventSchema.parse(
+      await nextEvent(
+        (event) =>
+          event.type === 'APPROVAL_RESOLVED' && event.payload.id === approvalId,
+      ),
+    );
+    expect(resolvedEvent.payload.status).toBe('rejected');
+
+    const snapshotRes = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`);
+    expect(snapshotRes.status).toBe(200);
+    const snapshot = getSessionsResponseSchema.parse(await snapshotRes.json());
+    expect(
+      snapshot.sessions.find((s) => s.id === 'sess-archive-ws')?.status,
+    ).toBe('archived');
+    expect(
+      snapshot.approvals.filter(
+        (a) => a.sessionId === 'sess-archive-ws' && a.status === 'pending',
+      ),
+    ).toHaveLength(0);
+    expect(snapshot.approvals.find((a) => a.id === approvalId)?.status).toBe(
+      'rejected',
+    );
+
+    const replyRes = await fetch(
+      `${info.baseUrl}${getSessionReplyPath('sess-archive-ws')}`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ message: 'too late' }),
+      },
+    );
+    expect(replyRes.status).toBe(409);
+    expect(apiErrorResponseSchema.parse(await replyRes.json()).code).toBe(
+      'SESSION_ARCHIVED',
+    );
   });
 });

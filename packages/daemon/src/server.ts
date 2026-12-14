@@ -72,8 +72,9 @@ export function createDaemonServer(
       onSessionCwdChange: (session) => {
         schedulerRef.current?.scheduleCwd(session.cwd);
       },
-      onSessionArchive: () => {
+      onSessionArchive: (session) => {
         schedulerRef.current?.pruneWorktrees();
+        approvalQueue?.cancelSessionApprovals(session.id);
       },
     });
 
@@ -105,6 +106,7 @@ export function createDaemonServer(
     const gitDiffExecutor = new GitDiffExecutor({
       commandRunner: options.commandRunner,
       timeoutMs: config.gitDiffTimeoutMs,
+      concurrency: config.gitDiffConcurrency,
     });
     const launchSession =
       options.launchSession ?? createSessionLauncher({ agyBin: config.agyBin });

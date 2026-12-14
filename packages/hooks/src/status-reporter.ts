@@ -1,6 +1,6 @@
 import { formatStatusLine } from './status-reporter/format.js';
 import { parseStatusInput } from './status-reporter/parse.js';
-import { DEFAULT_MAX_STDIN_BYTES, readStdin } from './status-reporter/stdin.js';
+import { DEFAULT_MAX_STDIN_BYTES, readStdin } from './stdin.js';
 import {
   postStatusToDaemon,
   resolveStatusEndpoint,
@@ -13,7 +13,7 @@ import {
 
 export { formatStatusLine } from './status-reporter/format.js';
 export { parseStatusInput } from './status-reporter/parse.js';
-export { DEFAULT_MAX_STDIN_BYTES, readStdin } from './status-reporter/stdin.js';
+export { DEFAULT_MAX_STDIN_BYTES, readStdin } from './stdin.js';
 export {
   postStatusToDaemon,
   resolveStatusEndpoint,

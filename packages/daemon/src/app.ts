@@ -1,4 +1,4 @@
-import { type Context, Hono } from 'hono';
+import { type Context, type Env, Hono, type Input } from 'hono';
 import { cors } from 'hono/cors';
 import {
   API_ROUTES,
@@ -95,9 +95,22 @@ function mapAgyErrorToStatus(
   }
 }
 
-function jsonError(
-  c: Context,
-  status: 400 | 404 | 408 | 413 | 422 | 502 | 503 | 504,
+type ErrorHttpStatus =
+  400 | 403 | 404 | 408 | 409 | 413 | 422 | 500 | 502 | 503 | 504;
+
+interface SafeParseSchema<T> {
+  safeParse(
+    input: unknown,
+  ):
+    | { success: true; data: T }
+    | { success: false; error: { flatten(): unknown } };
+}
+
+type ParseResult<T> = { ok: true; data: T } | { ok: false; response: Response };
+
+function jsonError<E extends Env, P extends string, I extends Input>(
+  c: Context<E, P, I>,
+  status: ErrorHttpStatus,
   error: string,
   code: string,
   details?: unknown,
@@ -107,6 +120,99 @@ function jsonError(
     payload.details = details;
   }
   return c.json<ApiErrorResponse>(payload, status);
+}
+
+async function parseJsonBody<
+  T,
+  E extends Env,
+  P extends string,
+  I extends Input,
+>(
+  c: Context<E, P, I>,
+  schema: SafeParseSchema<T>,
+  validationErrorMessage: string,
+  options: { allowEmpty?: boolean } = {},
+): Promise<ParseResult<T>> {
+  let rawBody: unknown = {};
+  if (options.allowEmpty) {
+    let rawText: string;
+    try {
+      rawText = await c.req.text();
+    } catch {
+      return {
+        ok: false,
+        response: jsonError(
+          c,
+          400,
+          'Invalid JSON request body',
+          'INVALID_JSON',
+        ),
+      };
+    }
+    if (rawText.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(rawText) as unknown;
+      } catch {
+        return {
+          ok: false,
+          response: jsonError(
+            c,
+            400,
+            'Invalid JSON request body',
+            'INVALID_JSON',
+          ),
+        };
+      }
+    }
+  } else {
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return {
+        ok: false,
+        response: jsonError(
+          c,
+          400,
+          'Invalid JSON request body',
+          'INVALID_JSON',
+        ),
+      };
+    }
+  }
+
+  const parsed = schema.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      response: jsonError(
+        c,
+        400,
+        validationErrorMessage,
+        'VALIDATION_ERROR',
+        parsed.error.flatten(),
+      ),
+    };
+  }
+
+  return { ok: true, data: parsed.data };
+}
+
+function parseSessionIdParam<E extends Env, P extends string, I extends Input>(
+  c: Context<E, P, I>,
+): ParseResult<string> {
+  const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
+  if (!parsedId.success) {
+    return {
+      ok: false,
+      response: jsonError(
+        c,
+        400,
+        'Session ID must not be empty',
+        'VALIDATION_ERROR',
+      ),
+    };
+  }
+  return { ok: true, data: parsedId.data };
 }
 
 /**
@@ -131,17 +237,12 @@ export function createApp(
       commandRunner: options.commandRunner,
       launchSession,
     });
+  const activeSessionMutations = new Set<string>();
 
   app.use('*', async (c, next) => {
     const origin = c.req.header('origin');
     if (origin !== undefined && !isLoopbackOrigin(origin)) {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Forbidden origin',
-          code: 'FORBIDDEN',
-        },
-        403,
-      );
+      return jsonError(c, 403, 'Forbidden origin', 'FORBIDDEN');
     }
     await next();
     return undefined;
@@ -159,83 +260,42 @@ export function createApp(
   app.get('/health', (c) => c.json({ ok: true }, 200));
 
   app.post(API_ROUTES.ingestStatus, async (c) => {
-    let rawBody: unknown;
-    try {
-      rawBody = await c.req.json();
-    } catch {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Invalid JSON request body',
-          code: 'INVALID_JSON',
-        },
-        400,
-      );
+    const body = await parseJsonBody(
+      c,
+      ingestStatusRequestSchema,
+      'Invalid status ingestion payload',
+    );
+    if (!body.ok) {
+      return body.response;
     }
 
-    const parsed = ingestStatusRequestSchema.safeParse(rawBody);
-    if (!parsed.success) {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Invalid status ingestion payload',
-          code: 'VALIDATION_ERROR',
-          details: parsed.error.flatten(),
-        },
-        400,
-      );
+    const session = store.ingestStatus(body.data);
+    if (session.status === 'archived') {
+      approvalQueue.cancelSessionApprovals(session.id);
     }
-
-    const session = store.ingestStatus(parsed.data);
     return c.json<IngestStatusResponse>({ ok: true, session }, 200);
   });
 
   app.post(API_ROUTES.approvalsWait, async (c) => {
-    let rawBody: unknown;
-    try {
-      rawBody = await c.req.json();
-    } catch {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Invalid JSON request body',
-          code: 'INVALID_JSON',
-        },
-        400,
-      );
-    }
-
-    const parsed = approvalWaitRequestSchema.safeParse(rawBody);
-    if (!parsed.success) {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Invalid approval wait payload',
-          code: 'VALIDATION_ERROR',
-          details: parsed.error.flatten(),
-        },
-        400,
-      );
+    const body = await parseJsonBody(
+      c,
+      approvalWaitRequestSchema,
+      'Invalid approval wait payload',
+    );
+    if (!body.ok) {
+      return body.response;
     }
 
     const signal = c.req.raw.signal;
     try {
-      const response = await approvalQueue.waitForApproval(parsed.data, signal);
+      const response = await approvalQueue.waitForApproval(body.data, signal);
       return c.json<ApprovalWaitResponse>(response, 200);
     } catch (error) {
       if (error instanceof ApprovalQueueClosedError) {
-        return c.json<ApiErrorResponse>(
-          {
-            error: error.message,
-            code: 'SERVICE_UNAVAILABLE',
-          },
-          503,
-        );
+        return jsonError(c, 503, error.message, 'SERVICE_UNAVAILABLE');
       }
       if (error instanceof ApprovalAbortedError) {
-        return c.json<ApiErrorResponse>(
-          {
-            error: error.message,
-            code: 'REQUEST_ABORTED',
-          },
-          408,
-        );
+        return jsonError(c, 408, error.message, 'REQUEST_ABORTED');
       }
       throw error;
     }
@@ -244,59 +304,35 @@ export function createApp(
   app.post(API_ROUTES.approvalDecide, async (c) => {
     const parsedId = approvalIdSchema.safeParse(c.req.param('id'));
     if (!parsedId.success) {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Approval ID must be a valid UUID',
-          code: 'VALIDATION_ERROR',
-          details: parsedId.error.flatten(),
-        },
+      return jsonError(
+        c,
         400,
+        'Approval ID must be a valid UUID',
+        'VALIDATION_ERROR',
+        parsedId.error.flatten(),
       );
     }
 
-    let rawBody: unknown;
-    try {
-      rawBody = await c.req.json();
-    } catch {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Invalid JSON request body',
-          code: 'INVALID_JSON',
-        },
-        400,
-      );
-    }
-
-    const parsedBody = approvalDecideRequestSchema.safeParse(rawBody);
-    if (!parsedBody.success) {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Invalid approval decision payload',
-          code: 'VALIDATION_ERROR',
-          details: parsedBody.error.flatten(),
-        },
-        400,
-      );
+    const body = await parseJsonBody(
+      c,
+      approvalDecideRequestSchema,
+      'Invalid approval decision payload',
+    );
+    if (!body.ok) {
+      return body.response;
     }
 
     const id = parsedId.data;
-    const result = approvalQueue.decide(id, parsedBody.data);
+    const result = approvalQueue.decide(id, body.data);
     if (!result.ok) {
       if (result.reason === 'not_found') {
-        return c.json<ApiErrorResponse>(
-          {
-            error: `Approval "${id}" not found`,
-            code: 'NOT_FOUND',
-          },
-          404,
-        );
+        return jsonError(c, 404, `Approval "${id}" not found`, 'NOT_FOUND');
       }
-      return c.json<ApiErrorResponse>(
-        {
-          error: `Approval "${id}" is already resolved`,
-          code: 'CONFLICT',
-        },
+      return jsonError(
+        c,
         409,
+        `Approval "${id}" is already resolved`,
+        'CONFLICT',
       );
     }
 
@@ -311,43 +347,21 @@ export function createApp(
   );
 
   app.post(API_ROUTES.sessions, async (c) => {
-    let rawBody: unknown;
-    try {
-      rawBody = await c.req.json();
-    } catch {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Invalid JSON request body',
-          code: 'INVALID_JSON',
-        },
-        400,
-      );
-    }
-
-    const parsed = createSessionRequestSchema.safeParse(rawBody);
-    if (!parsed.success) {
-      return c.json<ApiErrorResponse>(
-        {
-          error: 'Invalid create session payload',
-          code: 'VALIDATION_ERROR',
-          details: parsed.error.flatten(),
-        },
-        400,
-      );
+    const body = await parseJsonBody(
+      c,
+      createSessionRequestSchema,
+      'Invalid create session payload',
+    );
+    if (!body.ok) {
+      return body.response;
     }
 
     let launched: Awaited<ReturnType<SessionLauncher>>;
     try {
-      launched = await launchSession(parsed.data);
+      launched = await launchSession(body.data);
     } catch (error) {
       if (error instanceof SessionLaunchError) {
-        return c.json<ApiErrorResponse>(
-          {
-            error: error.message,
-            code: error.code,
-          },
-          error.statusCode,
-        );
+        return jsonError(c, error.statusCode, error.message, error.code);
       }
       throw error;
     }
@@ -364,23 +378,18 @@ export function createApp(
   });
 
   app.get(API_ROUTES.sessionDiff, async (c) => {
-    const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
-    if (!parsedId.success) {
-      return jsonError(
-        c,
-        400,
-        parsedId.error.issues[0]?.message ?? 'Invalid session ID',
-        'VALIDATION_ERROR',
-      );
+    const idResult = parseSessionIdParam(c);
+    if (!idResult.ok) {
+      return idResult.response;
     }
 
-    const session = store.getSession(parsedId.data);
+    const session = store.getSession(idResult.data);
     if (!session) {
       return jsonError(
         c,
         404,
-        `Session "${parsedId.data}" not found`,
-        'NOT_FOUND',
+        `Session "${idResult.data}" not found`,
+        'SESSION_NOT_FOUND',
       );
     }
 
@@ -406,54 +415,60 @@ export function createApp(
   });
 
   app.post(API_ROUTES.sessionReply, async (c) => {
-    const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
-    if (!parsedId.success) {
-      return jsonError(
-        c,
-        400,
-        parsedId.error.issues[0]?.message ?? 'Invalid session ID',
-        'VALIDATION_ERROR',
-      );
+    const idResult = parseSessionIdParam(c);
+    if (!idResult.ok) {
+      return idResult.response;
     }
 
-    let rawBody: unknown;
-    try {
-      rawBody = await c.req.json();
-    } catch {
-      return jsonError(c, 400, 'Invalid JSON request body', 'INVALID_JSON');
+    const body = await parseJsonBody(
+      c,
+      sessionReplyRequestSchema,
+      'Invalid session reply payload',
+    );
+    if (!body.ok) {
+      return body.response;
     }
 
-    const parsedBody = sessionReplyRequestSchema.safeParse(rawBody);
-    if (!parsedBody.success) {
-      return jsonError(
-        c,
-        400,
-        'Invalid session reply payload',
-        'VALIDATION_ERROR',
-        parsedBody.error.flatten(),
-      );
-    }
-
-    const session = store.getSession(parsedId.data);
+    const session = store.getSession(idResult.data);
     if (!session) {
       return jsonError(
         c,
         404,
-        `Session "${parsedId.data}" not found`,
-        'NOT_FOUND',
+        `Session "${idResult.data}" not found`,
+        'SESSION_NOT_FOUND',
       );
     }
 
+    if (session.status === 'archived') {
+      return jsonError(
+        c,
+        409,
+        `Session "${session.id}" is archived`,
+        'SESSION_ARCHIVED',
+      );
+    }
+
+    if (activeSessionMutations.has(session.id)) {
+      return jsonError(
+        c,
+        409,
+        `Session "${session.id}" already has an active reply or handoff` +
+          ' in progress',
+        'SESSION_BUSY',
+      );
+    }
+
+    activeSessionMutations.add(session.id);
     const signal = combineSignals(c.req.raw.signal, options.shutdownSignal);
     try {
       const result = await agyExecutor.reply({
         sessionId: session.id,
         cwd: session.cwd,
-        message: parsedBody.data.message,
+        message: body.data.message,
         signal,
       });
       const updated = store.recordSessionReply(session.id, {
-        message: parsedBody.data.message,
+        message: body.data.message,
         output: result.output,
       });
       const response: SessionReplyResponse = {
@@ -475,57 +490,63 @@ export function createApp(
         );
       }
       throw error;
+    } finally {
+      activeSessionMutations.delete(session.id);
     }
   });
 
   app.post(API_ROUTES.sessionHandoff, async (c) => {
-    const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
-    if (!parsedId.success) {
-      return jsonError(
-        c,
-        400,
-        parsedId.error.issues[0]?.message ?? 'Invalid session ID',
-        'VALIDATION_ERROR',
-      );
+    const idResult = parseSessionIdParam(c);
+    if (!idResult.ok) {
+      return idResult.response;
     }
 
-    let rawBody: unknown = {};
-    const rawText = await c.req.text();
-    if (rawText.trim().length > 0) {
-      try {
-        rawBody = JSON.parse(rawText) as unknown;
-      } catch {
-        return jsonError(c, 400, 'Invalid JSON request body', 'INVALID_JSON');
-      }
+    const body = await parseJsonBody(
+      c,
+      sessionHandoffRequestSchema,
+      'Invalid session handoff payload',
+      { allowEmpty: true },
+    );
+    if (!body.ok) {
+      return body.response;
     }
 
-    const parsedBody = sessionHandoffRequestSchema.safeParse(rawBody);
-    if (!parsedBody.success) {
-      return jsonError(
-        c,
-        400,
-        'Invalid session handoff payload',
-        'VALIDATION_ERROR',
-        parsedBody.error.flatten(),
-      );
-    }
-
-    const session = store.getSession(parsedId.data);
+    const session = store.getSession(idResult.data);
     if (!session) {
       return jsonError(
         c,
         404,
-        `Session "${parsedId.data}" not found`,
-        'NOT_FOUND',
+        `Session "${idResult.data}" not found`,
+        'SESSION_NOT_FOUND',
       );
     }
 
+    if (session.status === 'archived') {
+      return jsonError(
+        c,
+        409,
+        `Session "${session.id}" is archived`,
+        'SESSION_ARCHIVED',
+      );
+    }
+
+    if (activeSessionMutations.has(session.id)) {
+      return jsonError(
+        c,
+        409,
+        `Session "${session.id}" already has an active reply or handoff` +
+          ' in progress',
+        'SESSION_BUSY',
+      );
+    }
+
+    activeSessionMutations.add(session.id);
     const signal = combineSignals(c.req.raw.signal, options.shutdownSignal);
     try {
       const result = await agyExecutor.handoff({
         parentSession: session,
-        targetCwd: parsedBody.data.targetCwd,
-        prompt: parsedBody.data.prompt,
+        targetCwd: body.data.targetCwd,
+        prompt: body.data.prompt,
         signal,
       });
       const childSession = store.createHandoffChildSession({
@@ -553,33 +574,28 @@ export function createApp(
         );
       }
       throw error;
+    } finally {
+      activeSessionMutations.delete(session.id);
     }
   });
 
   app.post(API_ROUTES.sessionArchive, (c) => {
-    const parsedId = sessionIdSchema.safeParse(c.req.param('id'));
-    if (!parsedId.success) {
-      return c.json<ApiErrorResponse>(
-        {
-          error: parsedId.error.issues[0]?.message ?? 'Invalid session ID',
-          code: 'VALIDATION_ERROR',
-        },
-        400,
-      );
+    const idResult = parseSessionIdParam(c);
+    if (!idResult.ok) {
+      return idResult.response;
     }
 
-    const id = parsedId.data;
-    const session = store.archiveSession(id);
+    const session = store.archiveSession(idResult.data);
     if (!session) {
-      return c.json<ApiErrorResponse>(
-        {
-          error: `Session "${id}" not found`,
-          code: 'NOT_FOUND',
-        },
+      return jsonError(
+        c,
         404,
+        `Session "${idResult.data}" not found`,
+        'SESSION_NOT_FOUND',
       );
     }
 
+    approvalQueue.cancelSessionApprovals(session.id);
     return c.json<SessionArchiveResponse>({ ok: true, session }, 200);
   });
 
@@ -587,25 +603,11 @@ export function createApp(
     c.json<DebugMockResponse>(store.seedMockData(), 200),
   );
 
-  app.notFound((c) =>
-    c.json<ApiErrorResponse>(
-      {
-        error: 'Not found',
-        code: 'NOT_FOUND',
-      },
-      404,
-    ),
-  );
+  app.notFound((c) => jsonError(c, 404, 'Not found', 'NOT_FOUND'));
 
   app.onError((error, c) => {
     console.error('[daemon] Unhandled HTTP error:', error);
-    return c.json<ApiErrorResponse>(
-      {
-        error: 'Internal server error',
-        code: 'INTERNAL_ERROR',
-      },
-      500,
-    );
+    return jsonError(c, 500, 'Internal server error', 'INTERNAL_ERROR');
   });
 
   return app;

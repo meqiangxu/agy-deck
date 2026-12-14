@@ -4,9 +4,11 @@ import { type SessionDiffResponse, type UntrackedFile } from '@agy-deck/shared';
 import {
   type CommandRunner,
   type RunCommandFailure,
+  type RunCommandOptions,
   execFileCommandRunner,
 } from './command-runner.js';
 import {
+  DEFAULT_GIT_DIFF_CONCURRENCY,
   DEFAULT_GIT_DIFF_MAX_BUFFER_BYTES,
   DEFAULT_GIT_DIFF_TIMEOUT_MS,
   DEFAULT_UNTRACKED_MAX_FILES,
@@ -47,11 +49,67 @@ export interface GitDiffExecutorOptions {
   maxUntrackedFileBytes?: number;
   maxUntrackedTotalBytes?: number;
   maxUntrackedFiles?: number;
+  concurrency?: number;
 }
 
 /** Per-request options for `GitDiffExecutor.getSessionDiff`. */
 export interface GetSessionDiffOptions {
   signal?: AbortSignal;
+}
+
+const EMPTY_TREE_SHA1 = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
+const EMPTY_TREE_SHA256 =
+  '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321';
+
+interface SlotWaiter {
+  settled: boolean;
+  resolve: () => void;
+  reject: (error: GitDiffError) => void;
+  cleanup: () => void;
+}
+
+interface DiffWaiter {
+  settled: boolean;
+  resolve: (value: SessionDiffResponse) => void;
+  reject: (error: Error) => void;
+  cleanup: () => void;
+}
+
+function isSignalAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
+
+interface InFlightDiffJob {
+  controller: AbortController;
+  waiters: Set<DiffWaiter>;
+}
+
+function buildGitDiffArgs(target: string): string[] {
+  return [
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'diff.noprefix=false',
+    '-c',
+    'diff.mnemonicPrefix=false',
+    'diff',
+    '--no-color',
+    '--no-ext-diff',
+    '--src-prefix=a/',
+    '--dst-prefix=b/',
+    target,
+  ];
+}
+
+function cloneSessionDiffResponse(
+  response: SessionDiffResponse,
+): SessionDiffResponse {
+  return {
+    sessionId: response.sessionId,
+    diff: response.diff,
+    dirtyFiles: [...response.dirtyFiles],
+    untrackedFiles: response.untrackedFiles.map((file) => ({ ...file })),
+  };
 }
 
 function isContainedWithin(rootDir: string, targetPath: string): boolean {
@@ -255,8 +313,18 @@ export class GitDiffExecutor {
   private readonly maxUntrackedFileBytes: number;
   private readonly maxUntrackedTotalBytes: number;
   private readonly maxUntrackedFiles: number;
+  private readonly concurrency: number;
+  private activeJobs = 0;
+  private readonly slotWaiters: SlotWaiter[] = [];
+  private readonly inFlight = new Map<string, InFlightDiffJob>();
 
   constructor(options: GitDiffExecutorOptions = {}) {
+    const concurrency = options.concurrency ?? DEFAULT_GIT_DIFF_CONCURRENCY;
+    if (!Number.isInteger(concurrency) || concurrency < 1) {
+      throw new RangeError(
+        `Invalid GitDiffExecutor concurrency: ${String(concurrency)}`,
+      );
+    }
     this.commandRunner = options.commandRunner ?? execFileCommandRunner;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_GIT_DIFF_TIMEOUT_MS;
     this.maxBufferBytes =
@@ -267,10 +335,11 @@ export class GitDiffExecutor {
       options.maxUntrackedTotalBytes ?? DEFAULT_UNTRACKED_MAX_TOTAL_BYTES;
     this.maxUntrackedFiles =
       options.maxUntrackedFiles ?? DEFAULT_UNTRACKED_MAX_FILES;
+    this.concurrency = concurrency;
   }
 
   /**
-   * Collects the unified diff (`HEAD` or `--cached` for unborn repos), dirty
+   * Collects the unified diff (`HEAD` or empty-tree for unborn repos), dirty
    * file list, and bounded untracked file previews for `cwd`.
    */
   async getSessionDiff(
@@ -279,6 +348,198 @@ export class GitDiffExecutor {
     options: GetSessionDiffOptions = {},
   ): Promise<SessionDiffResponse> {
     if (options.signal?.aborted) {
+      throw new GitDiffError('REQUEST_ABORTED', 'Git diff request aborted');
+    }
+
+    const key = `${sessionId}\0${path.resolve(cwd)}`;
+    const existing = this.inFlight.get(key);
+    if (existing) {
+      return await this.waitForJob(key, existing, options.signal);
+    }
+
+    const job: InFlightDiffJob = {
+      controller: new AbortController(),
+      waiters: new Set(),
+    };
+    this.inFlight.set(key, job);
+    const promise = this.waitForJob(key, job, options.signal);
+    this.startJob(key, job, sessionId, cwd);
+    return await promise;
+  }
+
+  private waitForJob(
+    key: string,
+    job: InFlightDiffJob,
+    signal?: AbortSignal,
+  ): Promise<SessionDiffResponse> {
+    return new Promise<SessionDiffResponse>((resolve, reject) => {
+      const onAbort = (): void => {
+        if (waiter.settled) {
+          return;
+        }
+        waiter.settled = true;
+        waiter.cleanup();
+        job.waiters.delete(waiter);
+        if (job.waiters.size === 0) {
+          if (this.inFlight.get(key) === job) {
+            this.inFlight.delete(key);
+          }
+          job.controller.abort();
+        }
+        reject(new GitDiffError('REQUEST_ABORTED', 'Git diff request aborted'));
+      };
+
+      const waiter: DiffWaiter = {
+        settled: false,
+        resolve: (value) => {
+          waiter.cleanup();
+          resolve(cloneSessionDiffResponse(value));
+        },
+        reject: (error) => {
+          waiter.cleanup();
+          reject(error);
+        },
+        cleanup: () => {
+          signal?.removeEventListener('abort', onAbort);
+        },
+      };
+
+      job.waiters.add(waiter);
+      signal?.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  private startJob(
+    key: string,
+    job: InFlightDiffJob,
+    sessionId: string,
+    cwd: string,
+  ): void {
+    void (async () => {
+      try {
+        const result = await this.runWithSlot(job.controller.signal, () =>
+          this.executeSessionDiff(sessionId, cwd, job.controller.signal),
+        );
+        if (this.inFlight.get(key) === job) {
+          this.inFlight.delete(key);
+        }
+        for (const waiter of [...job.waiters]) {
+          if (!waiter.settled) {
+            waiter.settled = true;
+            waiter.resolve(result);
+          }
+        }
+        job.waiters.clear();
+      } catch (error) {
+        if (this.inFlight.get(key) === job) {
+          this.inFlight.delete(key);
+        }
+        const err = error instanceof Error ? error : new Error(String(error));
+        for (const waiter of [...job.waiters]) {
+          if (!waiter.settled) {
+            waiter.settled = true;
+            waiter.reject(err);
+          }
+        }
+        job.waiters.clear();
+      }
+    })();
+  }
+
+  private async runWithSlot<T>(
+    signal: AbortSignal,
+    task: () => Promise<T>,
+  ): Promise<T> {
+    await this.acquireSlot(signal);
+    try {
+      if (signal.aborted) {
+        throw new GitDiffError('REQUEST_ABORTED', 'Git diff request aborted');
+      }
+      return await task();
+    } finally {
+      this.releaseSlot();
+    }
+  }
+
+  private acquireSlot(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
+      return Promise.reject(
+        new GitDiffError('REQUEST_ABORTED', 'Git diff request aborted'),
+      );
+    }
+    if (this.activeJobs < this.concurrency) {
+      this.activeJobs += 1;
+      return Promise.resolve();
+    }
+
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = (): void => {
+        if (waiter.settled) {
+          return;
+        }
+        waiter.settled = true;
+        const idx = this.slotWaiters.indexOf(waiter);
+        if (idx !== -1) {
+          this.slotWaiters.splice(idx, 1);
+        }
+        waiter.cleanup();
+        reject(new GitDiffError('REQUEST_ABORTED', 'Git diff request aborted'));
+      };
+
+      const waiter: SlotWaiter = {
+        settled: false,
+        resolve: () => {
+          waiter.cleanup();
+          resolve();
+        },
+        reject: (error) => {
+          waiter.cleanup();
+          reject(error);
+        },
+        cleanup: () => {
+          signal.removeEventListener('abort', onAbort);
+        },
+      };
+
+      this.slotWaiters.push(waiter);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  private releaseSlot(): void {
+    while (this.slotWaiters.length > 0) {
+      const next = this.slotWaiters.shift();
+      if (next && !next.settled) {
+        next.settled = true;
+        next.resolve();
+        return;
+      }
+    }
+    this.activeJobs = Math.max(0, this.activeJobs - 1);
+  }
+
+  private async resolveEmptyTreeHash(
+    runOptions: RunCommandOptions,
+  ): Promise<string> {
+    const formatRes = await this.commandRunner(
+      'git',
+      ['-c', 'core.fsmonitor=false', 'rev-parse', '--show-object-format'],
+      runOptions,
+    );
+    if (!formatRes.ok) {
+      throw mapGitFailureToError(formatRes, 'git rev-parse');
+    }
+    return formatRes.stdout.trim().toLowerCase() === 'sha256'
+      ? EMPTY_TREE_SHA256
+      : EMPTY_TREE_SHA1;
+  }
+
+  private async executeSessionDiff(
+    sessionId: string,
+    cwd: string,
+    signal: AbortSignal,
+  ): Promise<SessionDiffResponse> {
+    if (signal.aborted) {
       throw new GitDiffError('REQUEST_ABORTED', 'Git diff request aborted');
     }
 
@@ -293,11 +554,11 @@ export class GitDiffExecutor {
     }
 
     const gitEnv = buildGitEnv(process.env);
-    const runOptions = {
+    const runOptions: RunCommandOptions = {
       cwd: resolvedCwd,
       timeoutMs: this.timeoutMs,
       maxBufferBytes: this.maxBufferBytes,
-      signal: options.signal,
+      signal,
       env: gitEnv,
     };
 
@@ -338,18 +599,7 @@ export class GitDiffExecutor {
         ],
         runOptions,
       ),
-      this.commandRunner(
-        'git',
-        [
-          '-c',
-          'core.fsmonitor=false',
-          'diff',
-          '--no-color',
-          '--no-ext-diff',
-          'HEAD',
-        ],
-        runOptions,
-      ),
+      this.commandRunner('git', buildGitDiffArgs('HEAD'), runOptions),
     ]);
 
     if (!statusRes.ok) {
@@ -360,22 +610,16 @@ export class GitDiffExecutor {
     if (headDiffRes.ok) {
       diffText = headDiffRes.stdout;
     } else if (isUnbornHeadError(headDiffRes)) {
-      const cachedDiffRes = await this.commandRunner(
+      const emptyTreeHash = await this.resolveEmptyTreeHash(runOptions);
+      const unbornDiffRes = await this.commandRunner(
         'git',
-        [
-          '-c',
-          'core.fsmonitor=false',
-          'diff',
-          '--no-color',
-          '--no-ext-diff',
-          '--cached',
-        ],
+        buildGitDiffArgs(emptyTreeHash),
         runOptions,
       );
-      if (!cachedDiffRes.ok) {
-        throw mapGitFailureToError(cachedDiffRes, 'git diff --cached');
+      if (!unbornDiffRes.ok) {
+        throw mapGitFailureToError(unbornDiffRes, `git diff ${emptyTreeHash}`);
       }
-      diffText = cachedDiffRes.stdout;
+      diffText = unbornDiffRes.stdout;
     } else {
       throw mapGitFailureToError(headDiffRes, 'git diff');
     }
@@ -385,7 +629,7 @@ export class GitDiffExecutor {
     let remainingTotalBytes = this.maxUntrackedTotalBytes;
 
     for (const relativePath of parsedStatus.untrackedPaths) {
-      if (options.signal?.aborted) {
+      if (isSignalAborted(signal)) {
         throw new GitDiffError('REQUEST_ABORTED', 'Git diff request aborted');
       }
       if (untrackedFiles.length >= this.maxUntrackedFiles) {

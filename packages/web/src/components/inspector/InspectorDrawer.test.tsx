@@ -81,7 +81,15 @@ describe('InspectorDrawer', () => {
     });
     dashboardStore.getState().selectSession('child-1', 'diff');
 
-    render(<InspectorDrawer />);
+    const noopDiffFetcher = vi.fn(() =>
+      Promise.resolve({
+        sessionId: 'child-1',
+        dirtyFiles: [],
+        diff: '',
+        untrackedFiles: [],
+      }),
+    );
+    render(<InspectorDrawer diffFetcher={noopDiffFetcher} />);
 
     const dialog = screen.getByRole('dialog', { name: 'Session Inspector' });
     expect(dialog).toBeInTheDocument();
@@ -228,6 +236,12 @@ describe('InspectorDrawer', () => {
 
     const diffFetcher = vi
       .fn()
+      .mockResolvedValueOnce({
+        sessionId: 'clean-1',
+        dirtyFiles: [],
+        diff: '',
+        untrackedFiles: [],
+      })
       .mockRejectedValueOnce(new DaemonApiError('Not found', 404))
       .mockResolvedValueOnce({
         sessionId: 'dirty-1',
@@ -237,7 +251,9 @@ describe('InspectorDrawer', () => {
       });
 
     render(<InspectorDrawer diffFetcher={diffFetcher} />);
-    expect(screen.getByText(/Working tree is clean/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText(/Working tree is clean/i)).toBeInTheDocument();
+    });
 
     // Switch to dirty session -> hits 404 fallback while keeping dirtyFiles.
     act(() => {
@@ -582,10 +598,10 @@ describe('InspectorDrawer', () => {
         screen.getByText('Working tree is clean. No uncommitted changes.'),
       ).toBeInTheDocument();
     });
-    expect(diffFetcher).toHaveBeenCalledTimes(0);
+    expect(diffFetcher).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole('button', { name: 'Refresh' }));
     await waitFor(() => {
-      expect(diffFetcher).toHaveBeenCalledTimes(1);
+      expect(diffFetcher).toHaveBeenCalledTimes(2);
     });
     expect(
       screen.getByText('Working tree is clean. No uncommitted changes.'),
@@ -1097,6 +1113,114 @@ describe('InspectorDrawer', () => {
 
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('Session not found');
+    });
+  });
+
+  it('fetches initial diff on mount before GitProbeScheduler sync and skips auto-fetch for archived non-Git sessions', async () => {
+    const user = userEvent.setup();
+    const runningUnprobed = makeSession({
+      id: 's-unprobed',
+      status: 'running',
+      repoRoot: undefined,
+      dirtyFiles: [],
+    });
+    const archivedNonGit = makeSession({
+      id: 's-archived',
+      status: 'archived',
+      repoRoot: undefined,
+      dirtyFiles: [],
+    });
+
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [runningUnprobed, archivedNonGit], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('s-unprobed', 'diff');
+
+    const diffFetcher = vi.fn((sessionId: string) =>
+      Promise.resolve({
+        sessionId,
+        dirtyFiles: sessionId === 's-unprobed' ? ['src/fresh.ts'] : [],
+        diff:
+          sessionId === 's-unprobed'
+            ? 'diff --git a/src/fresh.ts b/src/fresh.ts\n--- a/src/fresh.ts\n+++ b/src/fresh.ts\n@@ -1 +1 @@\n-old\n+new'
+            : '',
+        untrackedFiles: [],
+      }),
+    );
+
+    render(<InspectorDrawer diffFetcher={diffFetcher} />);
+
+    // Never flashes clean banner while loading; resolves to real diff
+    expect(
+      screen.queryByText(/Working tree is clean/i),
+    ).not.toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('diff-preview-panel')).toBeInTheDocument();
+    });
+    expect(diffFetcher).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('+new')).toBeInTheDocument();
+
+    // Switch to archived non-Git session: no auto-fetch until manual Refresh
+    act(() => {
+      dashboardStore.getState().selectSession('s-archived', 'diff');
+    });
+    expect(
+      screen.getByText('Working tree is clean. No uncommitted changes.'),
+    ).toBeInTheDocument();
+    expect(diffFetcher).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'Refresh' }));
+    await waitFor(() => {
+      expect(diffFetcher).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('treats daemon 404 NOT_FOUND with session message as session error in CodeDiffTab and QuickReplyTab', async () => {
+    const user = userEvent.setup();
+    const s1 = makeSession({ id: 's-404', dirtyFiles: ['a.ts'] });
+    dashboardStore.getState().applyWsEvent({
+      type: 'INIT_STATE',
+      payload: { sessions: [s1], approvals: [] },
+    });
+    dashboardStore.getState().selectSession('s-404', 'diff');
+
+    const diffFetcher = vi
+      .fn()
+      .mockRejectedValue(
+        new DaemonApiError('Session "s-404" not found', 404, 'NOT_FOUND'),
+      );
+    const onSendReply = vi
+      .fn()
+      .mockRejectedValue(
+        new DaemonApiError('Session "s-404" not found', 404, 'NOT_FOUND'),
+      );
+
+    render(
+      <InspectorDrawer diffFetcher={diffFetcher} onSendReply={onSendReply} />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Session "s-404" not found',
+      );
+    });
+    expect(
+      screen.queryByText('Diff preview unavailable'),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Quick Reply' }));
+    await user.type(
+      screen.getByLabelText('Send Instruction to Session'),
+      'hello',
+    );
+    await user.click(screen.getByRole('button', { name: 'Send Reply' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        'Session "s-404" not found',
+      );
     });
   });
 });
