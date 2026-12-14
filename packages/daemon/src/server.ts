@@ -71,8 +71,9 @@ export function createDaemonServer(
       onSessionCwdChange: (session) => {
         schedulerRef.current?.scheduleCwd(session.cwd);
       },
-      onSessionArchive: () => {
+      onSessionArchive: (session) => {
         schedulerRef.current?.pruneWorktrees();
+        approvalQueue?.cancelSessionApprovals(session.id);
       },
     });
 
