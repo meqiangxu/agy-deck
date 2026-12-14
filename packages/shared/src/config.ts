@@ -86,6 +86,10 @@ export function getDaemonWsUrl(
   }
 }
 
+/**
+ * Trims outer whitespace to match `sessionIdSchema` / `approvalIdSchema`
+ * normalization before URL-encoding a route parameter.
+ */
 function encodeRouteParam(value: string, paramName: string): string {
   const trimmed = value.trim();
   if (trimmed.length === 0) {
