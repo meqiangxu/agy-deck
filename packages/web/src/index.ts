@@ -197,6 +197,33 @@ export {
   selectSessionCount,
 } from './store/selectors.js';
 export {
+  type HttpWsTransportOptions,
+  createHttpWsTransport,
+} from './transport/http-ws-transport.js';
+export {
+  McpAppTransport,
+  type McpAppLike,
+  type McpAppTransportOptions,
+  type VisibilityDocumentLike,
+  createMcpAppTransport,
+  toFileUri,
+} from './transport/mcp-app-transport.js';
+export {
+  getDashboardTransport,
+  resetDashboardTransport,
+  setDashboardTransport,
+  subscribeTransportChange,
+  useDashboardTransport,
+} from './transport/registry.js';
+export {
+  type DashboardTransport,
+  type DashboardTransportMode,
+  type TransportHostCapabilities,
+  type TransportNavigationHint,
+  type TransportSubscribeHandlers,
+  type TransportSubscribeOptions,
+} from './transport/types.js';
+export {
   useDaemonConnection,
   type UseDaemonConnectionOptions,
 } from './ws/use-daemon-connection.js';

@@ -1,7 +1,13 @@
 import { type SessionDiffResponse } from '@agy-deck/shared';
 import { cleanup, render, screen } from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { dashboardStore } from '../../store/dashboard-store.js';
+import {
+  resetDashboardTransport,
+  setDashboardTransport,
+} from '../../transport/registry.js';
+import { type DashboardTransport } from '../../transport/types.js';
 import {
   MAX_DIFF_PREVIEW_CHARS,
   MAX_INITIAL_EXPANDED_FILES,
@@ -400,5 +406,156 @@ describe('UnifiedDiffViewer', () => {
       throw new Error('Expected reset toggle button');
     }
     expect(resetToggle).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('hides Open in Side Pane under default http-ws transport', () => {
+    resetDashboardTransport();
+    render(
+      <UnifiedDiffViewer
+        baseDir="/repo/app"
+        diffResponse={makeDiffResponse({ diff: MULTI_FILE_DIFF })}
+      />,
+    );
+
+    expect(
+      screen.queryByRole('button', { name: /Open in Side Pane/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps real a/ and b/ directories under the diff worktree root', async () => {
+    const user = userEvent.setup();
+    const onOpenFile = vi.fn();
+    render(
+      <UnifiedDiffViewer
+        baseDir="/wt/pkg"
+        onOpenFile={onOpenFile}
+        diffResponse={makeDiffResponse({
+          worktreeRoot: '/wt',
+          diff: MULTI_FILE_DIFF.replaceAll('src/app.ts', 'a/app.ts'),
+          untrackedFiles: [{ path: 'b/file.ts', content: 'new' }],
+        })}
+      />,
+    );
+    for (const file of ['a/app.ts', 'b/file.ts']) {
+      await user.click(
+        screen.getByRole('button', { name: `Open ${file} in Side Pane` }),
+      );
+      expect(onOpenFile).toHaveBeenLastCalledWith(`/wt/${file}`);
+    }
+  });
+
+  it('shows Open in Side Pane for modified/new/untracked files and hides for deleted files', async () => {
+    const user = userEvent.setup();
+    const openFileInHost = vi.fn().mockResolvedValue(true);
+    setDashboardTransport({
+      mode: 'mcp-app',
+      getSessions: vi.fn(),
+      decideApproval: vi.fn(),
+      archiveSession: vi.fn(),
+      getSessionDiff: vi.fn(),
+      postSessionReply: vi.fn(),
+      handoffSession: vi.fn(),
+      createSession: vi.fn(),
+      seedMockData: vi.fn(),
+      subscribe: vi.fn(() => () => undefined),
+      openFileInHost,
+    } satisfies DashboardTransport);
+
+    const diffWithDeleted = [
+      MULTI_FILE_DIFF,
+      'diff --git a/src/removed.ts b/src/removed.ts',
+      'deleted file mode 100644',
+      'index 1111111..0000000',
+      '--- a/src/removed.ts',
+      '+++ /dev/null',
+      '@@ -1,1 +0,0 @@',
+      '-export const removed = true;',
+    ].join('\n');
+
+    try {
+      render(
+        <UnifiedDiffViewer
+          baseDir="/repo/app"
+          diffResponse={makeDiffResponse({
+            diff: diffWithDeleted,
+            untrackedFiles: [
+              { path: 'src/untracked.ts', content: 'export const u = 1;\n' },
+            ],
+          })}
+        />,
+      );
+
+      expect(
+        screen.queryByRole('button', {
+          name: /Open src\/removed\.ts in Side Pane/i,
+        }),
+      ).not.toBeInTheDocument();
+
+      const openModified = screen.getByRole('button', {
+        name: 'Open src/app.ts in Side Pane',
+      });
+      await user.click(openModified);
+      expect(openFileInHost).toHaveBeenCalledWith('/repo/app/src/app.ts');
+
+      const openUntracked = screen.getByRole('button', {
+        name: 'Open src/untracked.ts in Side Pane',
+      });
+      await user.click(openUntracked);
+      expect(openFileInHost).toHaveBeenCalledWith('/repo/app/src/untracked.ts');
+
+      // Clicking Open in Side Pane must not toggle the file card collapse.
+      const toggle = screen
+        .getAllByTestId('diff-file-card')[0]
+        ?.querySelector('button');
+      expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    } finally {
+      resetDashboardTransport();
+    }
+  });
+
+  it('shows error feedback and hides button when host reports side pane unsupported', async () => {
+    const user = userEvent.setup();
+    let supported = true;
+    const openFileInHost = vi.fn(() => {
+      supported = false;
+      return Promise.resolve(false);
+    });
+    dashboardStore.getState().reset();
+    setDashboardTransport({
+      mode: 'mcp-app',
+      getSessions: vi.fn(),
+      decideApproval: vi.fn(),
+      archiveSession: vi.fn(),
+      getSessionDiff: vi.fn(),
+      postSessionReply: vi.fn(),
+      handoffSession: vi.fn(),
+      createSession: vi.fn(),
+      seedMockData: vi.fn(),
+      subscribe: vi.fn(() => () => undefined),
+      openFileInHost,
+      canOpenFileInHost: () => supported,
+    } satisfies DashboardTransport);
+
+    try {
+      render(
+        <UnifiedDiffViewer
+          baseDir="/repo/app"
+          diffResponse={makeDiffResponse({ diff: MULTI_FILE_DIFF })}
+        />,
+      );
+
+      await user.click(
+        screen.getByRole('button', { name: 'Open src/app.ts in Side Pane' }),
+      );
+      expect(dashboardStore.getState().lastError).toBe(
+        'Unable to open file in host side pane.',
+      );
+      expect(
+        screen.queryByRole('button', { name: /Open in Side Pane/i }),
+      ).not.toBeInTheDocument();
+    } finally {
+      dashboardStore.getState().reset();
+      resetDashboardTransport();
+    }
   });
 });

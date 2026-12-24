@@ -19,10 +19,10 @@ function MissionControlWorkspaceView() {
     <section aria-label="Mission Control" className="space-y-4">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-lg font-semibold text-zinc-100">
+          <h1 className="text-lg font-semibold text-[var(--agy-text-primary)]">
             Mission Control
           </h1>
-          <p className="text-sm text-zinc-400">
+          <p className="text-sm text-[var(--agy-text-secondary)]">
             {activeSessionCount} active session(s) · {pendingApprovalCount}{' '}
             pending approval(s)
           </p>
@@ -52,8 +52,8 @@ export function MainWorkspace() {
 
   const mainClassName =
     activeView === 'review-inbox'
-      ? 'flex min-w-0 flex-1 flex-col overflow-hidden bg-zinc-950/30 p-6'
-      : 'min-w-0 flex-1 overflow-y-auto bg-zinc-950/30 p-6';
+      ? 'flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--color-background-primary,#09090b)]/30 p-6'
+      : 'min-w-0 flex-1 overflow-y-auto bg-[var(--color-background-primary,#09090b)]/30 p-6';
 
   return (
     <main className={mainClassName}>

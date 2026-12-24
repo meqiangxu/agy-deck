@@ -182,6 +182,8 @@ export const untrackedFileSchema = z.object({
 /** Response returned by GET /api/sessions/:id/diff. */
 export interface SessionDiffResponse {
   sessionId: string;
+  /** Git top-level directory for tracked and untracked paths. */
+  worktreeRoot?: string;
   diff: string;
   dirtyFiles: string[];
   untrackedFiles: UntrackedFile[];
@@ -189,6 +191,7 @@ export interface SessionDiffResponse {
 
 export const sessionDiffResponseSchema = z.object({
   sessionId: sessionIdSchema,
+  worktreeRoot: nonEmptyStringSchema.optional(),
   diff: z.string(),
   dirtyFiles: z.array(nonEmptyStringSchema),
   untrackedFiles: z.array(untrackedFileSchema),

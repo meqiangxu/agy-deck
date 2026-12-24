@@ -5,6 +5,7 @@
   "type": "module",
   "dependencies": {
     "@agy-deck/shared": "workspace:*",
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
     "diff2html": "^3.8.16",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",
@@ -21,14 +22,16 @@
     "@vitejs/plugin-react": "^4.5.0",
     "jsdom": "^26.1.0",
     "tailwindcss": "^4.1.8",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vite-plugin-singlefile": "^2.3.4"
   },
   "scripts": {
     "dev": "vite",
-    "build": "tsc -p tsconfig.build.json --noEmit && vite build",
+    "build": "tsc -p tsconfig.build.json --noEmit && vite build && vite build --config vite.config.mcp.ts",
+    "build:mcp": "vite build --config vite.config.mcp.ts",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
+    "clean": "node -e \"import('node:fs').then(fs => { fs.rmSync('dist', { recursive: true, force: true }); fs.rmSync('dist-mcp', { recursive: true, force: true }); })\""
   }
 }
