@@ -1,7 +1,10 @@
 import { type SessionDiffResponse } from '@agy-deck/shared';
 import { parse as parseUnifiedDiff } from 'diff2html';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react';
 import { memo, useMemo, useState } from 'react';
+import { normalizePosixPath } from '../../lib/repo-grouping.js';
+import { dashboardStore } from '../../store/dashboard-store.js';
+import { useDashboardTransport } from '../../transport/registry.js';
 
 export const MAX_DIFF_PREVIEW_CHARS = 100_000;
 export const MAX_UNTRACKED_PREVIEW_CHARS = 50_000;
@@ -295,12 +298,54 @@ function safeParseUnifiedDiff(rawDiff: string): ParsedDiffFile[] {
   }
 }
 
+function resolveOpenableFilePath(
+  baseDir: string | undefined,
+  rawFilePath: string,
+): string | null {
+  const trimmedBase = baseDir?.trim() ?? '';
+  const trimmedFile = rawFilePath.trim();
+  if (
+    trimmedBase.length === 0 ||
+    trimmedFile.length === 0 ||
+    trimmedFile === '/dev/null'
+  ) {
+    return null;
+  }
+
+  const normalizedBase = normalizePosixPath(trimmedBase).replace(/\/+$/, '');
+  // diff2html and Git status both supply worktree-relative names.
+  const normalizedRel = normalizePosixPath(trimmedFile);
+  if (normalizedRel.length === 0 || normalizedRel.startsWith('/')) {
+    return null;
+  }
+
+  const segments = normalizedRel.split('/');
+  if (segments.some((segment) => segment === '..')) {
+    return null;
+  }
+
+  const cleanSegments = segments.filter(
+    (segment) => segment.length > 0 && segment !== '.',
+  );
+  if (cleanSegments.length === 0) {
+    return null;
+  }
+
+  const joined = `${normalizedBase}/${cleanSegments.join('/')}`;
+  const expectedPrefix = normalizedBase.endsWith('/')
+    ? normalizedBase
+    : `${normalizedBase}/`;
+  return joined.startsWith(expectedPrefix) ? joined : null;
+}
+
 interface DiffFileCardProps {
   readonly file: ParsedDiffFile;
   readonly fileKey: string;
   readonly toneClasses: DiffToneClasses;
   readonly collapsed: boolean;
   readonly onToggle: () => void;
+  readonly openTargetPath: string | null;
+  readonly onOpenFile: ((filePath: string) => void) | null;
 }
 
 function DiffFileCard({
@@ -309,6 +354,8 @@ function DiffFileCard({
   toneClasses,
   collapsed,
   onToggle,
+  openTargetPath,
+  onOpenFile,
 }: DiffFileCardProps) {
   const displayName = getDisplayFileName(file);
   const statusLabel = getFileStatusLabel(file);
@@ -318,42 +365,60 @@ function DiffFileCard({
       data-testid="diff-file-card"
       className={`overflow-hidden rounded-lg border ${toneClasses.card}`}
     >
-      <button
-        type="button"
-        onClick={onToggle}
-        aria-expanded={!collapsed}
-        className={`flex w-full items-center justify-between gap-3 border-b px-3 py-2 text-left transition ${toneClasses.cardHeader}`}
+      <div
+        className={`flex w-full items-center justify-between gap-2 border-b px-3 py-2 transition ${toneClasses.cardHeader}`}
       >
-        <span className="flex min-w-0 items-center gap-2">
-          {collapsed ? (
-            <ChevronRight
-              className={`h-3.5 w-3.5 shrink-0 ${toneClasses.icon}`}
-              aria-hidden="true"
-            />
-          ) : (
-            <ChevronDown
-              className={`h-3.5 w-3.5 shrink-0 ${toneClasses.icon}`}
-              aria-hidden="true"
-            />
-          )}
-          <span
-            className={`truncate font-mono text-xs font-medium ${toneClasses.fileName}`}
-          >
-            {displayName}
-          </span>
-          {statusLabel !== null && (
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-expanded={!collapsed}
+          className="flex min-w-0 flex-1 items-center justify-between gap-3 text-left"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            {collapsed ? (
+              <ChevronRight
+                className={`h-3.5 w-3.5 shrink-0 ${toneClasses.icon}`}
+                aria-hidden="true"
+              />
+            ) : (
+              <ChevronDown
+                className={`h-3.5 w-3.5 shrink-0 ${toneClasses.icon}`}
+                aria-hidden="true"
+              />
+            )}
             <span
-              className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${toneClasses.statusBadge}`}
+              className={`truncate font-mono text-xs font-medium ${toneClasses.fileName}`}
             >
-              {statusLabel}
+              {displayName}
             </span>
-          )}
-        </span>
-        <span className="flex shrink-0 items-center gap-2 font-mono text-xs">
-          <span className="text-emerald-400">+{file.addedLines}</span>
-          <span className="text-rose-400">-{file.deletedLines}</span>
-        </span>
-      </button>
+            {statusLabel !== null && (
+              <span
+                className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${toneClasses.statusBadge}`}
+              >
+                {statusLabel}
+              </span>
+            )}
+          </span>
+          <span className="flex shrink-0 items-center gap-2 font-mono text-xs">
+            <span className="text-emerald-400">+{file.addedLines}</span>
+            <span className="text-rose-400">-{file.deletedLines}</span>
+          </span>
+        </button>
+
+        {onOpenFile !== null && openTargetPath !== null && !file.isDeleted && (
+          <button
+            type="button"
+            onClick={() => {
+              onOpenFile(openTargetPath);
+            }}
+            aria-label={`Open ${displayName} in Side Pane`}
+            className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-700"
+          >
+            <ExternalLink className="h-3 w-3" aria-hidden="true" />
+            <span>Open in Side Pane</span>
+          </button>
+        )}
+      </div>
 
       {!collapsed && (
         <div className="overflow-x-auto">
@@ -418,6 +483,8 @@ export interface UnifiedDiffViewerProps {
   readonly diffResponse: SessionDiffResponse;
   readonly variant?: 'compact' | 'full';
   readonly tone?: DiffViewerTone;
+  readonly baseDir?: string;
+  readonly onOpenFile?: (filePath: string) => unknown;
 }
 
 /**
@@ -428,7 +495,54 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
   diffResponse,
   variant = 'full',
   tone = 'slate',
+  baseDir: fallbackDir,
+  onOpenFile,
 }: UnifiedDiffViewerProps) {
+  const baseDir = diffResponse.worktreeRoot ?? fallbackDir;
+  const transport = useDashboardTransport();
+  const [hostOpenDisabled, setHostOpenDisabled] = useState(false);
+
+  const canOpenInHost =
+    onOpenFile !== undefined ||
+    (transport.openFileInHost !== undefined &&
+      transport.canOpenFileInHost?.() !== false &&
+      !hostOpenDisabled);
+
+  const openHandler = useMemo(() => {
+    const resolved =
+      onOpenFile ??
+      (transport.openFileInHost !== undefined
+        ? (filePath: string) => transport.openFileInHost?.(filePath)
+        : undefined);
+    if (
+      resolved === undefined ||
+      !canOpenInHost ||
+      (baseDir?.trim() ?? '').length === 0
+    ) {
+      return null;
+    }
+    return (filePath: string): void => {
+      void Promise.resolve(resolved(filePath))
+        .then((result) => {
+          if (result === false) {
+            if (transport.canOpenFileInHost?.() === false) {
+              setHostOpenDisabled(true);
+            }
+            dashboardStore
+              .getState()
+              .setLastError('Unable to open file in host side pane.');
+          }
+        })
+        .catch((error: unknown) => {
+          const message =
+            error instanceof Error && error.message.trim().length > 0
+              ? error.message
+              : 'Unable to open file in host side pane.';
+          dashboardStore.getState().setLastError(message);
+        });
+    };
+  }, [onOpenFile, transport, baseDir, canOpenInHost]);
+
   const toneClasses = DIFF_TONE_CLASSES[tone];
   const { diff, untrackedFiles } = diffResponse;
   const hasDiffContent = diff.trim().length > 0;
@@ -493,6 +607,9 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
                 )}`;
                 const defaultCollapsed = initialCollapsed[index] ?? false;
                 const isCollapsed = overrides[fileKey] ?? defaultCollapsed;
+                const openTargetPath = file.isDeleted
+                  ? null
+                  : resolveOpenableFilePath(baseDir, file.newName);
                 return (
                   <DiffFileCard
                     key={fileKey}
@@ -500,6 +617,8 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
                     fileKey={fileKey}
                     toneClasses={toneClasses}
                     collapsed={isCollapsed}
+                    openTargetPath={openTargetPath}
+                    onOpenFile={openHandler}
                     onToggle={() => {
                       setToggleState((prev) => {
                         const baseOverrides =
@@ -570,14 +689,42 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
                 <p className="font-mono text-xs font-medium text-emerald-300">
                   + {untracked.path}
                 </p>
-                {untracked.truncated === true && (
-                  <span
-                    data-testid="untracked-daemon-truncated-badge"
-                    className="rounded border border-amber-500/40 bg-amber-950/30 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
-                  >
-                    Truncated by daemon
-                  </span>
-                )}
+                <div className="flex shrink-0 items-center gap-2">
+                  {untracked.truncated === true && (
+                    <span
+                      data-testid="untracked-daemon-truncated-badge"
+                      className="rounded border border-amber-500/40 bg-amber-950/30 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                    >
+                      Truncated by daemon
+                    </span>
+                  )}
+                  {openHandler !== null &&
+                    (() => {
+                      const targetPath = resolveOpenableFilePath(
+                        baseDir,
+                        untracked.path,
+                      );
+                      if (targetPath === null) {
+                        return null;
+                      }
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            openHandler(targetPath);
+                          }}
+                          aria-label={`Open ${untracked.path} in Side Pane`}
+                          className="inline-flex shrink-0 items-center gap-1 rounded border border-zinc-700 bg-zinc-800 px-2 py-0.5 text-[11px] font-medium text-zinc-200 transition hover:bg-zinc-700"
+                        >
+                          <ExternalLink
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          />
+                          <span>Open in Side Pane</span>
+                        </button>
+                      );
+                    })()}
+                </div>
               </div>
               {untracked.binary ? (
                 <p className={`mt-1 text-xs ${toneClasses.emptyText}`}>

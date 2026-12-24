@@ -103,7 +103,8 @@ export async function postStatusToDaemon(
           },
         },
         (res) => {
-          res.resume();
+          // Do not let a stalled response body keep the hook alive.
+          res.destroy();
           const status = res.statusCode ?? 0;
           finish(status >= 200 && status < 300);
         },

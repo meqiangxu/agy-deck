@@ -2,20 +2,80 @@
 
 :root {
   color-scheme: dark;
-}
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  background-color: #09090b;
-  color: #f4f4f5;
-  font-family:
+  --agy-bg-primary: var(--color-background-primary, #09090b);
+  --agy-bg-secondary: var(--color-background-secondary, #18181b);
+  --agy-bg-tertiary: var(--color-background-tertiary, #27272a);
+  --agy-text-primary: var(--color-text-primary, #f4f4f5);
+  --agy-text-secondary: var(--color-text-secondary, #a1a1aa);
+  --agy-border-primary: var(--color-border-primary, #27272a);
+  --agy-border-secondary: var(--color-border-secondary, #3f3f46);
+  --agy-font-sans: var(
+    --font-sans,
     ui-sans-serif,
     system-ui,
     -apple-system,
     BlinkMacSystemFont,
     'Segoe UI',
     Roboto,
-    sans-serif;
+    sans-serif
+  );
+}
+
+/* Host variables set inline by the SDK take precedence over these defaults. */
+:root[data-theme='light'] {
+  --color-background-primary: #fff;
+  --color-text-primary: #18181b;
+  --color-text-secondary: #52525b;
+  --color-border-primary: #d4d4d8;
+}
+
+:root[data-theme='light'] main {
+  --color-slate-100: var(--agy-text-primary);
+  --color-zinc-100: var(--agy-text-primary);
+  --color-slate-200: var(--agy-text-primary);
+  --color-zinc-200: var(--agy-text-primary);
+  --color-slate-300: var(--agy-text-secondary);
+  --color-zinc-300: var(--agy-text-secondary);
+  --color-slate-400: var(--agy-text-secondary);
+  --color-zinc-400: var(--agy-text-secondary);
+  --color-slate-700: var(--agy-border-primary);
+  --color-zinc-700: var(--agy-border-primary);
+  --color-slate-800: var(--color-background-tertiary, #e4e4e7);
+  --color-zinc-800: var(--color-slate-800);
+  --color-slate-900: var(--color-background-secondary, #f4f4f5);
+  --color-zinc-900: var(--color-slate-900);
+  --color-slate-950: var(--agy-bg-primary);
+  --color-zinc-950: var(--agy-bg-primary);
+
+  --color-amber-200: var(--color-amber-800);
+  --color-emerald-200: var(--color-emerald-800);
+  --color-emerald-950: var(--color-emerald-100);
+  --color-red-200: var(--color-red-800);
+  --color-red-300: var(--color-red-800);
+  --color-red-900: var(--color-red-100);
+  --color-red-950: var(--color-red-50);
+  --color-rose-100: var(--color-rose-800);
+  --color-rose-200: var(--color-rose-800);
+  --color-rose-900: var(--color-rose-50);
+  --color-rose-950: var(--color-rose-50);
+  --color-sky-200: var(--color-sky-800);
+  --color-sky-950: var(--color-sky-100);
+  --color-violet-300: var(--color-violet-800);
+}
+
+:root[data-theme='light'] :is(.agy-chrome, main) {
+  --color-indigo-300: var(--color-indigo-800);
+  --color-emerald-300: var(--color-emerald-800);
+  --color-amber-300: var(--color-amber-800);
+  --color-sky-300: var(--color-sky-800);
+  --color-rose-300: var(--color-rose-800);
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: var(--agy-bg-primary);
+  color: var(--agy-text-primary);
+  font-family: var(--agy-font-sans);
   -webkit-font-smoothing: antialiased;
 }

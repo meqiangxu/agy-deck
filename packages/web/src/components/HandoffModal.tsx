@@ -14,8 +14,8 @@ import { type SubmitEvent, useEffect, useRef, useState } from 'react';
 import {
   type SessionActionRequestOptions,
   isRouteUnavailableError,
-  postSessionHandoff,
 } from '../api/client.js';
+import { getDashboardTransport } from '../transport/registry.js';
 import { ContextUsageBar } from '../features/mission-control/ContextUsageBar.js';
 import { clampContextUsagePct } from '../features/mission-control/mission-control-utils.js';
 import { useDashboardStore } from '../store/dashboard-store.js';
@@ -409,12 +409,24 @@ function HandoffModalContent({
   );
 }
 
+function defaultHandoffSender(
+  sessionId: string,
+  request: SessionHandoffRequest,
+  options?: SessionActionRequestOptions,
+): Promise<SessionHandoffResponse> {
+  return getDashboardTransport().handoffSession(
+    sessionId,
+    request,
+    options?.signal,
+  );
+}
+
 /**
  * Modal dialog for handing off an active or idle session to a fresh child
  * session with generated summary context and parent lineage.
  */
 export function HandoffModal({
-  onHandoff = postSessionHandoff,
+  onHandoff = defaultHandoffSender,
 }: HandoffModalProps) {
   const handoffSessionId = useDashboardStore((state) => state.handoffSessionId);
 

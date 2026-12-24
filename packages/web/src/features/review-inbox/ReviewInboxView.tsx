@@ -9,7 +9,7 @@ import {
   Loader2,
   RefreshCw,
 } from 'lucide-react';
-import { memo, useCallback, useMemo, useState } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { StatusBadge } from '../../components/common/StatusBadge.js';
 import { UnifiedDiffViewer } from '../../components/diff/UnifiedDiffViewer.js';
@@ -225,6 +225,11 @@ const ReviewSessionDetail = memo(function ReviewSessionDetail({
             diffResponse={diffState.data}
             variant="full"
             tone="zinc"
+            baseDir={
+              session.isWorktree
+                ? session.cwd
+                : (session.repoRoot ?? session.cwd)
+            }
           />
         )}
       </div>
@@ -251,7 +256,10 @@ export function ReviewInboxView({
   );
   const selectSession = useDashboardStore((state) => state.selectSession);
   const recordQuickReply = useDashboardStore((state) => state.recordQuickReply);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const activeSessionId = useDashboardStore((state) => state.reviewSessionId);
+  const setActiveSessionId = useDashboardStore(
+    (state) => state.selectReviewSession,
+  );
 
   const handleInspectSession = useCallback(
     (sessionId: string) => {

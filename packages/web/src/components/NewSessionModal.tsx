@@ -11,10 +11,8 @@ import {
   useState,
 } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import {
-  type SessionActionRequestOptions,
-  createSession,
-} from '../api/client.js';
+import { type SessionActionRequestOptions } from '../api/client.js';
+import { getDashboardTransport } from '../transport/registry.js';
 import { useDashboardStore } from '../store/dashboard-store.js';
 import { selectRecentDirectories } from '../store/selectors.js';
 
@@ -412,9 +410,16 @@ function NewSessionModalContent({
   );
 }
 
+function defaultSessionCreator(
+  request: CreateSessionRequest,
+  options?: SessionActionRequestOptions,
+): Promise<CreateSessionResponse> {
+  return getDashboardTransport().createSession(request, options?.signal);
+}
+
 /** Modal dialog for launching a new Antigravity CLI session. */
 export function NewSessionModal({
-  onCreateSession = createSession,
+  onCreateSession = defaultSessionCreator,
 }: NewSessionModalProps) {
   const isOpen = useDashboardStore((state) => state.isNewSessionModalOpen);
 

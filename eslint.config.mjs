@@ -139,6 +139,7 @@ export default tseslint.config(
   {
     ignores: [
       '**/dist/**',
+      '**/dist-mcp/**',
       '**/build/**',
       '**/coverage/**',
       '**/node_modules/**',
@@ -208,7 +209,10 @@ export default tseslint.config(
     },
   },
   {
-    files: ['**/*.config.{ts,mts,mjs,js,cjs}'],
+    files: [
+      '**/*.config.{ts,mts,mjs,js,cjs}',
+      '**/*.config.*.{ts,mts,mjs,js,cjs}',
+    ],
     rules: {
       'no-restricted-syntax': [
         'error',

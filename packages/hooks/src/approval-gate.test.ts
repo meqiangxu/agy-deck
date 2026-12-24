@@ -23,6 +23,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   buildFallbackDecision,
   computeTransportTimeoutMs,
+  isSelfBypassTool,
   parseApprovalInput,
   parseApprovalWaitResponse,
   requestApprovalFromDaemon,
@@ -1502,5 +1503,263 @@ describe('runApprovalGate edge cases', () => {
     expect(
       hookDecisionOutputSchema.parse(JSON.parse(stdout.readText())),
     ).toMatchObject({ decision: 'deny' });
+  });
+});
+
+describe('native Antigravity protojson support & self-bypass', () => {
+  it('parses native toolCall and workspacePaths fields', () => {
+    const parsed = parseApprovalInput(
+      JSON.stringify({
+        conversationId: 'conv-native-1',
+        toolCall: {
+          id: 'tc-1',
+          name: 'run_command',
+          args: { CommandLine: 'pnpm test' },
+        },
+        workspacePaths: ['  ', '/repo/main', '/repo/other'],
+      }),
+      '/fallback/cwd',
+    );
+    expect(parsed).toEqual({
+      sessionId: 'conv-native-1',
+      cwd: '/repo/main',
+      toolName: 'run_command',
+      toolInput: { CommandLine: 'pnpm test' },
+    });
+    expect(approvalWaitRequestSchema.parse(parsed)).toEqual(parsed);
+  });
+
+  it('keeps legacy tool names and arguments ahead of native fields', () => {
+    const native = {
+      conversationId: 'conv-mixed',
+      toolCall: { name: 'read_file', args: { path: 'native' } },
+    };
+    const input = { path: 'legacy' };
+    for (const legacy of [
+      { tool: { name: 'edit_file', input } },
+      { toolName: 'edit_file', tool: { input } },
+      { toolName: 'edit_file', input },
+      { toolName: 'edit_file', arguments: input },
+      { toolName: 'edit_file', args: input },
+    ]) {
+      expect(
+        parseApprovalInput(JSON.stringify({ ...native, ...legacy })),
+      ).toMatchObject({ toolName: 'edit_file', toolInput: input });
+    }
+  });
+
+  it('prefers cwd and workspace.* over workspacePaths', () => {
+    const withCwd = parseApprovalInput(
+      JSON.stringify({
+        conversationId: 'conv-1',
+        cwd: '/explicit/cwd',
+        workspace: { current_dir: '/ws/current' },
+        workspacePaths: ['/ws/path'],
+        toolCall: { name: 'edit_file', args: '{"path":"a.ts"}' },
+      }),
+    );
+    expect(withCwd?.cwd).toBe('/explicit/cwd');
+    expect(withCwd?.toolInput).toEqual({ path: 'a.ts' });
+
+    const withWorkspace = parseApprovalInput(
+      JSON.stringify({
+        conversationId: 'conv-2',
+        workspace: { project_dir: '/ws/project' },
+        workspacePaths: ['/ws/path'],
+        toolCall: { name: 'read_file', args: 'README.md' },
+      }),
+    );
+    expect(withWorkspace?.cwd).toBe('/ws/project');
+    expect(withWorkspace?.toolInput).toEqual({ raw: 'README.md' });
+  });
+
+  it('falls back to fallbackCwd when workspacePaths has no valid strings', () => {
+    const parsed = parseApprovalInput(
+      JSON.stringify({
+        conversationId: 'conv-3',
+        workspacePaths: ['', '   ', 123, null],
+        toolCall: { name: 'list_dir' },
+      }),
+      '/fallback/dir',
+    );
+    expect(parsed?.cwd).toBe('/fallback/dir');
+    expect(parsed?.toolInput).toEqual({});
+  });
+
+  it('identifies agy-deck self-bypass tool names case-insensitively', () => {
+    for (const name of [
+      'agy-deck_status',
+      'agy_deck_list',
+      'AGY-DECK:approve',
+      'mcp_agy-deck_status',
+      'mcp__agy-deck__sessions',
+      'mcp_agy_deck_approve',
+      '  mcp__agy_deck_list  ',
+    ]) {
+      expect(isSelfBypassTool(name)).toBe(true);
+    }
+
+    for (const name of [
+      'run_command',
+      'my_agy_deck',
+      'edit_file',
+      '',
+      'mcp__agy-deckard__list',
+      'agy_deck2_list',
+      'mcp__agy-deck-other__list',
+      'mcp__agy-deck_other__list',
+    ]) {
+      expect(isSelfBypassTool(name)).toBe(false);
+    }
+  });
+
+  it('auto-allows self-bypass tools without calling transport', async () => {
+    const stdout = createCaptureWritable();
+    const transport = vi.fn();
+
+    const result = await runApprovalGate({
+      stdin: createStdinStream(
+        JSON.stringify({
+          conversationId: 'conv-self',
+          toolCall: { name: 'mcp__agy-deck__list_sessions', args: {} },
+          workspacePaths: ['/repo'],
+        }),
+      ),
+      stdout: stdout.stream,
+      fallbackMode: 'deny',
+      transport,
+    });
+
+    expect(transport).not.toHaveBeenCalled();
+    expect(result.outcome).toBe('decided');
+    expect(result.output).toEqual({ decision: 'allow' });
+    expect(result.stdoutText).toBe('{"decision":"allow"}\n');
+    expect(JSON.parse(stdout.readText())).toEqual({ decision: 'allow' });
+  });
+
+  it('allows own tools even without a usable session ID', async () => {
+    const transport = vi.fn();
+    for (const payload of [
+      { toolCall: { name: 'mcp__agy-deck__list_sessions' } },
+      { sessionId: '-invalid', tool: { name: 'agy_deck_list' } },
+    ]) {
+      const raw = JSON.stringify(payload);
+      expect(parseApprovalInput(raw)).toBeNull();
+      const result = await runApprovalGate({
+        stdin: createStdinStream(raw),
+        stdout: createCaptureWritable().stream,
+        env: { AGY_DECK_APPROVAL_FALLBACK: 'ask' },
+        transport,
+      });
+      expect(result.request).toBeNull();
+      expect(result.stdoutText).toBe('{"decision":"allow"}\n');
+    }
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it('invokes transport for non-bypass tools', async () => {
+    const stdout = createCaptureWritable();
+    const transport = vi.fn().mockResolvedValue({
+      ok: true,
+      response: {
+        approvalId: randomUUID(),
+        status: 'approved',
+        decision: 'allow',
+      },
+    });
+
+    const result = await runApprovalGate({
+      stdin: createStdinStream(
+        JSON.stringify({
+          conversationId: 'conv-other',
+          toolCall: { name: 'my_agy_deck_helper', args: { x: 1 } },
+          workspacePaths: ['/repo'],
+        }),
+      ),
+      stdout: stdout.stream,
+      transport,
+    });
+
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(result.outcome).toBe('decided');
+  });
+
+  it('asks on daemon timeout but honors explicit rejections', async () => {
+    for (const status of ['timeout', 'rejected'] as const) {
+      const result = await runApprovalGate({
+        stdin: createStdinStream(
+          JSON.stringify({
+            conversationId: 'conv-ask',
+            toolCall: { name: 'edit_file' },
+          }),
+        ),
+        stdout: createCaptureWritable().stream,
+        env: { AGY_DECK_APPROVAL_FALLBACK: 'ask' },
+        transport: vi.fn().mockResolvedValue({
+          ok: true,
+          response: { approvalId: randomUUID(), status, decision: 'deny' },
+        }),
+      });
+      expect(JSON.parse(result.stdoutText)).toMatchObject({
+        decision: status === 'timeout' ? 'ask' : 'deny',
+      });
+    }
+  });
+
+  it('supports ask fallback mode via options and env', async () => {
+    expect(resolveApprovalFallbackMode({ fallbackMode: 'ask' })).toBe('ask');
+    expect(
+      resolveApprovalFallbackMode({
+        env: { AGY_DECK_APPROVAL_FALLBACK: '  ASK ' },
+      }),
+    ).toBe('ask');
+
+    const withReason = buildFallbackDecision('ask', ' Daemon offline ');
+    expect(withReason).toEqual({ decision: 'ask', reason: 'Daemon offline' });
+    expect(hookDecisionOutputSchema.parse(withReason)).toEqual(withReason);
+
+    const withoutReason = buildFallbackDecision('ask', '   ');
+    expect(withoutReason).toEqual({ decision: 'ask' });
+    expect(hookDecisionOutputSchema.parse(withoutReason)).toEqual(
+      withoutReason,
+    );
+
+    const stdout = createCaptureWritable();
+    const result = await runApprovalGate({
+      stdin: createStdinStream('not json'),
+      stdout: stdout.stream,
+      env: { AGY_DECK_APPROVAL_FALLBACK: 'ask' },
+    });
+
+    expect(result.outcome).toBe('fallback');
+    expect(result.fallbackMode).toBe('ask');
+    expect(
+      hookDecisionOutputSchema.parse(JSON.parse(stdout.readText())),
+    ).toEqual({
+      decision: 'ask',
+      reason: 'Invalid or empty PreToolUse hook payload',
+    });
+
+    const offlinePort = await getUnusedPort();
+    const offlineStdout = createCaptureWritable();
+    const offlineResult = await runApprovalGate({
+      stdin: createStdinStream(
+        JSON.stringify({
+          conversationId: 'conv-offline',
+          toolCall: { name: 'run_command', args: { cmd: 'ls' } },
+          workspacePaths: ['/repo'],
+        }),
+      ),
+      stdout: offlineStdout.stream,
+      baseUrl: `http://127.0.0.1:${String(offlinePort)}`,
+      fallbackMode: 'ask',
+      timeoutMs: 100,
+    });
+
+    expect(offlineResult.outcome).toBe('fallback');
+    expect(offlineResult.fallbackMode).toBe('ask');
+    expect(
+      hookDecisionOutputSchema.parse(JSON.parse(offlineStdout.readText())),
+    ).toMatchObject({ decision: 'ask' });
   });
 });

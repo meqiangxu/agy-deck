@@ -45,9 +45,9 @@ export function SidebarNav() {
   return (
     <nav
       aria-label="Primary navigation"
-      className="flex w-56 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950/70 p-3"
+      className="agy-chrome flex w-56 shrink-0 flex-col border-r border-[var(--color-border-primary,#27272a)] bg-[var(--color-background-primary,#09090b)]/70 p-3"
     >
-      <div className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+      <div className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider text-[var(--color-text-secondary,#71717a)]">
         Workspace
       </div>
       <ul className="flex flex-col gap-1">
@@ -65,7 +65,7 @@ export function SidebarNav() {
                 className={`flex w-full items-center justify-between rounded-md px-2.5 py-2 text-left text-sm font-medium transition ${
                   isActive
                     ? 'bg-zinc-800 text-zinc-100'
-                    : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                    : 'text-[var(--agy-text-secondary)] hover:bg-zinc-900 hover:text-zinc-200'
                 }`}
               >
                 <span className="flex items-center gap-2.5">
