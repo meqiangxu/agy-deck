@@ -2,20 +2,30 @@
 
 :root {
   color-scheme: dark;
-}
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  background-color: #09090b;
-  color: #f4f4f5;
-  font-family:
+  --agy-bg-primary: var(--color-background-primary, #09090b);
+  --agy-bg-secondary: var(--color-background-secondary, #18181b);
+  --agy-bg-tertiary: var(--color-background-tertiary, #27272a);
+  --agy-text-primary: var(--color-text-primary, #f4f4f5);
+  --agy-text-secondary: var(--color-text-secondary, #a1a1aa);
+  --agy-border-primary: var(--color-border-primary, #27272a);
+  --agy-border-secondary: var(--color-border-secondary, #3f3f46);
+  --agy-font-sans: var(
+    --font-sans,
     ui-sans-serif,
     system-ui,
     -apple-system,
     BlinkMacSystemFont,
     'Segoe UI',
     Roboto,
-    sans-serif;
+    sans-serif
+  );
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: var(--agy-bg-primary);
+  color: var(--agy-text-primary);
+  font-family: var(--agy-font-sans);
   -webkit-font-smoothing: antialiased;
 }

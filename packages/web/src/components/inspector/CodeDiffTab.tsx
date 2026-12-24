@@ -147,7 +147,13 @@ export function CodeDiffTab({
       )}
 
       {diffState.status === 'loaded' && !showCleanBanner && (
-        <UnifiedDiffViewer diffResponse={diffState.data} variant="compact" />
+        <UnifiedDiffViewer
+          diffResponse={diffState.data}
+          variant="compact"
+          baseDir={
+            session.isWorktree ? session.cwd : (session.repoRoot ?? session.cwd)
+          }
+        />
       )}
     </div>
   );

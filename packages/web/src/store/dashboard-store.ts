@@ -7,12 +7,8 @@ import {
 } from '@agy-deck/shared';
 import { useStore } from 'zustand';
 import { createStore, type StoreApi } from 'zustand/vanilla';
-import {
-  DaemonApiError,
-  archiveSession as archiveSessionRequest,
-  decideApproval as decideApprovalRequest,
-  fetchSessions,
-} from '../api/client.js';
+import { DaemonApiError } from '../api/client.js';
+import { getDashboardTransport } from '../transport/registry.js';
 import { type MissionControlGroupBy } from '../features/mission-control/mission-control-utils.js';
 import {
   DEFAULT_MAX_ACTIVITY_ENTRIES,
@@ -64,7 +60,10 @@ export interface DashboardState {
 /** Actions mutating the dashboard Zustand store. */
 export interface DashboardActions {
   applyWsEvent: (event: WsEvent) => void;
-  hydrateSnapshot: (snapshot: InitStatePayload) => void;
+  hydrateSnapshot: (
+    snapshot: InitStatePayload,
+    options?: { readonly clearLastError?: boolean },
+  ) => void;
   setConnectionStatus: (status: ConnectionStatus) => void;
   setLastError: (error: string | null) => void;
   setActiveView: (view: DashboardView) => void;
@@ -229,10 +228,12 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
   return createStore<DashboardStore>((set, get) => ({
     ...createInitialState(),
 
-    hydrateSnapshot: (snapshot) => {
+    hydrateSnapshot: (snapshot, options) => {
       latestRefreshToken += 1;
       set((state) =>
-        buildHydratedState(state, snapshot, { clearLastError: true }),
+        buildHydratedState(state, snapshot, {
+          clearLastError: options?.clearLastError ?? true,
+        }),
       );
     },
 
@@ -397,7 +398,7 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
       const seqAtStart = wsEventSeq;
       latestRefreshToken += 1;
       const refreshToken = latestRefreshToken;
-      const snapshot = await fetchSessions();
+      const snapshot = await getDashboardTransport().getSessions();
       if (wsEventSeq !== seqAtStart || refreshToken !== latestRefreshToken) {
         return;
       }
@@ -420,7 +421,10 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
       }));
 
       try {
-        const response = await decideApprovalRequest(id, payload);
+        const response = await getDashboardTransport().decideApproval(
+          id,
+          payload,
+        );
         get().applyWsEvent({
           type: 'APPROVAL_RESOLVED',
           payload: response.approval,
@@ -465,7 +469,7 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
       }));
 
       try {
-        const response = await archiveSessionRequest(id);
+        const response = await getDashboardTransport().archiveSession(id);
         get().applyWsEvent({
           type: 'SESSION_UPSERT',
           payload: response.session,

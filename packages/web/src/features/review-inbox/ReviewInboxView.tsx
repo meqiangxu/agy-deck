@@ -225,6 +225,11 @@ const ReviewSessionDetail = memo(function ReviewSessionDetail({
             diffResponse={diffState.data}
             variant="full"
             tone="zinc"
+            baseDir={
+              session.isWorktree
+                ? session.cwd
+                : (session.repoRoot ?? session.cwd)
+            }
           />
         )}
       </div>

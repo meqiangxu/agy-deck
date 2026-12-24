@@ -1,7 +1,7 @@
 import { FlaskConical, Plus, Wifi, WifiOff } from 'lucide-react';
 import { useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { seedMockData } from '../api/client.js';
+import { getDashboardTransport } from '../transport/registry.js';
 import {
   type ConnectionStatus,
   useDashboardStore,
@@ -53,7 +53,7 @@ export function TopBar({ showDevTools = import.meta.env.DEV }: TopBarProps) {
     setIsSeeding(true);
     setLastError(null);
     try {
-      await seedMockData();
+      await getDashboardTransport().seedMockData();
     } catch (error) {
       const message =
         error instanceof Error ? error.message : 'Failed to seed mock data';
@@ -64,7 +64,7 @@ export function TopBar({ showDevTools = import.meta.env.DEV }: TopBarProps) {
   };
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-zinc-800 bg-zinc-950 px-4">
+    <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--color-border-primary,#27272a)] bg-[var(--color-background-primary,#09090b)] px-4">
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-2">
           <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-indigo-500/20 text-xs font-bold text-indigo-300 ring-1 ring-indigo-500/40">

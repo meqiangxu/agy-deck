@@ -4,7 +4,8 @@ import {
   type SessionState,
 } from '@agy-deck/shared';
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { isRouteUnavailableError, postSessionReply } from '../api/client.js';
+import { isRouteUnavailableError } from '../api/client.js';
+import { getDashboardTransport } from '../transport/registry.js';
 
 /** Signature for sending a quick reply (injectable for tests / #12). */
 export type SessionReplySender = (
@@ -66,6 +67,13 @@ export function formatSessionReplyError(
   return error instanceof Error ? error.message : fallbackMessage;
 }
 
+function defaultReplySender(
+  sessionId: string,
+  request: SessionReplyRequest,
+): Promise<SessionReplyResponse> {
+  return getDashboardTransport().postSessionReply(sessionId, request);
+}
+
 /**
  * Shared reply composer hook managing per-session drafts, submission state,
  * `Cmd/Ctrl + Enter` shortcut, synchronous double-submit guard, and unmount
@@ -73,7 +81,7 @@ export function formatSessionReplyError(
  */
 export function useSessionReplyComposer({
   session,
-  onSendReply = postSessionReply,
+  onSendReply = defaultReplySender,
   onReplyRecorded,
   onSuccess,
   onError,

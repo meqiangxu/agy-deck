@@ -1,6 +1,7 @@
 import { type SessionDiffResponse, type SessionState } from '@agy-deck/shared';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { fetchSessionDiff, isRouteUnavailableError } from '../../api/client.js';
+import { isRouteUnavailableError } from '../../api/client.js';
+import { getDashboardTransport } from '../../transport/registry.js';
 import {
   getSessionConflictingFiles,
   normalizeSessionDirtyFileKey,
@@ -51,6 +52,13 @@ export interface UseSessionDiffResult {
   readonly refresh: () => Promise<void>;
 }
 
+function defaultDiffFetcher(
+  sessionId: string,
+  options?: { readonly signal?: AbortSignal },
+): Promise<SessionDiffResponse> {
+  return getDashboardTransport().getSessionDiff(sessionId, options?.signal);
+}
+
 /**
  * Fetches and manages `GET /api/sessions/:id/diff` state with AbortController
  * cancellation, stale-session protection, and conflict key calculation.
@@ -59,7 +67,7 @@ export function useSessionDiff({
   session,
   allSessions,
   peerDirtyFileKeys,
-  diffFetcher = fetchSessionDiff,
+  diffFetcher = defaultDiffFetcher,
   refreshTrigger,
 }: UseSessionDiffOptions): UseSessionDiffResult {
   const [rawDiffState, setRawDiffState] = useState<DiffLoadState>({

@@ -45,7 +45,7 @@ export function SidebarNav() {
   return (
     <nav
       aria-label="Primary navigation"
-      className="flex w-56 shrink-0 flex-col border-r border-zinc-800 bg-zinc-950/70 p-3"
+      className="flex w-56 shrink-0 flex-col border-r border-[var(--color-border-primary,#27272a)] bg-[var(--color-background-primary,#09090b)]/70 p-3"
     >
       <div className="mb-2 px-2 text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
         Workspace
