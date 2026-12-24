@@ -51,6 +51,8 @@ import {
   type TransportSubscribeOptions,
 } from './types.js';
 
+// Allow the daemon's 120s command timeout plus host and launch overhead.
+const CLI_TOOL_TIMEOUT_MS = 150_000;
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
 const INITIAL_CONNECT_RETRY_MS = 1_000;
 const MAX_CONNECT_RETRY_MS = 30_000;
@@ -130,7 +132,7 @@ export interface McpAppLike {
       name: string;
       arguments?: Record<string, unknown>;
     },
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; timeout?: number },
   ): Promise<ToolCallResultLike>;
   request<T extends StandardSchemaV1>(
     request: { method: string; params?: Record<string, unknown> },
@@ -359,6 +361,10 @@ export class McpAppTransport implements DashboardTransport {
   private stateRevision = 0;
   private lastSnapshotFingerprint: string | null = null;
   private pendingSnapshot: GetSessionsResponse | null = null;
+  private inputHint: TransportNavigationHint | undefined;
+  private inputTargetMissing = false;
+  private bootstrapSuperseded = false;
+  private pendingLaunchId: string | undefined;
   private pendingNavHint: TransportNavigationHint | null = null;
   private visibilityListener: (() => void) | null = null;
 
@@ -563,17 +569,21 @@ export class McpAppTransport implements DashboardTransport {
     );
   }
 
-  createSession(
+  async createSession(
     input: CreateSessionRequest,
     signal?: AbortSignal,
   ): Promise<CreateSessionResponse> {
     const validInput = createSessionRequestSchema.parse(input);
-    return this.callTool(
+    const result = await this.callTool(
       'app_launch_session',
       { ...validInput },
       createSessionResponseSchema,
       signal,
     );
+    // A host snapshot that already includes the new session can still be
+    // used. After multiple writes, reconcile from polling instead.
+    this.pendingLaunchId = result.session.id;
+    return result;
   }
 
   seedMockData(signal?: AbortSignal): Promise<DebugMockResponse> {
@@ -704,6 +714,15 @@ export class McpAppTransport implements DashboardTransport {
       return;
     }
     this.lastSnapshotFingerprint = fingerprint;
+    const input = this.inputHint;
+    const target = input?.sessionId;
+    if (input && target !== undefined && !this.bootstrapSuperseded) {
+      const missing = !snapshot.sessions.some((s) => s.id === target);
+      if (this.inputTargetMissing && !missing) {
+        this.emitNavigationHint(input);
+      }
+      this.inputTargetMissing = missing;
+    }
     if (handlers.onSnapshot !== undefined) {
       handlers.onSnapshot(snapshot);
     } else {
@@ -713,25 +732,44 @@ export class McpAppTransport implements DashboardTransport {
 
   private registerHostHandlers(): void {
     this.app.ontoolinput = (params) => {
+      this.bootstrapSuperseded = false;
+      this.pendingLaunchId = undefined;
+      this.inputTargetMissing = false;
       const hint = parseNavigationHint(params.arguments);
+      this.inputHint = hint;
       if (hint !== undefined) {
         this.emitNavigationHint(hint);
       }
     };
 
     this.app.ontoolresult = (result) => {
+      const input = this.inputHint;
+      this.inputHint = undefined;
       if (result.isError === true) {
         const error = mapToolErrorResult(result);
         this.activeHandlers?.onError?.(error.message);
         return;
       }
-      const hint = parseNavigationHint(result.structuredContent);
-      if (hint !== undefined) {
-        this.emitNavigationHint(hint);
-      }
+      // A result can arrive after a user action completed against polled
+      // state. Keep that state and let the next poll reconcile it.
       const parsed = getSessionsResponseSchema.safeParse(
         result.structuredContent,
       );
+      const launchId = this.pendingLaunchId;
+      if (
+        this.bootstrapSuperseded ||
+        (launchId !== undefined &&
+          parsed.success &&
+          !parsed.data.sessions.some((session) => session.id === launchId))
+      ) {
+        return;
+      }
+      const hint = parseNavigationHint(result.structuredContent);
+      if (hint !== undefined) {
+        this.emitNavigationHint({ ...input, ...hint });
+      } else if (input !== undefined && this.inputTargetMissing) {
+        this.emitNavigationHint(input);
+      }
       if (parsed.success) {
         this.invalidatePoll();
         if (this.activeHandlers !== null) {
@@ -743,6 +781,7 @@ export class McpAppTransport implements DashboardTransport {
     };
 
     this.app.ontoolcancelled = (params) => {
+      this.inputHint = undefined;
       if (
         typeof params.reason === 'string' &&
         params.reason.trim().length > 0
@@ -889,9 +928,15 @@ export class McpAppTransport implements DashboardTransport {
 
     let result: ToolCallResultLike;
     try {
+      const isCliTool =
+        name === 'app_reply_session' || name === 'app_handoff_session';
       result = await this.app.callServerTool(
         { name, arguments: args },
-        signal !== undefined ? { signal } : undefined,
+        isCliTool
+          ? { signal, timeout: CLI_TOOL_TIMEOUT_MS }
+          : signal !== undefined
+            ? { signal }
+            : undefined,
       );
     } catch (error) {
       throw normalizeThrownError(error);
@@ -931,6 +976,10 @@ export class McpAppTransport implements DashboardTransport {
     }
     if (name !== 'app_get_state' && name !== 'app_get_session_diff') {
       this.invalidatePoll();
+      this.inputHint = undefined;
+      if (name !== 'app_launch_session' || this.pendingLaunchId !== undefined) {
+        this.bootstrapSuperseded = true;
+      }
     }
     return parsed.data;
   }

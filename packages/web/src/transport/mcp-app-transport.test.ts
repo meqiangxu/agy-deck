@@ -271,6 +271,118 @@ describe('McpAppTransport', () => {
     unsubscribe();
   });
 
+  it('gives CLI tools time to finish without progress notifications', async () => {
+    const fake = createFakeApp();
+    const transport = new McpAppTransport({ app: fake.app });
+    const { signal } = new AbortController();
+    fake.callServerToolMock
+      .mockResolvedValueOnce({
+        structuredContent: { ok: true, sessionId: 'sess-1', repliedAt: NOW },
+      })
+      .mockResolvedValueOnce({
+        structuredContent: {
+          ok: true,
+          parentSessionId: 'sess-1',
+          childSession: makeSession({ id: 'child' }),
+          summary: 'Done',
+        },
+      });
+    await transport.postSessionReply('sess-1', { message: 'go' }, signal);
+    await transport.handoffSession('sess-1', {}, signal);
+    for (const [, options] of fake.callServerToolMock.mock.calls) {
+      expect(options?.signal).toBe(signal);
+      expect(options?.timeout).toBeGreaterThan(120_000);
+    }
+  });
+
+  it.each(['mission-control', 'review-inbox'] as const)(
+    'keeps the input session until the %s result arrives',
+    async (view) => {
+      const fake = createFakeApp();
+      const transport = new McpAppTransport({ app: fake.app });
+      const onNavigate = vi.fn();
+      const initial = makeSnapshot();
+      fake.callServerToolMock.mockResolvedValue({ structuredContent: initial });
+      const unsubscribe = transport.subscribe({
+        onEvent: vi.fn(),
+        onStatusChange: vi.fn(),
+        onNavigate,
+      });
+      fake.app.ontoolinput?.({ arguments: { sessionId: 'target' } });
+      await vi.advanceTimersByTimeAsync(0);
+      const target = makeSession({ id: 'target', dirtyFiles: ['app.ts'] });
+      fake.app.ontoolresult?.({
+        content: [],
+        structuredContent: {
+          ...makeSnapshot([...initial.sessions, target]),
+          view,
+        },
+      });
+      expect(onNavigate).toHaveBeenLastCalledWith({
+        view,
+        sessionId: 'target',
+      });
+      unsubscribe();
+    },
+  );
+
+  it('ignores bootstrap state overtaken by an approval or launch', async () => {
+    const fake = createFakeApp();
+    const transport = new McpAppTransport({ app: fake.app });
+    const onSnapshot = vi.fn();
+    const initial = makeSnapshot([makeSession()], [makeApproval()]);
+    fake.callServerToolMock.mockResolvedValue({ structuredContent: initial });
+    const unsubscribe = transport.subscribe({
+      onEvent: vi.fn(),
+      onStatusChange: vi.fn(),
+      onSnapshot,
+    });
+    fake.app.ontoolinput?.({ arguments: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onSnapshot).toHaveBeenCalledTimes(1);
+    fake.callServerToolMock.mockResolvedValueOnce({
+      structuredContent: {
+        ok: true,
+        approval: makeApproval({ status: 'approved' }),
+      },
+    });
+    await transport.decideApproval(makeApproval().id, { decision: 'allow' });
+    fake.app.ontoolresult?.({ content: [], structuredContent: initial });
+    expect(onSnapshot).toHaveBeenCalledTimes(1);
+    fake.app.ontoolinput?.({ arguments: {} });
+    fake.callServerToolMock.mockResolvedValueOnce({
+      structuredContent: { ok: true, session: makeSession({ id: 'new' }) },
+    });
+    await transport.createSession({ cwd: '/repo', prompt: 'go' });
+    fake.app.ontoolresult?.({ content: [], structuredContent: initial });
+    expect(onSnapshot).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it('reapplies a missing input target when the result supplies its session', async () => {
+    const fake = createFakeApp();
+    const transport = new McpAppTransport({ app: fake.app });
+    const onNavigate = vi.fn();
+    fake.callServerToolMock.mockResolvedValue({
+      structuredContent: makeSnapshot(),
+    });
+    const unsubscribe = transport.subscribe({
+      onEvent: vi.fn(),
+      onStatusChange: vi.fn(),
+      onNavigate,
+    });
+    const hint = { view: 'mission-control', sessionId: 'target' };
+    fake.app.ontoolinput?.({ arguments: hint });
+    await vi.advanceTimersByTimeAsync(0);
+    onNavigate.mockClear();
+    fake.app.ontoolresult?.({
+      content: [],
+      structuredContent: makeSnapshot([makeSession({ id: 'target' })]),
+    });
+    expect(onNavigate).toHaveBeenCalledWith(hint);
+    unsubscribe();
+  });
+
   it('registers host handlers before connect and applies initial + live theme', async () => {
     const fake = createFakeApp();
     fake.setHostContext({
