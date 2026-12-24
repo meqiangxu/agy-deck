@@ -2,6 +2,7 @@ import { type HookDecisionOutput } from '@agy-deck/shared';
 import { parseApprovalInput } from './approval-gate/parse.js';
 import {
   buildFallbackDecision,
+  isSelfBypassTool,
   resolveApprovalFallbackMode,
   serializeHookDecisionOutput,
   toHookDecisionOutput,
@@ -21,6 +22,7 @@ import { DEFAULT_MAX_STDIN_BYTES, readStdin } from './stdin.js';
 export { parseApprovalInput } from './approval-gate/parse.js';
 export {
   buildFallbackDecision,
+  isSelfBypassTool,
   resolveApprovalFallbackMode,
   serializeHookDecisionOutput,
   toHookDecisionOutput,
@@ -132,6 +134,18 @@ export async function runApprovalGate(
   const request = parseApprovalInput(rawInput, cwd, env);
   if (request === null) {
     return emitFallback(null, 'Invalid or empty PreToolUse hook payload');
+  }
+
+  if (isSelfBypassTool(request.toolName)) {
+    const output: HookDecisionOutput = { decision: 'allow' };
+    const stdoutText = writeDecisionToStdout(stdout, output);
+    return {
+      outcome: 'decided',
+      output,
+      stdoutText,
+      request,
+      fallbackMode,
+    };
   }
 
   const endpoint = resolveApprovalEndpoint({

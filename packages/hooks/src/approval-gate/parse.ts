@@ -18,6 +18,18 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+function pickFirstNonEmptyString(value: unknown): string | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  for (const item of value) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      return item.trim();
+    }
+  }
+  return undefined;
+}
+
 function pickValidSessionId(...values: unknown[]): string | undefined {
   for (const value of values) {
     const normalized = normalizeSessionId(value);
@@ -89,6 +101,7 @@ export function parseApprovalInput(
 
   const workspace = isRecord(parsed.workspace) ? parsed.workspace : undefined;
   const tool = isRecord(parsed.tool) ? parsed.tool : undefined;
+  const toolCall = isRecord(parsed.toolCall) ? parsed.toolCall : undefined;
 
   const sessionId = pickValidSessionId(
     env[AGY_DECK_SESSION_ID_ENV],
@@ -100,6 +113,7 @@ export function parseApprovalInput(
   const toolName = pickNonEmptyString(
     parsed.toolName,
     parsed.tool_name,
+    toolCall?.name,
     tool?.name,
   );
   if (!sessionId || !toolName) {
@@ -111,12 +125,14 @@ export function parseApprovalInput(
       parsed.cwd,
       workspace?.current_dir,
       workspace?.project_dir,
+      pickFirstNonEmptyString(parsed.workspacePaths),
       fallbackCwd,
     ) ?? process.cwd();
 
   const rawToolInput =
     parsed.toolInput ??
     parsed.tool_input ??
+    toolCall?.args ??
     tool?.input ??
     parsed.input ??
     parsed.arguments ??

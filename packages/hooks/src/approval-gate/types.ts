@@ -9,6 +9,7 @@ import {
 export const APPROVAL_FALLBACK_MODES = [
   'allow',
   'deny',
+  'ask',
   'passthrough',
 ] as const;
 

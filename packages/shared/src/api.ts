@@ -115,14 +115,19 @@ export const approvalWaitResponseSchema = z
     }
   }) satisfies z.ZodType<ApprovalWaitResponse>;
 
+/** Decisions emitted by the Antigravity PreToolUse hook. */
+export const HOOK_DECISIONS = ['allow', 'deny', 'ask'] as const;
+export const hookDecisionSchema = z.enum(HOOK_DECISIONS);
+export type HookDecision = z.infer<typeof hookDecisionSchema>;
+
 /** JSON written to stdout by the Antigravity PreToolUse hook. */
 export interface HookDecisionOutput {
-  decision: ApprovalDecision;
+  decision: HookDecision;
   reason?: string;
 }
 
 export const hookDecisionOutputSchema = z.object({
-  decision: approvalDecisionSchema,
+  decision: hookDecisionSchema,
   reason: z.string().optional(),
 }) satisfies z.ZodType<HookDecisionOutput>;
 

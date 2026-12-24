@@ -5,6 +5,15 @@ import {
 import { APPROVAL_FALLBACK_MODES, type ApprovalFallbackMode } from './types.js';
 
 const FALLBACK_MODE_SET: ReadonlySet<string> = new Set(APPROVAL_FALLBACK_MODES);
+const SELF_BYPASS_TOOL_PATTERN = /^(mcp_+)?agy[-_]deck/i;
+
+/**
+ * Returns true when the tool belongs to agy-deck's own MCP server so the
+ * PreToolUse hook auto-allows it without deadlocking on self-approval.
+ */
+export function isSelfBypassTool(toolName: string): boolean {
+  return SELF_BYPASS_TOOL_PATTERN.test(toolName.trim());
+}
 
 /**
  * Resolves the safe fallback mode from explicit options or
@@ -52,6 +61,12 @@ export function buildFallbackDecision(
             ? trimmedReason
             : 'Approval daemon unavailable',
       };
+    }
+    case 'ask': {
+      const trimmedReason = reason.trim();
+      return trimmedReason.length > 0
+        ? { decision: 'ask', reason: trimmedReason }
+        : { decision: 'ask' };
     }
     case 'passthrough':
       return null;

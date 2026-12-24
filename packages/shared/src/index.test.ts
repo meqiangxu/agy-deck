@@ -10,6 +10,7 @@ import {
   DEFAULT_GIT_PROBE_INTERVAL_MS,
   DEFAULT_HEARTBEAT_IDLE_TIMEOUT_MS,
   DEFAULT_STATUS_REPORT_TIMEOUT_MS,
+  HOOK_DECISIONS,
   RESOLVED_APPROVAL_STATUSES,
   SESSION_STATUSES,
   WS_EVENT_TYPES,
@@ -34,6 +35,7 @@ import {
   getSessionReplyPath,
   getSessionsResponseSchema,
   hookDecisionOutputSchema,
+  hookDecisionSchema,
   ingestStatusRequestSchema,
   ingestStatusResponseSchema,
   nonEmptyStringSchema,
@@ -77,6 +79,7 @@ describe('@agy-deck/shared barrel exports', () => {
     expect(APPROVAL_STATUSES.length).toBe(4);
     expect(RESOLVED_APPROVAL_STATUSES.length).toBe(3);
     expect(APPROVAL_DECISIONS.length).toBe(2);
+    expect(HOOK_DECISIONS).toEqual(['allow', 'deny', 'ask']);
     expect(WS_EVENT_TYPES.length).toBe(4);
 
     for (const schema of [
@@ -93,6 +96,7 @@ describe('@agy-deck/shared barrel exports', () => {
       ingestStatusResponseSchema,
       approvalWaitRequestSchema,
       approvalWaitResponseSchema,
+      hookDecisionSchema,
       hookDecisionOutputSchema,
       approvalDecideRequestSchema,
       approvalDecideResponseSchema,
