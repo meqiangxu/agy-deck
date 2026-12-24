@@ -3,6 +3,7 @@ import {
   type ApprovalRequest,
   type DebugMockResponse,
   type GetSessionsResponse,
+  type HeartbeatSource,
   type IngestStatusRequest,
   type ResolvedApprovalStatus,
   type SessionState,
@@ -162,6 +163,7 @@ export class DaemonStore {
   private readonly approvals = new Map<string, ApprovalRequest>();
   private readonly pendingApprovalsBySession = new Map<string, Set<string>>();
   private readonly lastHeartbeatAt = new Map<string, number>();
+  private readonly lastHeartbeatSource = new Map<string, HeartbeatSource>();
   private readonly lastClientUpdatedAt = new Map<string, number>();
   private readonly probedGitCwds = new Map<string, string>();
   private projects = new Map<string, CachedProjectInfo>();
@@ -184,6 +186,7 @@ export class DaemonStore {
     this.approvals.clear();
     this.pendingApprovalsBySession.clear();
     this.lastHeartbeatAt.clear();
+    this.lastHeartbeatSource.clear();
     this.lastClientUpdatedAt.clear();
     this.probedGitCwds.clear();
 
@@ -355,6 +358,8 @@ export class DaemonStore {
   ingestStatus(input: IngestStatusRequest): SessionState {
     const receivedAt = this.now();
     const normalized = ingestStatusRequestSchema.parse(input);
+    const heartbeatSource: HeartbeatSource =
+      normalized.heartbeatSource ?? 'statusline';
     const existing = this.sessions.get(normalized.id);
     const clientUpdatedAt =
       normalized.updatedAt !== undefined
@@ -511,6 +516,11 @@ export class DaemonStore {
       this.lastHeartbeatAt.set(session.id, receivedAt);
     } else {
       this.lastHeartbeatAt.delete(session.id);
+    }
+    if (session.status === 'archived') {
+      this.lastHeartbeatSource.delete(session.id);
+    } else {
+      this.lastHeartbeatSource.set(session.id, heartbeatSource);
     }
     this.emit({ type: 'SESSION_UPSERT', payload: session });
     for (const peer of updatedPeers) {
@@ -717,6 +727,7 @@ export class DaemonStore {
 
     this.sessions.set(archived.id, archived);
     this.lastHeartbeatAt.delete(archived.id);
+    this.lastHeartbeatSource.delete(archived.id);
     this.lastClientUpdatedAt.delete(archived.id);
     this.probedGitCwds.delete(archived.id);
     this.emit({ type: 'SESSION_UPSERT', payload: archived });
@@ -1130,53 +1141,75 @@ export class DaemonStore {
 
   /**
    * Downgrades running sessions that have not received a heartbeat within
-   * idleTimeoutMs to idle status.
+   * their source-appropriate idle timeout to idle status.
    */
-  downgradeStaleRunningSessions(idleTimeoutMs: number): SessionState[] {
+  downgradeStaleRunningSessions(
+    idleTimeoutMs: number,
+    lifecycleIdleTimeoutMs: number = idleTimeoutMs,
+  ): SessionState[] {
     const timestamp = this.now();
-    const downgraded: SessionState[] = [];
+    const downgraded: Array<{
+      session: SessionState;
+      effectiveTimeoutMs: number;
+      heartbeatSource: HeartbeatSource;
+    }> = [];
 
     for (const session of this.sessions.values()) {
       if (session.status === 'running') {
+        const heartbeatSource =
+          this.lastHeartbeatSource.get(session.id) ?? 'statusline';
+        const effectiveTimeoutMs =
+          heartbeatSource === 'lifecycle'
+            ? lifecycleIdleTimeoutMs
+            : idleTimeoutMs;
         const lastSeenAt =
           this.lastHeartbeatAt.get(session.id) ??
           Math.min(normalizeTimestampMs(session.updatedAt), timestamp);
-        if (timestamp - lastSeenAt >= idleTimeoutMs) {
+        if (timestamp - lastSeenAt >= effectiveTimeoutMs) {
           downgraded.push({
-            ...session,
-            dirtyFiles: [...session.dirtyFiles],
-            conflictWithSessionIds: [...session.conflictWithSessionIds],
-            status: 'idle',
-            updatedAt: timestamp,
+            session: {
+              ...session,
+              dirtyFiles: [...session.dirtyFiles],
+              conflictWithSessionIds: [...session.conflictWithSessionIds],
+              status: 'idle',
+              updatedAt: timestamp,
+            },
+            effectiveTimeoutMs,
+            heartbeatSource,
           });
         }
       }
     }
 
     if (downgraded.length === 0) {
-      return downgraded;
+      return [];
     }
 
     this.db.runInTransaction(() => {
-      for (const session of downgraded) {
-        this.db.upsertSession(session);
+      for (const entry of downgraded) {
+        this.db.upsertSession(entry.session);
         this.db.appendActivity(
-          session.id,
+          entry.session.id,
           'SESSION_IDLE_TIMEOUT',
-          { idleTimeoutMs },
+          {
+            idleTimeoutMs: entry.effectiveTimeoutMs,
+            heartbeatSource: entry.heartbeatSource,
+          },
           timestamp,
         );
       }
     });
 
-    for (const session of downgraded) {
-      this.sessions.set(session.id, session);
-      this.lastHeartbeatAt.delete(session.id);
-      this.lastClientUpdatedAt.delete(session.id);
-      this.emit({ type: 'SESSION_UPSERT', payload: session });
+    const downgradedSessions: SessionState[] = [];
+    for (const entry of downgraded) {
+      this.sessions.set(entry.session.id, entry.session);
+      this.lastHeartbeatAt.delete(entry.session.id);
+      this.lastClientUpdatedAt.delete(entry.session.id);
+      this.emit({ type: 'SESSION_UPSERT', payload: entry.session });
+      downgradedSessions.push(entry.session);
     }
 
-    return downgraded;
+    return downgradedSessions;
   }
 
   /**
@@ -1260,6 +1293,7 @@ export class DaemonStore {
 
     for (const session of mockSessions) {
       this.sessions.set(session.id, session);
+      this.lastHeartbeatSource.delete(session.id);
       this.lastClientUpdatedAt.delete(session.id);
       this.probedGitCwds.delete(session.id);
       if (session.status === 'running') {

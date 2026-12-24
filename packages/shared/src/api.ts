@@ -16,6 +16,11 @@ import {
   sessionStatusSchema,
 } from './models.js';
 
+/** Origin of a status heartbeat ingested by the daemon. */
+export const HEARTBEAT_SOURCES = ['statusline', 'lifecycle'] as const;
+export const heartbeatSourceSchema = z.enum(HEARTBEAT_SOURCES);
+export type HeartbeatSource = z.infer<typeof heartbeatSourceSchema>;
+
 /** Payload sent by status-reporter to POST /api/ingest/status. */
 export interface IngestStatusRequest {
   id: string;
@@ -30,6 +35,11 @@ export interface IngestStatusRequest {
   tokenCount?: number;
   dirtyFiles?: string[];
   parentSessionId?: string;
+  /**
+   * Heartbeat origin controlling idle timeout threshold; defaults to
+   * 'statusline'.
+   */
+  heartbeatSource?: HeartbeatSource;
   /** Client timestamp (Unix ms or seconds); normalized for ordering. */
   updatedAt?: number;
 }
@@ -47,6 +57,7 @@ export const ingestStatusRequestSchema = z.object({
   tokenCount: z.number().int().nonnegative().optional(),
   dirtyFiles: z.array(nonEmptyStringSchema).optional(),
   parentSessionId: sessionIdSchema.optional(),
+  heartbeatSource: heartbeatSourceSchema.optional(),
   updatedAt: z.number().int().nonnegative().optional(),
 }) satisfies z.ZodType<IngestStatusRequest>;
 

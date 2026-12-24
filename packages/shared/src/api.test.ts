@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { type z } from 'zod';
 import {
+  HEARTBEAT_SOURCES,
   HOOK_DECISIONS,
   type ApiErrorResponse,
   type ApprovalDecideRequest,
@@ -11,6 +12,7 @@ import {
   type CreateSessionResponse,
   type DebugMockResponse,
   type GetSessionsResponse,
+  type HeartbeatSource,
   type HookDecision,
   type HookDecisionOutput,
   type IngestStatusRequest,
@@ -31,6 +33,7 @@ import {
   createSessionResponseSchema,
   debugMockResponseSchema,
   getSessionsResponseSchema,
+  heartbeatSourceSchema,
   hookDecisionOutputSchema,
   hookDecisionSchema,
   ingestStatusRequestSchema,
@@ -95,12 +98,43 @@ describe('ingest status schemas', () => {
       tokenCount: 1500,
       dirtyFiles: ['a.ts'],
       parentSessionId: 'conv-0',
+      heartbeatSource: 'lifecycle',
       updatedAt: 1_700_000_000_000,
     };
     expect(ingestStatusRequestSchema.parse(full)).toEqual(full);
     expect(
+      ingestStatusRequestSchema.parse({
+        ...minimal,
+        heartbeatSource: 'statusline',
+      }),
+    ).toEqual({
+      ...minimal,
+      heartbeatSource: 'statusline',
+    });
+    expect(HEARTBEAT_SOURCES).toEqual(['statusline', 'lifecycle']);
+    expect(heartbeatSourceSchema.parse('lifecycle')).toBe('lifecycle');
+    expect(heartbeatSourceSchema.parse('statusline')).toBe('statusline');
+    expect(heartbeatSourceSchema.safeParse('polling').success).toBe(false);
+    expect(
       ingestStatusResponseSchema.parse({ ok: true, session: sampleSession }),
     ).toEqual({ ok: true, session: sampleSession });
+  });
+
+  it('rejects invalid heartbeatSource values', () => {
+    expect(
+      ingestStatusRequestSchema.safeParse({
+        id: 'conv-1',
+        cwd: '/workspace/repo',
+        heartbeatSource: 'polling',
+      }).success,
+    ).toBe(false);
+    expect(
+      ingestStatusRequestSchema.safeParse({
+        id: 'conv-1',
+        cwd: '/workspace/repo',
+        heartbeatSource: 123,
+      }).success,
+    ).toBe(false);
   });
 
   it('trims id and parentSessionId and rejects whitespace-only values', () => {
@@ -417,6 +451,9 @@ describe('sessions, diff, reply, handoff, archive, create, mock, error', () => {
 
 describe('API type parity', () => {
   it('matches Zod inferred types to exported API interfaces', () => {
+    expectTypeOf<
+      z.infer<typeof heartbeatSourceSchema>
+    >().toEqualTypeOf<HeartbeatSource>();
     expectTypeOf<
       z.infer<typeof ingestStatusRequestSchema>
     >().toEqualTypeOf<IngestStatusRequest>();

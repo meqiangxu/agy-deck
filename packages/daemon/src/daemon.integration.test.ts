@@ -2587,4 +2587,100 @@ describe('daemon integration', () => {
       'SESSION_ARCHIVED',
     );
   });
+
+  it('enforces distinct idle timeouts for statusline and lifecycle heartbeats and validates heartbeatSource', async () => {
+    const dir = createTempDir();
+    let now = 1_000_000;
+    const server = createDaemonServer({
+      host: '127.0.0.1',
+      port: 0,
+      dbPath: path.join(dir, 'daemon.db'),
+      projectsCachePath: path.join(dir, 'missing-projects.json'),
+      heartbeatIdleTimeoutMs: 1_000,
+      lifecycleIdleTimeoutMs: 5_000,
+      watchdogIntervalMs: 50,
+      now: () => now,
+    });
+    ctx.servers.push(server);
+
+    const info = await server.start();
+    const { nextEvent } = connectWs(info.wsUrl);
+    await nextEvent((e) => e.type === 'INIT_STATE');
+
+    const badRes = await fetch(`${info.baseUrl}${API_ROUTES.ingestStatus}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'sess-invalid-source',
+        cwd: '/workspace/bad',
+        heartbeatSource: 'polling',
+      }),
+    });
+    expect(badRes.status).toBe(400);
+    expect(apiErrorResponseSchema.parse(await badRes.json()).code).toBe(
+      'VALIDATION_ERROR',
+    );
+
+    const statuslineRes = await fetch(
+      `${info.baseUrl}${API_ROUTES.ingestStatus}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'sess-statusline',
+          cwd: '/workspace/sl',
+          status: 'running',
+        }),
+      },
+    );
+    expect(statuslineRes.status).toBe(200);
+
+    const lifecycleRes = await fetch(
+      `${info.baseUrl}${API_ROUTES.ingestStatus}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'sess-lifecycle',
+          cwd: '/workspace/lc',
+          status: 'running',
+          heartbeatSource: 'lifecycle',
+        }),
+      },
+    );
+    expect(lifecycleRes.status).toBe(200);
+
+    // Advance past statusline idle timeout (1s) but before lifecycle (5s).
+    now = 1_001_500;
+    const slIdleEvent = sessionUpsertEventSchema.parse(
+      await nextEvent(
+        (e) =>
+          e.type === 'SESSION_UPSERT' &&
+          e.payload.id === 'sess-statusline' &&
+          e.payload.status === 'idle',
+      ),
+    );
+    expect(slIdleEvent.payload.status).toBe('idle');
+
+    const midRes = await fetch(`${info.baseUrl}${API_ROUTES.sessions}`);
+    const midSnapshot = getSessionsResponseSchema.parse(await midRes.json());
+    expect(
+      midSnapshot.sessions.find((s) => s.id === 'sess-statusline')?.status,
+    ).toBe('idle');
+    expect(
+      midSnapshot.sessions.find((s) => s.id === 'sess-lifecycle')?.status,
+    ).toBe('running');
+
+    // Advance past lifecycle idle timeout (5s).
+    now = 1_005_500;
+    const lcIdleEvent = sessionUpsertEventSchema.parse(
+      await nextEvent(
+        (e) =>
+          e.type === 'SESSION_UPSERT' &&
+          e.payload.id === 'sess-lifecycle' &&
+          e.payload.status === 'idle',
+      ),
+    );
+    expect(lcIdleEvent.payload.status).toBe('idle');
+  });
 });

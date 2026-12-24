@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_APPROVAL_TIMEOUT_MS } from '@agy-deck/shared';
 import {
@@ -6,6 +9,7 @@ import {
   DEFAULT_GIT_DIFF_CONCURRENCY,
   DEFAULT_GIT_DIFF_TIMEOUT_MS,
   DEFAULT_GIT_PROBE_TIMEOUT_MS,
+  DEFAULT_LIFECYCLE_IDLE_TIMEOUT_MS,
   getDefaultDaemonConfig,
   isLoopbackOrigin,
   resolveAgyBin,
@@ -39,6 +43,7 @@ describe('resolveDaemonConfig', () => {
         AGY_DECK_DB_PATH: '/tmp/agy-test/daemon.db',
         AGY_DECK_PROJECTS_CACHE_PATH: '/tmp/agy-test/projects.json',
         AGY_DECK_HEARTBEAT_IDLE_TIMEOUT_MS: '20000',
+        AGY_DECK_LIFECYCLE_IDLE_TIMEOUT_MS: '180000',
         AGY_DECK_WATCHDOG_INTERVAL_MS: '500',
         AGY_DECK_GIT_PROBE_INTERVAL_MS: '2500',
         AGY_DECK_GIT_PROBE_TIMEOUT_MS: '1500',
@@ -58,6 +63,7 @@ describe('resolveDaemonConfig', () => {
       dbPath: '/tmp/agy-test/daemon.db',
       projectsCachePath: '/tmp/agy-test/projects.json',
       heartbeatIdleTimeoutMs: 20_000,
+      lifecycleIdleTimeoutMs: 180_000,
       watchdogIntervalMs: 500,
       gitProbeIntervalMs: 2_500,
       gitProbeTimeoutMs: 1_500,
@@ -69,6 +75,36 @@ describe('resolveDaemonConfig', () => {
       agyCommandTimeoutMs: 90_000,
       approvalTimeoutMs: 180_000,
     });
+  });
+
+  it('defaults and validates lifecycleIdleTimeoutMs', () => {
+    expect(DEFAULT_LIFECYCLE_IDLE_TIMEOUT_MS).toBe(120_000);
+    expect(resolveDaemonConfig({}, {}).lifecycleIdleTimeoutMs).toBe(
+      DEFAULT_LIFECYCLE_IDLE_TIMEOUT_MS,
+    );
+    expect(
+      resolveDaemonConfig({}, { AGY_DECK_LIFECYCLE_IDLE_TIMEOUT_MS: '90000' })
+        .lifecycleIdleTimeoutMs,
+    ).toBe(90_000);
+    expect(
+      resolveDaemonConfig(
+        { lifecycleIdleTimeoutMs: 60_000 },
+        { AGY_DECK_LIFECYCLE_IDLE_TIMEOUT_MS: '90000' },
+      ).lifecycleIdleTimeoutMs,
+    ).toBe(60_000);
+
+    expect(() => resolveDaemonConfig({ lifecycleIdleTimeoutMs: 0 })).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonConfig({ lifecycleIdleTimeoutMs: -1 })).toThrow(
+      RangeError,
+    );
+    expect(() => resolveDaemonConfig({ lifecycleIdleTimeoutMs: 1.5 })).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      resolveDaemonConfig({}, { AGY_DECK_LIFECYCLE_IDLE_TIMEOUT_MS: 'abc' }),
+    ).toThrow(RangeError);
   });
 
   it('defaults and validates gitDiffConcurrency, gitDiffTimeoutMs, agyBin, and agyCommandTimeoutMs', () => {
@@ -230,5 +266,34 @@ describe('isLoopbackOrigin', () => {
     expect(isLoopbackOrigin('http://localhost.evil.com')).toBe(false);
     expect(isLoopbackOrigin('https://localhost:3000')).toBe(false);
     expect(isLoopbackOrigin('not-a-url')).toBe(false);
+  });
+});
+
+describe('daemon stdout purity', () => {
+  it('avoids console.log/info/debug/dir/table/trace and process.stdout in non-CLI modules', () => {
+    const srcDir = path.dirname(fileURLToPath(import.meta.url));
+    const entries = fs.readdirSync(srcDir, { withFileTypes: true });
+    const forbidden =
+      /\bconsole\.(log|info|debug|dir|table|trace)\b|\bprocess\.stdout\b/;
+    const violations: string[] = [];
+
+    for (const entry of entries) {
+      if (!entry.isFile()) {
+        continue;
+      }
+      if (
+        !entry.name.endsWith('.ts') ||
+        entry.name.endsWith('.test.ts') ||
+        entry.name === 'cli.ts'
+      ) {
+        continue;
+      }
+      const content = fs.readFileSync(path.join(srcDir, entry.name), 'utf8');
+      if (forbidden.test(content)) {
+        violations.push(entry.name);
+      }
+    }
+
+    expect(violations).toEqual([]);
   });
 });
