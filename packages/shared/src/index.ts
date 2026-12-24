@@ -42,6 +42,7 @@ export {
   sessionStatusSchema,
 } from './models.js';
 export {
+  HEARTBEAT_SOURCES,
   type ApiErrorResponse,
   type ApprovalDecideRequest,
   type ApprovalDecideResponse,
@@ -51,6 +52,7 @@ export {
   type CreateSessionResponse,
   type DebugMockResponse,
   type GetSessionsResponse,
+  type HeartbeatSource,
   type HookDecisionOutput,
   type IngestStatusRequest,
   type IngestStatusResponse,
@@ -70,6 +72,7 @@ export {
   createSessionResponseSchema,
   debugMockResponseSchema,
   getSessionsResponseSchema,
+  heartbeatSourceSchema,
   hookDecisionOutputSchema,
   ingestStatusRequestSchema,
   ingestStatusResponseSchema,

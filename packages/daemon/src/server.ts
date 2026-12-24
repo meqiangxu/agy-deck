@@ -90,6 +90,7 @@ export function createDaemonServer(
     const watchdog = new HeartbeatWatchdog({
       store,
       idleTimeoutMs: config.heartbeatIdleTimeoutMs,
+      lifecycleIdleTimeoutMs: config.lifecycleIdleTimeoutMs,
       intervalMs: config.watchdogIntervalMs,
     });
 

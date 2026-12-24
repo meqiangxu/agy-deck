@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_LIFECYCLE_IDLE_TIMEOUT_MS } from './config.js';
 import { DaemonDatabase } from './db.js';
 import { DaemonStore } from './store.js';
 import { HeartbeatWatchdog } from './watchdog.js';
@@ -50,7 +51,7 @@ describe('HeartbeatWatchdog', () => {
 
     vi.advanceTimersByTime(5_000);
     expect(spy).toHaveBeenCalledTimes(1);
-    expect(spy).toHaveBeenCalledWith(15_000);
+    expect(spy).toHaveBeenCalledWith(15_000, DEFAULT_LIFECYCLE_IDLE_TIMEOUT_MS);
 
     vi.advanceTimersByTime(10_000);
     expect(spy).toHaveBeenCalledTimes(3);
@@ -145,5 +146,43 @@ describe('HeartbeatWatchdog', () => {
     expect(downgraded).toHaveLength(1);
     expect(downgraded[0]?.id).toBe('stale-1');
     expect(downgraded[0]?.status).toBe('idle');
+  });
+
+  it('forwards custom lifecycleIdleTimeoutMs and applies per-source thresholds', () => {
+    let now = 1_000;
+    const db = new DaemonDatabase(':memory:');
+    openDbs.push(db);
+    const store = new DaemonStore({ db, now: () => now });
+    const spy = vi.spyOn(store, 'downgradeStaleRunningSessions');
+
+    store.ingestStatus({
+      id: 'sl-1',
+      cwd: '/workspace/sl',
+      status: 'running',
+      heartbeatSource: 'statusline',
+    });
+    store.ingestStatus({
+      id: 'lc-1',
+      cwd: '/workspace/lc',
+      status: 'running',
+      heartbeatSource: 'lifecycle',
+    });
+
+    const watchdog = new HeartbeatWatchdog({
+      store,
+      idleTimeoutMs: 15_000,
+      lifecycleIdleTimeoutMs: 60_000,
+      intervalMs: 5_000,
+    });
+
+    now = 16_000;
+    const first = watchdog.tick();
+    expect(spy).toHaveBeenCalledWith(15_000, 60_000);
+    expect(first.map((session) => session.id)).toEqual(['sl-1']);
+    expect(store.getSession('lc-1')?.status).toBe('running');
+
+    now = 61_000;
+    const second = watchdog.tick();
+    expect(second.map((session) => session.id)).toEqual(['lc-1']);
   });
 });

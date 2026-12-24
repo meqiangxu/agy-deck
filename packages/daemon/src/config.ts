@@ -12,6 +12,7 @@ import {
 import { type CommandRunner } from './command-runner.js';
 import { type SessionLauncher } from './session-launcher.js';
 
+export const DEFAULT_LIFECYCLE_IDLE_TIMEOUT_MS = 120_000;
 export const DEFAULT_WATCHDOG_INTERVAL_MS = 1_000;
 export const DEFAULT_GIT_PROBE_TIMEOUT_MS = 3_000;
 export const DEFAULT_GIT_PROBE_DEBOUNCE_MS = 100;
@@ -63,6 +64,7 @@ export interface DaemonConfig {
   dbPath: string;
   projectsCachePath: string;
   heartbeatIdleTimeoutMs: number;
+  lifecycleIdleTimeoutMs: number;
   watchdogIntervalMs: number;
   gitProbeIntervalMs: number;
   gitProbeTimeoutMs: number;
@@ -82,6 +84,7 @@ export interface DaemonServerOptions {
   dbPath?: string;
   projectsCachePath?: string;
   heartbeatIdleTimeoutMs?: number;
+  lifecycleIdleTimeoutMs?: number;
   watchdogIntervalMs?: number;
   gitProbeIntervalMs?: number;
   gitProbeTimeoutMs?: number;
@@ -255,6 +258,20 @@ export function resolveDaemonConfig(
           Number.MAX_SAFE_INTEGER,
         );
 
+  const lifecycleIdleTimeoutMs =
+    options.lifecycleIdleTimeoutMs !== undefined
+      ? validatePositiveInt(
+          options.lifecycleIdleTimeoutMs,
+          'lifecycleIdleTimeoutMs',
+        )
+      : parseIntegerOption(
+          env.AGY_DECK_LIFECYCLE_IDLE_TIMEOUT_MS,
+          DEFAULT_LIFECYCLE_IDLE_TIMEOUT_MS,
+          'AGY_DECK_LIFECYCLE_IDLE_TIMEOUT_MS',
+          1,
+          Number.MAX_SAFE_INTEGER,
+        );
+
   const watchdogIntervalMs =
     options.watchdogIntervalMs !== undefined
       ? validatePositiveInt(options.watchdogIntervalMs, 'watchdogIntervalMs')
@@ -366,6 +383,7 @@ export function resolveDaemonConfig(
     dbPath,
     projectsCachePath,
     heartbeatIdleTimeoutMs,
+    lifecycleIdleTimeoutMs,
     watchdogIntervalMs,
     gitProbeIntervalMs,
     gitProbeTimeoutMs,

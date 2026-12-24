@@ -2291,4 +2291,150 @@ describe('DaemonStore heartbeat and timestamp hardening', () => {
       'SESSION_HANDOFF_CREATED',
     );
   });
+
+  it('applies per-source idle timeouts for statusline, omitted, and lifecycle heartbeats', () => {
+    const { store, db, advanceTime } = createStore(1_000);
+    store.hydrate(path.join(os.tmpdir(), 'missing-projects-hb.json'));
+
+    store.ingestStatus({
+      id: 's-omitted',
+      cwd: '/workspace/omitted',
+      status: 'running',
+    });
+    store.ingestStatus({
+      id: 's-statusline',
+      cwd: '/workspace/statusline',
+      status: 'running',
+      heartbeatSource: 'statusline',
+    });
+    store.ingestStatus({
+      id: 's-lifecycle',
+      cwd: '/workspace/lifecycle',
+      status: 'running',
+      heartbeatSource: 'lifecycle',
+    });
+
+    advanceTime(15_000);
+    const first = store.downgradeStaleRunningSessions(15_000, 120_000);
+    expect(first.map((s) => s.id).sort()).toEqual([
+      's-omitted',
+      's-statusline',
+    ]);
+    expect(store.getSession('s-lifecycle')?.status).toBe('running');
+    expect(db.listActivity('s-statusline')[0]?.payload).toEqual({
+      idleTimeoutMs: 15_000,
+      heartbeatSource: 'statusline',
+    });
+
+    advanceTime(104_999);
+    expect(store.downgradeStaleRunningSessions(15_000, 120_000)).toEqual([]);
+
+    advanceTime(1);
+    const second = store.downgradeStaleRunningSessions(15_000, 120_000);
+    expect(second.map((s) => s.id)).toEqual(['s-lifecycle']);
+    expect(db.listActivity('s-lifecycle')[0]?.payload).toEqual({
+      idleTimeoutMs: 120_000,
+      heartbeatSource: 'lifecycle',
+    });
+  });
+
+  it('reverts lifecycle session to statusline timeout when source switches or heartbeat is omitted', () => {
+    const { store, advanceTime } = createStore(1_000);
+    store.hydrate(path.join(os.tmpdir(), 'missing-projects-switch.json'));
+
+    store.ingestStatus({
+      id: 's-1',
+      cwd: '/workspace/s1',
+      status: 'running',
+      heartbeatSource: 'lifecycle',
+    });
+    advanceTime(5_000);
+    store.ingestStatus({
+      id: 's-1',
+      cwd: '/workspace/s1',
+      status: 'running',
+    });
+
+    advanceTime(15_000);
+    expect(
+      store.downgradeStaleRunningSessions(15_000, 120_000).map((s) => s.id),
+    ).toEqual(['s-1']);
+  });
+
+  it('ignores out-of-order heartbeat source changes and clamps future timestamps on lifecycle sessions', () => {
+    const { store, advanceTime } = createStore(10_000);
+    store.hydrate(path.join(os.tmpdir(), 'missing-projects-ooo.json'));
+
+    store.ingestStatus({
+      id: 's-ooo',
+      cwd: '/workspace/ooo',
+      status: 'running',
+      heartbeatSource: 'lifecycle',
+      updatedAt: 10_000,
+    });
+    // Older heartbeat with statusline must not overwrite lifecycle source.
+    advanceTime(5_000);
+    store.ingestStatus({
+      id: 's-ooo',
+      cwd: '/workspace/ooo',
+      status: 'running',
+      heartbeatSource: 'statusline',
+      updatedAt: 9_000,
+    });
+    // At t = 25_000 (15s after initial heartbeat), s-ooo stays running.
+    advanceTime(10_000);
+    expect(store.downgradeStaleRunningSessions(15_000, 120_000)).toEqual([]);
+
+    // Future-skewed client updatedAt on a lifecycle session still expires
+    // based on daemon receipt time.
+    store.ingestStatus({
+      id: 's-future',
+      cwd: '/workspace/future',
+      status: 'running',
+      heartbeatSource: 'lifecycle',
+      updatedAt: 999_999_999_999,
+    });
+    advanceTime(120_000);
+    expect(
+      store
+        .downgradeStaleRunningSessions(15_000, 120_000)
+        .map((s) => s.id)
+        .sort(),
+    ).toEqual(['s-future', 's-ooo']);
+  });
+
+  it('preserves lifecycle heartbeatSource across approval round-trip and resets on hydrate', () => {
+    const { store, projectsCachePath, advanceTime } = createStore(1_000);
+    store.hydrate(projectsCachePath);
+
+    store.ingestStatus({
+      id: 's-appr',
+      cwd: '/workspace/appr',
+      status: 'running',
+      heartbeatSource: 'lifecycle',
+    });
+
+    const approvalId = '22222222-2222-4222-8222-222222222222';
+    store.createPendingApproval({
+      id: approvalId,
+      sessionId: 's-appr',
+      cwd: '/workspace/appr',
+      toolName: 'run_command',
+      toolInput: { cmd: 'echo hi' },
+    });
+    advanceTime(10_000);
+    store.resolveApproval(approvalId, { status: 'approved' });
+
+    // Still uses lifecycle timeout (120s) after unblocking.
+    advanceTime(20_000);
+    expect(store.downgradeStaleRunningSessions(15_000, 120_000)).toEqual([]);
+
+    // After restart hydration, persisted running session defaults to
+    // statusline timeout (15s).
+    store.hydrate(projectsCachePath);
+    advanceTime(15_000);
+    expect(
+      store.downgradeStaleRunningSessions(15_000, 120_000).map((s) => s.id),
+    ).toEqual(['s-appr']);
+  });
 });
