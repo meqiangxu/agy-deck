@@ -28,6 +28,8 @@ export interface TransportSubscribeHandlers {
   readonly onSnapshot?: (snapshot: InitStatePayload) => void;
   readonly onStatusChange: (status: ConnectionStatus) => void;
   readonly onError?: (message: string) => void;
+  /** False once the user has navigated away from the host hint. */
+  readonly isNavigationCurrent?: () => boolean;
   readonly onNavigate?: (hint: TransportNavigationHint) => void;
 }
 

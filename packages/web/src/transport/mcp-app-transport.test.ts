@@ -3,6 +3,10 @@ import {
   type GetSessionsResponse,
   type SessionState,
 } from '@agy-deck/shared';
+import { act, renderHook } from '@testing-library/react';
+import { dashboardStore } from '../store/dashboard-store.js';
+import { useDaemonConnection } from '../ws/use-daemon-connection.js';
+import { resetDashboardTransport, setDashboardTransport } from './registry.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type DaemonApiError } from '../api/client.js';
 import {
@@ -381,6 +385,97 @@ describe('McpAppTransport', () => {
     });
     expect(onNavigate).toHaveBeenCalledWith(hint);
     unsubscribe();
+  });
+
+  it.each([
+    { fullFirst: false, resultOnly: false, manual: false },
+    { fullFirst: true, resultOnly: false, manual: false },
+    { fullFirst: false, resultOnly: true, manual: false },
+    { fullFirst: false, resultOnly: false, manual: true },
+  ])(
+    'reconciles a partial host snapshot %j',
+    async ({ fullFirst, resultOnly, manual }) => {
+      const fake = createFakeApp();
+      const { doc, setHidden } = createFakeDocument(true);
+      const transport = new McpAppTransport({
+        app: fake.app,
+        documentRef: doc,
+      });
+      const a = makeSession({ id: 'a' });
+      const b = makeSession({ id: 'b' });
+      const hint = { view: 'mission-control', sessionId: 'b' };
+      const full = { structuredContent: makeSnapshot([a, b]) };
+      fake.callServerToolMock.mockResolvedValue(full);
+      dashboardStore.getState().reset();
+      setDashboardTransport(transport);
+      const connection = renderHook(() => {
+        useDaemonConnection();
+      });
+      const poll = async () => {
+        await act(async () => {
+          setHidden(false);
+          await flushMicrotasks();
+          setHidden(true);
+        });
+      };
+      try {
+        await flushMicrotasks();
+        fake.app.ontoolinput?.({ arguments: resultOnly ? {} : hint });
+        if (fullFirst) {
+          await poll();
+        }
+        fake.app.ontoolresult?.({
+          content: [],
+          structuredContent: {
+            ...makeSnapshot([a]),
+            ...(resultOnly ? hint : {}),
+          },
+        });
+        if (manual) {
+          dashboardStore.getState().selectSession('a');
+        }
+        await poll();
+        expect(dashboardStore.getState().sessions.b).toEqual(b);
+        expect(dashboardStore.getState().selectedSessionId).toBe(
+          manual ? 'a' : 'b',
+        );
+      } finally {
+        connection.unmount();
+        resetDashboardTransport();
+        dashboardStore.getState().reset();
+      }
+    },
+  );
+
+  it('respects a manual choice during initial polling', async () => {
+    const fake = createFakeApp();
+    const { doc, setHidden } = createFakeDocument(false);
+    const transport = new McpAppTransport({ app: fake.app, documentRef: doc });
+    const a = makeSession({ id: 'a' });
+    const b = makeSession({ id: 'b' });
+    fake.callServerToolMock.mockResolvedValue({
+      structuredContent: makeSnapshot([a]),
+    });
+    dashboardStore.getState().reset();
+    setDashboardTransport(transport);
+    const connection = renderHook(() => {
+      useDaemonConnection();
+    });
+    try {
+      fake.app.ontoolinput?.({ arguments: { sessionId: 'b' } });
+      await vi.advanceTimersByTimeAsync(0);
+      setHidden(true);
+      dashboardStore.getState().selectSession('a');
+      fake.app.ontoolresult?.({
+        content: [],
+        structuredContent: makeSnapshot([a, b]),
+      });
+      expect(dashboardStore.getState().selectedSessionId).toBe('a');
+    } finally {
+      connection.unmount();
+      resetDashboardTransport();
+      dashboardStore.getState().reset();
+    }
   });
 
   it('registers host handlers before connect and applies initial + live theme', async () => {

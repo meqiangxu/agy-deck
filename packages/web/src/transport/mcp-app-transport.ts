@@ -363,6 +363,7 @@ export class McpAppTransport implements DashboardTransport {
   private pendingSnapshot: GetSessionsResponse | null = null;
   private inputHint: TransportNavigationHint | undefined;
   private inputTargetMissing = false;
+  private pendingResultTarget: TransportNavigationHint | undefined;
   private bootstrapSuperseded = false;
   private pendingLaunchId: string | undefined;
   private pendingNavHint: TransportNavigationHint | null = null;
@@ -709,16 +710,34 @@ export class McpAppTransport implements DashboardTransport {
     if (handlers === null) {
       return;
     }
+    const pending = force ? undefined : this.pendingResultTarget;
+    if (!force) {
+      this.pendingResultTarget = undefined;
+    }
     const fingerprint = JSON.stringify(snapshot);
     if (!force && fingerprint === this.lastSnapshotFingerprint) {
       return;
     }
     this.lastSnapshotFingerprint = fingerprint;
+    // The host can bound its initial result. The first full state read
+    // settles an omitted target, unless the user has moved on.
+    if (pending) {
+      if (
+        handlers.isNavigationCurrent?.() !== false &&
+        snapshot.sessions.some((s) => s.id === pending.sessionId)
+      ) {
+        this.emitNavigationHint(pending);
+      }
+    }
     const input = this.inputHint;
     const target = input?.sessionId;
     if (input && target !== undefined && !this.bootstrapSuperseded) {
       const missing = !snapshot.sessions.some((s) => s.id === target);
-      if (this.inputTargetMissing && !missing) {
+      if (
+        this.inputTargetMissing &&
+        !missing &&
+        handlers.isNavigationCurrent?.() !== false
+      ) {
         this.emitNavigationHint(input);
       }
       this.inputTargetMissing = missing;
@@ -732,6 +751,7 @@ export class McpAppTransport implements DashboardTransport {
 
   private registerHostHandlers(): void {
     this.app.ontoolinput = (params) => {
+      this.pendingResultTarget = undefined;
       this.bootstrapSuperseded = false;
       this.pendingLaunchId = undefined;
       this.inputTargetMissing = false;
@@ -765,10 +785,18 @@ export class McpAppTransport implements DashboardTransport {
         return;
       }
       const hint = parseNavigationHint(result.structuredContent);
-      if (hint !== undefined) {
-        this.emitNavigationHint({ ...input, ...hint });
-      } else if (input !== undefined && this.inputTargetMissing) {
-        this.emitNavigationHint(input);
+      if (!input || this.activeHandlers?.isNavigationCurrent?.() !== false) {
+        const merged = hint ? { ...input, ...hint } : input;
+        if (merged && (hint || this.inputTargetMissing)) {
+          this.emitNavigationHint(merged);
+        }
+        if (
+          merged?.sessionId &&
+          parsed.success &&
+          !parsed.data.sessions.some((s) => s.id === merged.sessionId)
+        ) {
+          this.pendingResultTarget = merged;
+        }
       }
       if (parsed.success) {
         this.invalidatePoll();
@@ -782,6 +810,7 @@ export class McpAppTransport implements DashboardTransport {
 
     this.app.ontoolcancelled = (params) => {
       this.inputHint = undefined;
+      this.pendingResultTarget = undefined;
       if (
         typeof params.reason === 'string' &&
         params.reason.trim().length > 0
@@ -977,6 +1006,7 @@ export class McpAppTransport implements DashboardTransport {
     if (name !== 'app_get_state' && name !== 'app_get_session_diff') {
       this.invalidatePoll();
       this.inputHint = undefined;
+      this.pendingResultTarget = undefined;
       if (name !== 'app_launch_session' || this.pendingLaunchId !== undefined) {
         this.bootstrapSuperseded = true;
       }

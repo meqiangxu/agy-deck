@@ -25,13 +25,32 @@ export function useDaemonConnection(
     }
 
     const store = dashboardStore.getState();
+    const readNavigation = () => {
+      const { activeView, selectedSessionId, reviewSessionId } =
+        dashboardStore.getState();
+      return { activeView, selectedSessionId, reviewSessionId };
+    };
+    let navigation: ReturnType<typeof readNavigation> | undefined;
+    const isNavigationCurrent = () => {
+      const current = dashboardStore.getState();
+      return (
+        navigation === undefined ||
+        (current.activeView === navigation.activeView &&
+          current.selectedSessionId === navigation.selectedSessionId &&
+          current.reviewSessionId === navigation.reviewSessionId)
+      );
+    };
     const unsubscribe = transport.subscribe(
       {
         onEvent: (event) => {
           store.applyWsEvent(event);
         },
         onSnapshot: (snapshot) => {
+          const keepHint = navigation && isNavigationCurrent();
           store.hydrateSnapshot(snapshot, { clearLastError: false });
+          if (keepHint) {
+            navigation = readNavigation();
+          }
         },
         onStatusChange: (status) => {
           store.setConnectionStatus(status);
@@ -39,6 +58,7 @@ export function useDaemonConnection(
         onError: (message) => {
           store.setLastError(message);
         },
+        isNavigationCurrent,
         onNavigate: (hint) => {
           if (hint.view !== undefined) {
             store.setActiveView(hint.view);
@@ -51,6 +71,7 @@ export function useDaemonConnection(
               store.selectSession(hint.sessionId);
             }
           }
+          navigation = readNavigation();
         },
       },
       wsUrl !== undefined ? { wsUrl } : undefined,
