@@ -46,6 +46,7 @@ export interface DashboardState {
   lastError: string | null;
   activeView: DashboardView;
   selectedSessionId: string | null;
+  reviewSessionId: string | null;
   inspectorTab: InspectorTab;
   isNewSessionModalOpen: boolean;
   missionControlGroupBy: MissionControlGroupBy;
@@ -67,6 +68,7 @@ export interface DashboardActions {
   setConnectionStatus: (status: ConnectionStatus) => void;
   setLastError: (error: string | null) => void;
   setActiveView: (view: DashboardView) => void;
+  selectReviewSession: (sessionId: string) => void;
   selectSession: (sessionId: string | null, tab?: InspectorTab) => void;
   setInspectorTab: (tab: InspectorTab) => void;
   closeInspector: () => void;
@@ -100,6 +102,7 @@ function createInitialState(): DashboardState {
     lastError: null,
     activeView: 'mission-control',
     selectedSessionId: null,
+    reviewSessionId: null,
     inspectorTab: 'activity',
     isNewSessionModalOpen: false,
     missionControlGroupBy: 'status',
@@ -340,7 +343,15 @@ export function createDashboardStore(): StoreApi<DashboardStore> {
     },
 
     setActiveView: (activeView) => {
-      set({ activeView });
+      set(
+        activeView === 'review-inbox'
+          ? { activeView }
+          : { activeView, reviewSessionId: null },
+      );
+    },
+
+    selectReviewSession: (reviewSessionId) => {
+      set({ reviewSessionId });
     },
 
     selectSession: (selectedSessionId, tab) => {

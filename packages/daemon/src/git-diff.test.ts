@@ -51,6 +51,7 @@ describe('GitDiffExecutor', () => {
     const res = await executor.getSessionDiff('session-1', repoDir);
     expect(res).toEqual({
       sessionId: 'session-1',
+      worktreeRoot: fs.realpathSync(repoDir),
       diff: '',
       dirtyFiles: [],
       untrackedFiles: [],
@@ -108,6 +109,7 @@ describe('GitDiffExecutor', () => {
     const executor = new GitDiffExecutor();
     const res = await executor.getSessionDiff('session-sub', subDir);
 
+    expect(res.worktreeRoot).toBe(fs.realpathSync(repoDir));
     expect(res.dirtyFiles).toEqual([
       'packages/app/sub-note.md',
       'root-note.md',

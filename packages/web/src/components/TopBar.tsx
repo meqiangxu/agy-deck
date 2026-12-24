@@ -64,13 +64,13 @@ export function TopBar({ showDevTools = import.meta.env.DEV }: TopBarProps) {
   };
 
   return (
-    <header className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--color-border-primary,#27272a)] bg-[var(--color-background-primary,#09090b)] px-4">
+    <header className="agy-chrome flex h-14 shrink-0 items-center justify-between border-b border-[var(--color-border-primary,#27272a)] bg-[var(--color-background-primary,#09090b)] px-4">
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-2">
           <span className="inline-flex h-7 w-7 items-center justify-center rounded-md bg-indigo-500/20 text-xs font-bold text-indigo-300 ring-1 ring-indigo-500/40">
             AG
           </span>
-          <span className="text-sm font-semibold tracking-tight text-zinc-100">
+          <span className="text-sm font-semibold tracking-tight text-[var(--agy-text-primary)]">
             agy-deck
           </span>
         </div>

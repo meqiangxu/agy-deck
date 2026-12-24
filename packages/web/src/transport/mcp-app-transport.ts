@@ -217,9 +217,11 @@ function parseNavigationHint(
 function inferStatusFromCode(code: string | undefined): number {
   switch (code) {
     case 'SESSION_NOT_FOUND':
+    case 'NOT_FOUND':
     case 'APPROVAL_NOT_FOUND':
     case 'ROUTE_NOT_FOUND':
       return 404;
+    case 'CONFLICT':
     case 'APPROVAL_ALREADY_RESOLVED':
       return 409;
     case 'INVALID_REQUEST':
@@ -296,19 +298,6 @@ function normalizeCapabilities(
   };
 }
 
-function computeSnapshotFingerprint(snapshot: GetSessionsResponse): string {
-  const sessionPart = snapshot.sessions
-    .map(
-      (s) =>
-        `${s.id}:${String(s.updatedAt)}:${s.status}:${s.currentAction}:${String(s.dirtyFiles.length)}:${String(s.contextUsagePct)}`,
-    )
-    .join('|');
-  const approvalPart = snapshot.approvals
-    .map((a) => `${a.id}:${a.status}`)
-    .join('|');
-  return `${sessionPart}#${approvalPart}`;
-}
-
 function encodeUriPathSegments(pathname: string): string {
   return pathname
     .split('/')
@@ -366,7 +355,8 @@ export class McpAppTransport implements DashboardTransport {
   private activeHandlers: TransportSubscribeHandlers | null = null;
   private subscriptionToken = 0;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
-  private pollInFlight = false;
+  private stateRead: Promise<GetSessionsResponse> | null = null;
+  private stateRevision = 0;
   private lastSnapshotFingerprint: string | null = null;
   private pendingSnapshot: GetSessionsResponse | null = null;
   private pendingNavHint: TransportNavigationHint | null = null;
@@ -473,13 +463,33 @@ export class McpAppTransport implements DashboardTransport {
     }
   }
 
-  getSessions(signal?: AbortSignal): Promise<GetSessionsResponse> {
-    return this.callTool(
+  async getSessions(signal?: AbortSignal): Promise<GetSessionsResponse> {
+    // A conflict refresh needs a fresh read after any pending poll.
+    this.invalidatePoll();
+    while (this.stateRead !== null) {
+      await this.stateRead.catch(() => undefined);
+    }
+    return this.readState(signal);
+  }
+
+  private readState(signal?: AbortSignal): Promise<GetSessionsResponse> {
+    const read = this.callTool(
       'app_get_state',
       {},
       getSessionsResponseSchema,
       signal,
     );
+    this.stateRead = read;
+    const release = () => {
+      this.stateRead = null;
+    };
+    void read.then(release, release);
+    return read;
+  }
+
+  private invalidatePoll(): void {
+    this.stateRevision += 1;
+    this.lastSnapshotFingerprint = null;
   }
 
   decideApproval(
@@ -689,7 +699,7 @@ export class McpAppTransport implements DashboardTransport {
     if (handlers === null) {
       return;
     }
-    const fingerprint = computeSnapshotFingerprint(snapshot);
+    const fingerprint = JSON.stringify(snapshot);
     if (!force && fingerprint === this.lastSnapshotFingerprint) {
       return;
     }
@@ -723,6 +733,7 @@ export class McpAppTransport implements DashboardTransport {
         result.structuredContent,
       );
       if (parsed.success) {
+        this.invalidatePoll();
         if (this.activeHandlers !== null) {
           this.emitSnapshot(parsed.data, true);
         } else {
@@ -821,21 +832,29 @@ export class McpAppTransport implements DashboardTransport {
   private async runPoll(token: number): Promise<void> {
     if (
       !this.isCurrentToken(token) ||
-      this.pollInFlight ||
       !this.isConnected() ||
       this.isDocumentHidden()
     ) {
       return;
     }
 
-    this.pollInFlight = true;
+    if (this.stateRead !== null) {
+      this.scheduleNextPoll(token);
+      return;
+    }
+
+    const revision = this.stateRevision;
     try {
-      const snapshot = await this.getSessions();
-      if (this.isCurrentToken(token) && this.activeHandlers !== null) {
+      const snapshot = await this.readState();
+      if (this.isCurrentToken(token) && revision === this.stateRevision) {
         this.emitSnapshot(snapshot, false);
       }
     } catch (error) {
-      if (this.isCurrentToken(token) && this.activeHandlers !== null) {
+      if (
+        this.isCurrentToken(token) &&
+        revision === this.stateRevision &&
+        this.activeHandlers !== null
+      ) {
         const message =
           error instanceof Error && error.message.trim().length > 0
             ? error.message
@@ -843,13 +862,13 @@ export class McpAppTransport implements DashboardTransport {
         this.activeHandlers.onError?.(message);
       }
     } finally {
-      this.pollInFlight = false;
       if (
         this.activeHandlers !== null &&
         this.isConnected() &&
         !this.isDocumentHidden()
       ) {
         if (!this.isCurrentToken(token)) {
+          this.clearPollTimer();
           void this.runPoll(this.subscriptionToken);
         } else {
           this.scheduleNextPoll(token);
@@ -909,6 +928,9 @@ export class McpAppTransport implements DashboardTransport {
         502,
         'INVALID_RESPONSE',
       );
+    }
+    if (name !== 'app_get_state' && name !== 'app_get_session_diff') {
+      this.invalidatePoll();
     }
     return parsed.data;
   }

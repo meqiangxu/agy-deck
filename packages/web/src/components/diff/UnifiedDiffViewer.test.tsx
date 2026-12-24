@@ -422,6 +422,28 @@ describe('UnifiedDiffViewer', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('keeps real a/ and b/ directories under the diff worktree root', async () => {
+    const user = userEvent.setup();
+    const onOpenFile = vi.fn();
+    render(
+      <UnifiedDiffViewer
+        baseDir="/wt/pkg"
+        onOpenFile={onOpenFile}
+        diffResponse={makeDiffResponse({
+          worktreeRoot: '/wt',
+          diff: MULTI_FILE_DIFF.replaceAll('src/app.ts', 'a/app.ts'),
+          untrackedFiles: [{ path: 'b/file.ts', content: 'new' }],
+        })}
+      />,
+    );
+    for (const file of ['a/app.ts', 'b/file.ts']) {
+      await user.click(
+        screen.getByRole('button', { name: `Open ${file} in Side Pane` }),
+      );
+      expect(onOpenFile).toHaveBeenLastCalledWith(`/wt/${file}`);
+    }
+  });
+
   it('shows Open in Side Pane for modified/new/untracked files and hides for deleted files', async () => {
     const user = userEvent.setup();
     const openFileInHost = vi.fn().mockResolvedValue(true);

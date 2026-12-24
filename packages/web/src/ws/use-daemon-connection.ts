@@ -44,7 +44,12 @@ export function useDaemonConnection(
             store.setActiveView(hint.view);
           }
           if (hint.sessionId !== undefined) {
-            store.selectSession(hint.sessionId);
+            if (dashboardStore.getState().activeView === 'review-inbox') {
+              store.closeInspector();
+              store.selectReviewSession(hint.sessionId);
+            } else {
+              store.selectSession(hint.sessionId);
+            }
           }
         },
       },

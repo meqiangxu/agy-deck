@@ -313,9 +313,8 @@ function resolveOpenableFilePath(
   }
 
   const normalizedBase = normalizePosixPath(trimmedBase).replace(/\/+$/, '');
-  const normalizedRel = normalizePosixPath(trimmedFile)
-    .replace(/^a\//, '')
-    .replace(/^b\//, '');
+  // diff2html and Git status both supply worktree-relative names.
+  const normalizedRel = normalizePosixPath(trimmedFile);
   if (normalizedRel.length === 0 || normalizedRel.startsWith('/')) {
     return null;
   }
@@ -496,9 +495,10 @@ export const UnifiedDiffViewer = memo(function UnifiedDiffViewer({
   diffResponse,
   variant = 'full',
   tone = 'slate',
-  baseDir,
+  baseDir: fallbackDir,
   onOpenFile,
 }: UnifiedDiffViewerProps) {
+  const baseDir = diffResponse.worktreeRoot ?? fallbackDir;
   const transport = useDashboardTransport();
   const [hostOpenDisabled, setHostOpenDisabled] = useState(false);
 

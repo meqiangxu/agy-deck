@@ -159,6 +159,118 @@ describe('McpAppTransport', () => {
     vi.restoreAllMocks();
   });
 
+  it.each([
+    ['NOT_FOUND', 404],
+    ['CONFLICT', 409],
+  ] as const)(
+    'maps daemon approval error %s for reconciliation',
+    async (code, status) => {
+      const fake = createFakeApp();
+      const transport = new McpAppTransport({ app: fake.app });
+      fake.callServerToolMock.mockResolvedValue({
+        isError: true,
+        structuredContent: { error: 'Stale approval', code },
+      });
+      await expect(
+        transport.decideApproval(makeApproval().id, { decision: 'allow' }),
+      ).rejects.toMatchObject({ status, code });
+    },
+  );
+
+  it('keeps a newer mutation or host snapshot ahead of a delayed poll', async () => {
+    const fake = createFakeApp();
+    const transport = new McpAppTransport({ app: fake.app });
+    const onSnapshot = vi.fn();
+    const stale = { structuredContent: makeSnapshot() };
+    let finish!: (value: typeof stale) => void;
+    fake.callServerToolMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const unsubscribe = transport.subscribe({
+      onEvent: vi.fn(),
+      onStatusChange: vi.fn(),
+      onSnapshot,
+    });
+    await flushMicrotasks();
+    const session = makeSession({ id: 'new' });
+    fake.callServerToolMock.mockResolvedValueOnce({
+      structuredContent: { ok: true, session },
+    });
+    await transport.createSession({ cwd: '/repo', prompt: 'start' });
+    finish(stale);
+    await flushMicrotasks();
+    expect(onSnapshot).not.toHaveBeenCalled();
+
+    fake.callServerToolMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    await vi.advanceTimersByTimeAsync(1500);
+    const current = makeSnapshot([session]);
+    fake.app.ontoolresult?.({ structuredContent: current, content: [] });
+    finish(stale);
+    await flushMicrotasks();
+    expect(onSnapshot).toHaveBeenCalledTimes(1);
+    expect(onSnapshot).toHaveBeenCalledWith(current);
+    unsubscribe();
+  });
+
+  it('queues a fresh explicit read behind a superseded poll', async () => {
+    const fake = createFakeApp();
+    const transport = new McpAppTransport({ app: fake.app });
+    const onSnapshot = vi.fn();
+    const stale = { structuredContent: makeSnapshot([], [makeApproval()]) };
+    let finish!: (value: typeof stale) => void;
+    fake.callServerToolMock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({ structuredContent: makeSnapshot() });
+    const unsubscribe = transport.subscribe({
+      onEvent: vi.fn(),
+      onStatusChange: vi.fn(),
+      onSnapshot,
+    });
+    await flushMicrotasks();
+    const refresh = transport.getSessions();
+    await flushMicrotasks();
+    expect(fake.callServerToolMock).toHaveBeenCalledTimes(1);
+    finish(stale);
+    await expect(refresh).resolves.toEqual(makeSnapshot());
+    expect(fake.callServerToolMock).toHaveBeenCalledTimes(2);
+    expect(onSnapshot).not.toHaveBeenCalled();
+    unsubscribe();
+  });
+
+  it('publishes metadata enriched without a heartbeat', async () => {
+    const fake = createFakeApp();
+    const transport = new McpAppTransport({ app: fake.app });
+    const onSnapshot = vi.fn();
+    const enriched = makeSnapshot([
+      makeSession({ branch: 'main', repoRoot: '/repo' }),
+    ]);
+    fake.callServerToolMock
+      .mockResolvedValueOnce({ structuredContent: makeSnapshot() })
+      .mockResolvedValue({ structuredContent: enriched });
+    const unsubscribe = transport.subscribe({
+      onEvent: vi.fn(),
+      onStatusChange: vi.fn(),
+      onSnapshot,
+    });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(onSnapshot).toHaveBeenCalledTimes(2);
+    expect(onSnapshot).toHaveBeenLastCalledWith(enriched);
+    unsubscribe();
+  });
+
   it('registers host handlers before connect and applies initial + live theme', async () => {
     const fake = createFakeApp();
     fake.setHostContext({

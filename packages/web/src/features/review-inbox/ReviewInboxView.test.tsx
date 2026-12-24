@@ -4,12 +4,25 @@ import {
   type SessionReplyResponse,
   type SessionState,
 } from '@agy-deck/shared';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from '@testing-library/react';
 import { userEvent } from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Profiler } from 'react';
 import { DaemonApiError } from '../../api/client.js';
 import { dashboardStore } from '../../store/dashboard-store.js';
+import { createHttpWsTransport } from '../../transport/http-ws-transport.js';
+import {
+  resetDashboardTransport,
+  setDashboardTransport,
+} from '../../transport/registry.js';
+import { useDaemonConnection } from '../../ws/use-daemon-connection.js';
 import { ReviewInboxView } from './ReviewInboxView.js';
 
 function makeSession(
@@ -55,6 +68,32 @@ describe('ReviewInboxView', () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+  });
+
+  it('loads the hinted inbox session instead of the first dirty session', async () => {
+    const sessions = ['a', 'b'].map((id) =>
+      makeSession({ id, dirtyFiles: ['src/app.ts'] }),
+    );
+    const diffFetcher = vi.fn((id: string) => Promise.resolve(makeDiff(id)));
+    const transport = createHttpWsTransport();
+    transport.subscribe = (handlers) => {
+      handlers.onNavigate?.({ view: 'review-inbox', sessionId: 'b' });
+      handlers.onSnapshot?.({ sessions, approvals: [] });
+      return () => undefined;
+    };
+    setDashboardTransport(transport);
+    try {
+      const connection = renderHook(() => {
+        useDaemonConnection();
+      });
+      render(<ReviewInboxView diffFetcher={diffFetcher} />);
+      await screen.findByText("+const newVal = 'b';");
+      expect(diffFetcher).toHaveBeenCalledWith('b', expect.anything());
+      expect(dashboardStore.getState().selectedSessionId).toBeNull();
+      connection.unmount();
+    } finally {
+      resetDashboardTransport();
+    }
   });
 
   it('renders empty state when no non-archived dirty sessions exist', () => {

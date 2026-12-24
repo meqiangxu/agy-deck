@@ -105,8 +105,7 @@ function cloneSessionDiffResponse(
   response: SessionDiffResponse,
 ): SessionDiffResponse {
   return {
-    sessionId: response.sessionId,
-    diff: response.diff,
+    ...response,
     dirtyFiles: [...response.dirtyFiles],
     untrackedFiles: response.untrackedFiles.map((file) => ({ ...file })),
   };
@@ -652,6 +651,7 @@ export class GitDiffExecutor {
 
     return {
       sessionId,
+      worktreeRoot,
       diff: diffText,
       dirtyFiles: parsedStatus.dirtyFiles,
       untrackedFiles,
