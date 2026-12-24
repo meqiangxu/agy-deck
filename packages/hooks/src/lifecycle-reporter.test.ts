@@ -12,6 +12,7 @@ import {
   ingestStatusRequestSchema,
 } from '@agy-deck/shared';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { parseApprovalInput } from './approval-gate.js';
 import {
   MAX_LIFECYCLE_TITLE_LENGTH,
   parseLifecycleInput,
@@ -191,6 +192,40 @@ describe('parseLifecycleInput', () => {
     expect(ingestStatusRequestSchema.parse(parsed.ingestPayload)).toEqual(
       parsed.ingestPayload,
     );
+  });
+
+  it('correlates mixed native and legacy fields with approval-gate', () => {
+    for (const fields of [
+      {
+        sessionId: 'session',
+        conversationId: 'conversation',
+        workspace: { current_dir: '/repo/subdir' },
+      },
+      {
+        session_id: 'session',
+        conversation_id: 'conversation',
+        workspace: { project_dir: '/repo/subdir' },
+      },
+    ]) {
+      const common = {
+        ...fields,
+        workspacePaths: ['/repo'],
+      };
+      const approval = parseApprovalInput(
+        JSON.stringify({ ...common, toolCall: { name: 'edit_file' } }),
+      );
+      const lifecycle = parseLifecycleInput(
+        JSON.stringify({ ...common, hookEventName: 'SessionStart' }),
+      );
+      expect(approval).toMatchObject({
+        sessionId: 'session',
+        cwd: '/repo/subdir',
+      });
+      expect(lifecycle.ingestPayload).toMatchObject({
+        id: approval?.sessionId,
+        cwd: approval?.cwd,
+      });
+    }
   });
 
   it('parses PreInvocation with omitted, zero, and positive invocationNum', () => {

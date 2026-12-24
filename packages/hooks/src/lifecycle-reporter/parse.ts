@@ -231,12 +231,13 @@ export function parseLifecycleInput(
     return { protojsonOutput, ingestPayload: null };
   }
 
+  // Match approval-gate so mixed payloads update the same session and cwd.
   const id = pickValidSessionId(
     env[AGY_DECK_SESSION_ID_ENV],
-    parsed.conversationId,
-    parsed.conversation_id,
     parsed.sessionId,
     parsed.session_id,
+    parsed.conversationId,
+    parsed.conversation_id,
   );
   if (!id) {
     return { eventName, protojsonOutput, ingestPayload: null };
@@ -246,9 +247,9 @@ export function parseLifecycleInput(
   const cwd =
     pickNonEmptyString(
       parsed.cwd,
-      pickFirstNonEmptyString(parsed.workspacePaths),
       workspace?.current_dir,
       workspace?.project_dir,
+      pickFirstNonEmptyString(parsed.workspacePaths),
       fallbackCwd,
     ) ?? process.cwd();
 
