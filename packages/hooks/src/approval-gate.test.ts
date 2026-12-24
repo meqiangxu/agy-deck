@@ -1529,6 +1529,25 @@ describe('native Antigravity protojson support & self-bypass', () => {
     expect(approvalWaitRequestSchema.parse(parsed)).toEqual(parsed);
   });
 
+  it('keeps legacy tool names and arguments ahead of native fields', () => {
+    const native = {
+      conversationId: 'conv-mixed',
+      toolCall: { name: 'read_file', args: { path: 'native' } },
+    };
+    const input = { path: 'legacy' };
+    for (const legacy of [
+      { tool: { name: 'edit_file', input } },
+      { toolName: 'edit_file', tool: { input } },
+      { toolName: 'edit_file', input },
+      { toolName: 'edit_file', arguments: input },
+      { toolName: 'edit_file', args: input },
+    ]) {
+      expect(
+        parseApprovalInput(JSON.stringify({ ...native, ...legacy })),
+      ).toMatchObject({ toolName: 'edit_file', toolInput: input });
+    }
+  });
+
   it('prefers cwd and workspace.* over workspacePaths', () => {
     const withCwd = parseApprovalInput(
       JSON.stringify({
@@ -1580,7 +1599,16 @@ describe('native Antigravity protojson support & self-bypass', () => {
       expect(isSelfBypassTool(name)).toBe(true);
     }
 
-    for (const name of ['run_command', 'my_agy_deck', 'edit_file', '']) {
+    for (const name of [
+      'run_command',
+      'my_agy_deck',
+      'edit_file',
+      '',
+      'mcp__agy-deckard__list',
+      'agy_deck2_list',
+      'mcp__agy-deck-other__list',
+      'mcp__agy-deck_other__list',
+    ]) {
       expect(isSelfBypassTool(name)).toBe(false);
     }
   });
@@ -1609,6 +1637,26 @@ describe('native Antigravity protojson support & self-bypass', () => {
     expect(JSON.parse(stdout.readText())).toEqual({ decision: 'allow' });
   });
 
+  it('allows own tools even without a usable session ID', async () => {
+    const transport = vi.fn();
+    for (const payload of [
+      { toolCall: { name: 'mcp__agy-deck__list_sessions' } },
+      { sessionId: '-invalid', tool: { name: 'agy_deck_list' } },
+    ]) {
+      const raw = JSON.stringify(payload);
+      expect(parseApprovalInput(raw)).toBeNull();
+      const result = await runApprovalGate({
+        stdin: createStdinStream(raw),
+        stdout: createCaptureWritable().stream,
+        env: { AGY_DECK_APPROVAL_FALLBACK: 'ask' },
+        transport,
+      });
+      expect(result.request).toBeNull();
+      expect(result.stdoutText).toBe('{"decision":"allow"}\n');
+    }
+    expect(transport).not.toHaveBeenCalled();
+  });
+
   it('invokes transport for non-bypass tools', async () => {
     const stdout = createCaptureWritable();
     const transport = vi.fn().mockResolvedValue({
@@ -1634,6 +1682,28 @@ describe('native Antigravity protojson support & self-bypass', () => {
 
     expect(transport).toHaveBeenCalledTimes(1);
     expect(result.outcome).toBe('decided');
+  });
+
+  it('asks on daemon timeout but honors explicit rejections', async () => {
+    for (const status of ['timeout', 'rejected'] as const) {
+      const result = await runApprovalGate({
+        stdin: createStdinStream(
+          JSON.stringify({
+            conversationId: 'conv-ask',
+            toolCall: { name: 'edit_file' },
+          }),
+        ),
+        stdout: createCaptureWritable().stream,
+        env: { AGY_DECK_APPROVAL_FALLBACK: 'ask' },
+        transport: vi.fn().mockResolvedValue({
+          ok: true,
+          response: { approvalId: randomUUID(), status, decision: 'deny' },
+        }),
+      });
+      expect(JSON.parse(result.stdoutText)).toMatchObject({
+        decision: status === 'timeout' ? 'ask' : 'deny',
+      });
+    }
   });
 
   it('supports ask fallback mode via options and env', async () => {

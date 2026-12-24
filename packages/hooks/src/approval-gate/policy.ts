@@ -5,14 +5,19 @@ import {
 import { APPROVAL_FALLBACK_MODES, type ApprovalFallbackMode } from './types.js';
 
 const FALLBACK_MODE_SET: ReadonlySet<string> = new Set(APPROVAL_FALLBACK_MODES);
-const SELF_BYPASS_TOOL_PATTERN = /^(mcp_+)?agy[-_]deck/i;
+const SELF_BYPASS_TOOL_PATTERN = /^(mcp_+)?agy[-_]deck(?:$|[_:.])/i;
 
 /**
  * Returns true when the tool belongs to agy-deck's own MCP server so the
  * PreToolUse hook auto-allows it without deadlocking on self-approval.
  */
 export function isSelfBypassTool(toolName: string): boolean {
-  return SELF_BYPASS_TOOL_PATTERN.test(toolName.trim());
+  const name = toolName.trim();
+  // In mcp__server__tool, single underscores belong to the server name.
+  const server = /^mcp__(.+?)__/i.exec(name)?.[1];
+  return server === undefined
+    ? SELF_BYPASS_TOOL_PATTERN.test(name)
+    : /^agy[-_]deck$/i.test(server);
 }
 
 /**

@@ -65,6 +65,7 @@ export async function runLifecycleReporter(
       : {}),
     env,
   });
+  const deadline = performance.now() + timeoutMs;
   const stdinTimeoutMs =
     options?.stdinTimeoutMs !== undefined &&
     Number.isFinite(options.stdinTimeoutMs) &&
@@ -82,9 +83,12 @@ export async function runLifecycleReporter(
     signal?.addEventListener('abort', onExternalAbort, { once: true });
   }
 
-  const stdinTimer = setTimeout(() => {
-    stdinController.abort();
-  }, stdinTimeoutMs);
+  const stdinTimer = setTimeout(
+    () => {
+      stdinController.abort();
+    },
+    Math.min(stdinTimeoutMs, timeoutMs),
+  );
   stdinTimer.unref();
 
   let rawInput = '';
@@ -104,10 +108,16 @@ export async function runLifecycleReporter(
       ...(options?.baseUrl !== undefined ? { baseUrl: options.baseUrl } : {}),
       env,
     });
-    try {
-      posted = await transport(parsed.ingestPayload, { endpoint, timeoutMs });
-    } catch {
-      posted = false;
+    const remainingMs = Math.ceil(deadline - performance.now());
+    if (remainingMs > 0) {
+      try {
+        posted = await transport(parsed.ingestPayload, {
+          endpoint,
+          timeoutMs: remainingMs,
+        });
+      } catch {
+        posted = false;
+      }
     }
   }
 

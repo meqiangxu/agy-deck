@@ -487,6 +487,34 @@ describe('runLifecycleReporter', () => {
     }
   });
 
+  it('charges stdin time against the 200ms transport budget', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    try {
+      const stdin = new PassThrough();
+      const transport = vi.fn().mockResolvedValue(true);
+      const pending = runLifecycleReporter({
+        stdin,
+        stdout: createCaptureWritable().stream,
+        env: {},
+        transport,
+      });
+      vi.advanceTimersByTime(150);
+      stdin.end(
+        JSON.stringify({
+          hookEventName: 'Stop',
+          conversationId: 'conv-slow-input',
+        }),
+      );
+      expect((await pending).posted).toBe(true);
+      expect(transport).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ timeoutMs: 50 }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('catches unexpected transport rejection and ignores EPIPE', async () => {
     const stdout = createCaptureWritable({ throwEpipe: true });
     const transport = vi.fn().mockRejectedValue(new Error('network boom'));
@@ -557,6 +585,34 @@ describe('bundled lifecycle-reporter CLI', () => {
     const content = await readFile(binPath, 'utf8');
     expect(content.startsWith('#!/usr/bin/env node\n')).toBe(true);
     expect(content.toLowerCase().includes('zoderror')).toBe(false);
+  });
+
+  it('exits even if the daemon never finishes the response body', async () => {
+    let received = false;
+    const { server, baseUrl } = await startHttpServer((req, res) => {
+      req.resume();
+      received = true;
+      res.writeHead(200);
+      res.flushHeaders();
+    });
+    try {
+      const child = execFileAsync(process.execPath, [binPath], {
+        env: { ...process.env, AGY_DECK_DAEMON_URL: baseUrl },
+        timeout: 2000,
+      });
+      child.child.stdin?.end(
+        JSON.stringify({
+          hookEventName: 'Stop',
+          conversationId: 'conv-stalled-body',
+        }),
+      );
+      const { stdout, stderr } = await child;
+      expect(received).toBe(true);
+      expect(stdout).toBe('{"decision":"allow"}\n');
+      expect(stderr).toBe('');
+    } finally {
+      await stopHttpServer(server);
+    }
   });
 
   it('emits strict protojson with zero stderr for SessionStart and Stop', async () => {

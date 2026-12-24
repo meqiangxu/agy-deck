@@ -1,5 +1,5 @@
 import { type HookDecisionOutput } from '@agy-deck/shared';
-import { parseApprovalInput } from './approval-gate/parse.js';
+import { parseApprovalPayload } from './approval-gate/parse.js';
 import {
   buildFallbackDecision,
   isSelfBypassTool,
@@ -131,12 +131,9 @@ export async function runApprovalGate(
     return buildAbortedResult(null);
   }
 
-  const request = parseApprovalInput(rawInput, cwd, env);
-  if (request === null) {
-    return emitFallback(null, 'Invalid or empty PreToolUse hook payload');
-  }
-
-  if (isSelfBypassTool(request.toolName)) {
+  const payload = parseApprovalPayload(rawInput, cwd, env);
+  const request = payload?.request ?? null;
+  if (payload && isSelfBypassTool(payload.toolName)) {
     const output: HookDecisionOutput = { decision: 'allow' };
     const stdoutText = writeDecisionToStdout(stdout, output);
     return {
@@ -146,6 +143,10 @@ export async function runApprovalGate(
       request,
       fallbackMode,
     };
+  }
+
+  if (request === null) {
+    return emitFallback(null, 'Invalid or empty PreToolUse hook payload');
   }
 
   const endpoint = resolveApprovalEndpoint({
@@ -193,7 +194,14 @@ export async function runApprovalGate(
     return emitFallback(request, transportResult.reason);
   }
 
-  const output = toHookDecisionOutput(transportResult.response);
+  const { response } = transportResult;
+  if (fallbackMode === 'ask' && response.status === 'timeout') {
+    return emitFallback(
+      request,
+      response.reason ?? 'Approval request timed out',
+    );
+  }
+  const output = toHookDecisionOutput(response);
   const stdoutText = writeDecisionToStdout(stdout, output);
   return {
     outcome: 'decided',

@@ -83,6 +83,15 @@ export function parseApprovalInput(
   fallbackCwd: string = process.cwd(),
   env: NodeJS.ProcessEnv = {},
 ): ApprovalWaitRequest | null {
+  return parseApprovalPayload(rawInput, fallbackCwd, env)?.request ?? null;
+}
+
+/** Keep the tool identity even when daemon correlation is unavailable. */
+export function parseApprovalPayload(
+  rawInput: string,
+  fallbackCwd: string,
+  env: NodeJS.ProcessEnv,
+): { toolName: string; request: ApprovalWaitRequest | null } | null {
   const trimmed = rawInput.trim();
   if (trimmed.length === 0) {
     return null;
@@ -113,11 +122,14 @@ export function parseApprovalInput(
   const toolName = pickNonEmptyString(
     parsed.toolName,
     parsed.tool_name,
-    toolCall?.name,
     tool?.name,
+    toolCall?.name,
   );
-  if (!sessionId || !toolName) {
+  if (!toolName) {
     return null;
+  }
+  if (!sessionId) {
+    return { toolName, request: null };
   }
 
   const cwd =
@@ -132,11 +144,11 @@ export function parseApprovalInput(
   const rawToolInput =
     parsed.toolInput ??
     parsed.tool_input ??
-    toolCall?.args ??
     tool?.input ??
     parsed.input ??
     parsed.arguments ??
-    parsed.args;
+    parsed.args ??
+    toolCall?.args;
   const toolInput = normalizeToolInput(rawToolInput);
 
   const rawTimeoutMs = pickPositiveInt(parsed.timeoutMs, parsed.timeout_ms);
@@ -145,11 +157,12 @@ export function parseApprovalInput(
       ? Math.min(rawTimeoutMs, DEFAULT_APPROVAL_TIMEOUT_MS)
       : undefined;
 
-  return {
+  const request = {
     sessionId,
     cwd,
     toolName,
     toolInput,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   };
+  return { toolName, request };
 }
