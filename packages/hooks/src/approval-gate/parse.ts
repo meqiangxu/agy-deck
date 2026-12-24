@@ -18,6 +18,18 @@ function pickNonEmptyString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+function pickFirstNonEmptyString(value: unknown): string | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  for (const item of value) {
+    if (typeof item === 'string' && item.trim().length > 0) {
+      return item.trim();
+    }
+  }
+  return undefined;
+}
+
 function pickValidSessionId(...values: unknown[]): string | undefined {
   for (const value of values) {
     const normalized = normalizeSessionId(value);
@@ -71,6 +83,15 @@ export function parseApprovalInput(
   fallbackCwd: string = process.cwd(),
   env: NodeJS.ProcessEnv = {},
 ): ApprovalWaitRequest | null {
+  return parseApprovalPayload(rawInput, fallbackCwd, env)?.request ?? null;
+}
+
+/** Keep the tool identity even when daemon correlation is unavailable. */
+export function parseApprovalPayload(
+  rawInput: string,
+  fallbackCwd: string,
+  env: NodeJS.ProcessEnv,
+): { toolName: string; request: ApprovalWaitRequest | null } | null {
   const trimmed = rawInput.trim();
   if (trimmed.length === 0) {
     return null;
@@ -89,6 +110,7 @@ export function parseApprovalInput(
 
   const workspace = isRecord(parsed.workspace) ? parsed.workspace : undefined;
   const tool = isRecord(parsed.tool) ? parsed.tool : undefined;
+  const toolCall = isRecord(parsed.toolCall) ? parsed.toolCall : undefined;
 
   const sessionId = pickValidSessionId(
     env[AGY_DECK_SESSION_ID_ENV],
@@ -101,9 +123,13 @@ export function parseApprovalInput(
     parsed.toolName,
     parsed.tool_name,
     tool?.name,
+    toolCall?.name,
   );
-  if (!sessionId || !toolName) {
+  if (!toolName) {
     return null;
+  }
+  if (!sessionId) {
+    return { toolName, request: null };
   }
 
   const cwd =
@@ -111,6 +137,7 @@ export function parseApprovalInput(
       parsed.cwd,
       workspace?.current_dir,
       workspace?.project_dir,
+      pickFirstNonEmptyString(parsed.workspacePaths),
       fallbackCwd,
     ) ?? process.cwd();
 
@@ -120,7 +147,8 @@ export function parseApprovalInput(
     tool?.input ??
     parsed.input ??
     parsed.arguments ??
-    parsed.args;
+    parsed.args ??
+    toolCall?.args;
   const toolInput = normalizeToolInput(rawToolInput);
 
   const rawTimeoutMs = pickPositiveInt(parsed.timeoutMs, parsed.timeout_ms);
@@ -129,11 +157,12 @@ export function parseApprovalInput(
       ? Math.min(rawTimeoutMs, DEFAULT_APPROVAL_TIMEOUT_MS)
       : undefined;
 
-  return {
+  const request = {
     sessionId,
     cwd,
     toolName,
     toolInput,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   };
+  return { toolName, request };
 }

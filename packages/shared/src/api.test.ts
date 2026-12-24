@@ -1,6 +1,7 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
 import { type z } from 'zod';
 import {
+  HOOK_DECISIONS,
   type ApiErrorResponse,
   type ApprovalDecideRequest,
   type ApprovalDecideResponse,
@@ -10,6 +11,7 @@ import {
   type CreateSessionResponse,
   type DebugMockResponse,
   type GetSessionsResponse,
+  type HookDecision,
   type HookDecisionOutput,
   type IngestStatusRequest,
   type IngestStatusResponse,
@@ -30,6 +32,7 @@ import {
   debugMockResponseSchema,
   getSessionsResponseSchema,
   hookDecisionOutputSchema,
+  hookDecisionSchema,
   ingestStatusRequestSchema,
   ingestStatusResponseSchema,
   sessionArchiveResponseSchema,
@@ -225,6 +228,20 @@ describe('approval wait, hook output, and decide schemas', () => {
       decision: 'allow',
     };
     expect(hookDecisionOutputSchema.parse(hookOut)).toEqual(hookOut);
+    expect(HOOK_DECISIONS).toEqual(['allow', 'deny', 'ask']);
+    expect(hookDecisionSchema.parse('ask')).toBe('ask');
+    expect(hookDecisionOutputSchema.parse({ decision: 'ask' })).toEqual({
+      decision: 'ask',
+    });
+    expect(
+      hookDecisionOutputSchema.parse({
+        decision: 'ask',
+        reason: 'Daemon offline',
+      }),
+    ).toEqual({
+      decision: 'ask',
+      reason: 'Daemon offline',
+    });
     expect(
       hookDecisionOutputSchema.safeParse({ decision: 'approve' }).success,
     ).toBe(false);
@@ -412,6 +429,9 @@ describe('API type parity', () => {
     expectTypeOf<
       z.infer<typeof approvalWaitResponseSchema>
     >().toEqualTypeOf<ApprovalWaitResponse>();
+    expectTypeOf<
+      z.infer<typeof hookDecisionSchema>
+    >().toEqualTypeOf<HookDecision>();
     expectTypeOf<
       z.infer<typeof hookDecisionOutputSchema>
     >().toEqualTypeOf<HookDecisionOutput>();

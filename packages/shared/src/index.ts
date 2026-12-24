@@ -42,6 +42,7 @@ export {
   sessionStatusSchema,
 } from './models.js';
 export {
+  HOOK_DECISIONS,
   type ApiErrorResponse,
   type ApprovalDecideRequest,
   type ApprovalDecideResponse,
@@ -51,6 +52,7 @@ export {
   type CreateSessionResponse,
   type DebugMockResponse,
   type GetSessionsResponse,
+  type HookDecision,
   type HookDecisionOutput,
   type IngestStatusRequest,
   type IngestStatusResponse,
@@ -71,6 +73,7 @@ export {
   debugMockResponseSchema,
   getSessionsResponseSchema,
   hookDecisionOutputSchema,
+  hookDecisionSchema,
   ingestStatusRequestSchema,
   ingestStatusResponseSchema,
   sessionArchiveResponseSchema,

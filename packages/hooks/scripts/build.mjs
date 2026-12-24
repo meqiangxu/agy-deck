@@ -33,6 +33,12 @@ await mkdir(outDir, { recursive: true });
 
 const entryPoints = {
   'status-reporter': path.join(packageRoot, 'src', 'cli', 'status-reporter.ts'),
+  'lifecycle-reporter': path.join(
+    packageRoot,
+    'src',
+    'cli',
+    'lifecycle-reporter.ts',
+  ),
   'approval-gate': path.join(packageRoot, 'src', 'cli', 'approval-gate.ts'),
   setup: path.join(packageRoot, 'src', 'cli', 'setup.ts'),
 };

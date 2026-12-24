@@ -15,6 +15,7 @@ export {
   DEFAULT_MAX_APPROVAL_RESPONSE_BYTES,
   buildFallbackDecision,
   computeTransportTimeoutMs,
+  isSelfBypassTool,
   parseApprovalInput,
   parseApprovalWaitResponse,
   requestApprovalFromDaemon,
@@ -41,6 +42,17 @@ export {
   resolveStatusTimeoutMs,
   runStatusReporter,
 } from './status-reporter.js';
+export {
+  LIFECYCLE_HOOK_EVENTS,
+  MAX_LIFECYCLE_TITLE_LENGTH,
+  type LifecycleHookEvent,
+  type LifecycleReporterOptions,
+  type LifecycleReporterResult,
+  type ParsedLifecycleInput,
+  parseLifecycleInput,
+  runLifecycleReporter,
+  sanitizeLifecycleTitle,
+} from './lifecycle-reporter.js';
 export {
   type HookBinPaths,
   type HookSetupOptions,

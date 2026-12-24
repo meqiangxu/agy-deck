@@ -5,6 +5,7 @@
   "type": "module",
   "bin": {
     "agy-deck-status-reporter": "./dist/bin/status-reporter.js",
+    "agy-deck-lifecycle-reporter": "./dist/bin/lifecycle-reporter.js",
     "agy-deck-approval-gate": "./dist/bin/approval-gate.js",
     "agy-deck-hooks-setup": "./dist/bin/setup.js"
   },

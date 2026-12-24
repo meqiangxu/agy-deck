@@ -1,9 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   APPROVAL_FALLBACK_MODES,
+  LIFECYCLE_HOOK_EVENTS,
+  isSelfBypassTool,
+  parseLifecycleInput,
   resolveDaemonEndpoint,
   resolveDaemonRouteEndpoint,
   runApprovalGate,
+  runLifecycleReporter,
 } from './index.js';
 
 describe('resolveDaemonEndpoint', () => {
@@ -49,7 +53,22 @@ describe('resolveDaemonEndpoint', () => {
         env: { AGY_DECK_DAEMON_URL: 'https://evil.example:4099' },
       }),
     ).toBe('http://127.0.0.1:4099/api/approvals/wait');
-    expect(APPROVAL_FALLBACK_MODES).toEqual(['allow', 'deny', 'passthrough']);
+    expect(APPROVAL_FALLBACK_MODES).toEqual([
+      'allow',
+      'deny',
+      'ask',
+      'passthrough',
+    ]);
+    expect(typeof isSelfBypassTool).toBe('function');
     expect(typeof runApprovalGate).toBe('function');
+    expect(LIFECYCLE_HOOK_EVENTS).toEqual([
+      'SessionStart',
+      'PreInvocation',
+      'PostInvocation',
+      'PostToolUse',
+      'Stop',
+    ]);
+    expect(typeof parseLifecycleInput).toBe('function');
+    expect(typeof runLifecycleReporter).toBe('function');
   });
 });
